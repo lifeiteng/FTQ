@@ -1,6 +1,8 @@
 # FTQ
 Flexible Trellis Quantization
 
+> 🚧 **Coming soon.** Code and documentation will be released here.
+
 ## Citation
 
 If you use FTQ or the FTQ format, please cite this repository
