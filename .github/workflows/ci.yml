@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-15
+            preset: macos-arm64
+            extra_cmake: "-DFTQ_ENABLE_METAL=ON"
+            lib_rel: "build/macos-arm64/libftq.dylib"
+            test_bin: "./build/macos-arm64/test_ftq"
+            lib_dir: "build/macos-arm64"
+          - name: linux-x64
+            os: ubuntu-latest
+            preset: linux-x64
+            extra_cmake: ""
+            lib_rel: "build/linux-x64/libftq.so"
+            test_bin: "./build/linux-x64/test_ftq"
+            lib_dir: "build/linux-x64"
+          - name: windows-msvc
+            os: windows-latest
+            preset: windows-msvc
+            extra_cmake: "-G Ninja"
+            lib_rel: "build/windows-msvc/ftq.dll"
+            test_bin: "./build/windows-msvc/test_ftq.exe"
+            lib_dir: "build/windows-msvc"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python test deps
+        run: python -m pip install --upgrade pip "setuptools>=77" wheel numpy safetensors
+
+      - name: Configure, Build & Install FTQ
+        shell: bash
+        run: |
+          cmake --preset ${{ matrix.preset }} ${{ matrix.extra_cmake }}
+          cmake --build build/${{ matrix.preset }} -j 4
+          cmake --install build/${{ matrix.preset }} --prefix build/install_stage
+
+      - name: Run C/C++ Tests
+        shell: bash
+        env:
+          FTQ_ALLOW_NO_GPU: "1"
+        run: ${{ matrix.test_bin }}
+
+      - name: Test Clean-Venv Python Packaging & Bindings
+        shell: bash
+        env:
+          FTQ_LIB_PATH: ${{ github.workspace }}/${{ matrix.lib_rel }}
+        run: |
+          python -m pip wheel --no-build-isolation --no-deps ./bindings/python -w build/wheels
+          python -c "import glob, zipfile; w = glob.glob('build/wheels/ftq-*.whl')[0]; names = zipfile.ZipFile(w).namelist(); assert any(n.endswith('/licenses/LICENSE') for n in names) and any(n.endswith('/licenses/NOTICE') for n in names), names; print('Verified wheel licenses in', w)"
+          python -m venv build/clean_venv
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            VENV_PY="build/clean_venv/Scripts/python.exe"
+          else
+            VENV_PY="build/clean_venv/bin/python"
+          fi
+          "$VENV_PY" -m pip install --quiet numpy safetensors build/wheels/ftq-*.whl
+          "$VENV_PY" -c "import ftq; print('Installed ftq', ftq.__version__, 'native', ftq.version())"
+          "$VENV_PY" -m unittest discover -s bindings/python/tests -p 'test_python.py' -v
+
+      - name: Add FTQ native library to Windows PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "${{ github.workspace }}\${{ matrix.lib_dir }}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Run Rust Workspace Tests
+        shell: bash
+        env:
+          FTQ_LIB_DIR: ${{ github.workspace }}/${{ matrix.lib_dir }}
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            export DYLD_LIBRARY_PATH="$FTQ_LIB_DIR:$DYLD_LIBRARY_PATH"
+          elif [ "$RUNNER_OS" = "Linux" ]; then
+            export LD_LIBRARY_PATH="$FTQ_LIB_DIR:$LD_LIBRARY_PATH"
+          fi
+          cd bindings/rust
+          cargo test --workspace

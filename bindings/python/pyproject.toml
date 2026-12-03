@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ftq"
+version = "1.0.0"
+description = "Flexible Trellis Quantization (FTQ) — Zero-copy Python bindings for 1-8 bpw trellis quantization"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Feiteng Li", email = "lifeiteng0422@gmail.com" }]
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22"]
+
+[project.optional-dependencies]
+torch = ["torch>=2.10"]
+
+[project.urls]
+Homepage = "https://github.com/lifeiteng/FTQ"
+Repository = "https://github.com/lifeiteng/FTQ"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ftq*"]

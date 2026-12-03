@@ -66,3 +66,14 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Python & Rust build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+.venv/
+venv/
+CMakeUserPresets.json
+bindings/rust/target/
+.DS_Store

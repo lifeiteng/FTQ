@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+/*
+ * FTQ — NVIDIA CUDA Backend Public C API (sm_80 / sm_86 / sm_89 / sm_120)
+ */
+#ifndef FTQ_CUDA_H
+#define FTQ_CUDA_H
+
+#include "ftq.h"
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+#  if defined(FTQ_BUILDING_CUDA_DLL)
+#    define FTQ_CUDA_API __declspec(dllexport)
+#  elif defined(FTQ_USING_CUDA_DLL)
+#    define FTQ_CUDA_API __declspec(dllimport)
+#  else
+#    define FTQ_CUDA_API
+#  endif
+#else
+#  if defined(__GNUC__) || defined(__clang__)
+#    define FTQ_CUDA_API __attribute__((visibility("default")))
+#  else
+#    define FTQ_CUDA_API
+#  endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ftq_cuda_ctx    ftq_cuda_ctx;
+typedef struct ftq_cuda_tensor ftq_cuda_tensor;
+
+/* Create a CUDA context bound to `device_id` (0 = default GPU). */
+FTQ_CUDA_API ftq_status  ftq_cuda_create(int device_id, ftq_cuda_ctx **out_ctx);
+FTQ_CUDA_API void        ftq_cuda_destroy(ftq_cuda_ctx *ctx);
+FTQ_CUDA_API const char *ftq_cuda_device_name(const ftq_cuda_ctx *ctx);
+
+/* Device-pointer section spans for zero-copy CUDA tensor wrapping (caller retains ownership).
+ * payload, signs_in, signs_out (and FP32 scales) are borrowed directly without copying.
+ * Tiny FP16 scales / LUT / var-rate metadata are converted once into lightweight device sidecars. */
+typedef struct ftq_cuda_dev_spans {
+    const uint8_t *d_payload;        uint64_t payload_bytes;
+    uint64_t       tile_row_pitch_bytes; /* 0 = tightly packed; else byte stride between tile rows */
+    const void    *d_scales;         uint64_t scales_bytes;   /* Device pointer (FP16 or FP32 per fmt.scale_kind) */
+    const void    *d_lut;            uint64_t lut_bytes;      /* Device pointer iff FTQ_F_CUSTOM_LUT; else NULL/0 */
+    const uint8_t *d_signs_in;       uint64_t signs_in_bytes; /* Device pointer iff FTQ_F_ROT_IN_128 */
+    const uint8_t *d_signs_out;      uint64_t signs_out_bytes;/* Device pointer iff FTQ_F_ROT_OUT_128 */
+    const void    *d_row_meta;       uint64_t row_meta_bytes; /* Device pointer iff FTQ_F_VAR_RATE */
+} ftq_cuda_dev_spans;
+
+/* Upload a host ftq_tensor to CUDA device memory (FTQ owns the device copies). */
+FTQ_CUDA_API ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *host_tensor,
+                                               ftq_cuda_tensor **out_tensor);
+
+/* Zero-copy wrap of caller-owned device section pointers (for PyTorch/vLLM/TRT-LLM).
+ * Contracts:
+ *   - Caller must keep borrowed buffers alive until after all streams finish and ftq_cuda_tensor_destroy().
+ *   - Any non-default producer stream writing metadata (d_row_meta, FP16 d_scales, or custom d_lut)
+ *     must have completed before calling this function (metadata sidecars copy on the default stream).
+ *   - Borrowed FP32 d_scales are not read back to host and must contain finite, non-negative values. */
+FTQ_CUDA_API ftq_status ftq_cuda_tensor_from_dev_ptrs(ftq_cuda_ctx *ctx, const ftq_format *fmt,
+                                                      const ftq_cuda_dev_spans *spans,
+                                                      ftq_cuda_tensor **out_tensor);
+
+/* Zero-copy wrap of a device-resident .ftq blob using its 64-byte CPU header (for llama.cpp / custom runtimes).
+ * Note: Parses hdr64 only and does NOT recompute full-blob CRC32 or re-read the header from device memory;
+ * use ftq_blob_read() on host if full-blob integrity verification is required. */
+FTQ_CUDA_API ftq_status ftq_cuda_tensor_from_dev_blob(ftq_cuda_ctx *ctx, const uint8_t hdr64[64],
+                                                      const uint8_t *d_blob, uint64_t blob_bytes,
+                                                      ftq_cuda_tensor **out_tensor);
+
+FTQ_CUDA_API void       ftq_cuda_tensor_destroy(ftq_cuda_tensor *tensor);
+
+/* Device-pointer GEMV: d_y[rows] = W * d_x[cols] (FP16 activations, FP16 output, optional cudaStream_t). */
+FTQ_CUDA_API ftq_status ftq_cuda_gemv_f16_dev(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                              const uint16_t *d_x, uint16_t *d_y, void *cuda_stream);
+
+/* Host-pointer convenience GEMV: y[rows] = W * x[cols] (FP32, handles FWHT-128 automatically). */
+FTQ_CUDA_API ftq_status ftq_cuda_gemv_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                          const float *x, float *y);
+
+/* Decode to host FP32: logical [rows, cols], or [padded_rows, padded_cols] when
+ * FTQ_DECODE_PADDED is set (must be combined with FTQ_DECODE_KEEP_ROTATED). */
+FTQ_CUDA_API ftq_status ftq_cuda_decode_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                            float *dst, uint32_t decode_flags);
+
+/* Async device-side INT8 dequantization on caller cudaStream_t (zero D2H copy, for W8A8 prefill GEMM).
+ * dequant_flags: FTQ_DEQUANT_LOGICAL ([rows, cols]) or FTQ_DEQUANT_PADDED ([padded_rows, padded_cols]). */
+FTQ_CUDA_API ftq_status ftq_cuda_dequant_i8_dev(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                                int8_t *d_q8, ptrdiff_t dst_row_stride_bytes,
+                                                float *d_row_scales, uint32_t dequant_flags,
+                                                void *cuda_stream);
+
+/* Async device-side FP16 dequantization on caller cudaStream_t (zero D2H copy, for FP16 prefill GEMM).
+ * decode_flags: FTQ_DECODE_DEFAULT, FTQ_DECODE_KEEP_ROTATED, and/or FTQ_DECODE_PADDED (with KEEP_ROTATED). */
+FTQ_CUDA_API ftq_status ftq_cuda_dequant_f16_dev(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                                 uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
+                                                 uint32_t decode_flags, void *cuda_stream);
+
+/* Dequantize on GPU to host INT8 [rows, cols] + FP32 row scales [rows] (rotated domain).
+ * Single-pass exact lossless per exact-grid tile-row; two-pass absmax fallback per off-grid tile-row. */
+FTQ_CUDA_API ftq_status ftq_cuda_dequant_i8(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                            int8_t *dst_q8, float *dst_row_scales);
+
+/* Device-pointer in-place FWHT-128 over n_blocks consecutive 128-float blocks (1D). */
+FTQ_CUDA_API ftq_status ftq_cuda_fwht128_f32_dev(float *d_data, size_t n_blocks,
+                                                 const uint8_t *d_packed_signs, int pre_sign,
+                                                 void *cuda_stream);
+
+/* Batched device-pointer in-place FWHT-128 over [batch, padded_width] reusing d_packed_signs[padded_width/8]
+ * for every batch row (for prefill activation rotation). padded_width must be a multiple of 128. */
+FTQ_CUDA_API ftq_status ftq_cuda_fwht128_batch_f32_dev(float *d_data, uint32_t batch, uint32_t padded_width,
+                                                       const uint8_t *d_packed_signs, int pre_sign,
+                                                       void *cuda_stream);
+FTQ_CUDA_API ftq_status ftq_cuda_fwht128_batch_f16_dev(uint16_t *d_data, uint32_t batch, uint32_t padded_width,
+                                                       const uint8_t *d_packed_signs, int pre_sign,
+                                                       void *cuda_stream);
+
+/* Cold-weight CUDA GEMV benchmark (rotates across L2-evicting buffer copies). */
+FTQ_CUDA_API ftq_status ftq_cuda_bench_gemv(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                            uint32_t iters, double *out_best_us, double *out_gbps);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FTQ_CUDA_H */

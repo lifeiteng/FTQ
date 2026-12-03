@@ -1,0 +1,557 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+"""
+FTQ — Multi-Writer (`.ftq` Blob & HuggingFace Safetensors v1) + Unified Reader
+
+Provides clean model-level serialization for inference engines:
+  - `FtqBlobWriter`: writes self-contained `.ftq` single-tensor blobs (CRC32-protected).
+  - `SafetensorsWriter`: writes standard HuggingFace Safetensors v1 files with the frozen
+    FTQ v1 schema (`__metadata__["ftq.schema"] = "1"`, `__metadata__["ftq.manifest"]` JSON,
+    and canonical sub-tensors `<name>.ftq.{payload,scales,lut?,signs_in?,signs_out?,row_meta?}`).
+  - `FtqReader` / `open_reader(path)`: unified zero-copy mmap reader transparently opening
+    either `.ftq` files or FTQ `.safetensors` files and returning validated `ftq.Tensor` objects
+    bound through C `ftq_tensor_from_sections()`.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import mmap
+import os
+import struct
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+from . import (
+    FTQ_F_CUSTOM_LUT,
+    FTQ_F_ROT_IN_128,
+    FTQ_F_ROT_OUT_128,
+    FTQ_F_VAR_RATE,
+    FTQ_FORMAT_VERSION,
+    FTQ_LUT_FP16_512,
+    FTQ_LUT_FP16_1024,
+    FTQ_LUT_INT8_512,
+    FTQ_LUT_INT8_1024,
+    FTQ_SCALE_FP32,
+    FtqFormat,
+    FtqRowMeta,
+    FtqSectionSpans,
+    FtqTensorC,
+    Tensor,
+    _builtin_lut_view,
+    _check,
+    _lib,
+    _tile_rows,
+    rate_info,
+)
+
+FTQ_SAFETENSORS_SCHEMA_VERSION = "1"
+
+_DTYPE_TO_NP = {
+    "U8": np.dtype("<u1"),
+    "I8": np.dtype("<i1"),
+    "F16": np.dtype("<f2"),
+    "F32": np.dtype("<f4"),
+}
+
+
+def _f32_to_u32_bits(val: float) -> int:
+    return int(struct.unpack("<I", struct.pack("<f", float(val)))[0])
+
+
+def _u32_bits_to_f32(bits: int) -> float:
+    return float(struct.unpack("<f", struct.pack("<I", int(bits) & 0xFFFFFFFF))[0])
+
+
+class FtqBlobWriter:
+    """Writer for native single-tensor `.ftq` files (64B header + CRC32 + 16B aligned sections)."""
+
+    @staticmethod
+    def write(path: Union[str, os.PathLike], tensor: Tensor) -> int:
+        blob = tensor.to_bytes()
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(blob)
+        return len(blob)
+
+
+class SafetensorsWriter:
+    """Zero-dependency HuggingFace Safetensors v1 writer implementing the FTQ v1 model schema.
+
+    Compatible with vLLM, SGLang, MLX, Candle/mistral.rs, HuggingFace Hub, and `FtqReader`.
+    """
+
+    def __init__(self) -> None:
+        self._entries: Dict[str, Tuple[Tensor, Optional[dict]]] = {}
+        self._phys_keys: set[str] = set()
+
+    def add_tensor(
+        self,
+        name: str,
+        tensor: Tensor,
+        *,
+        shard: Optional[dict] = None,
+    ) -> None:
+        if not name or not isinstance(name, str):
+            raise ValueError("tensor name must be a non-empty string")
+        if name in self._entries:
+            raise ValueError(f"duplicate tensor name: {name!r}")
+        # Validate via C before accepting
+        tensor._snapshot_and_validate()
+        for suffix in ("payload", "scales", "lut", "signs_in", "signs_out", "row_meta"):
+            k = f"{name}.ftq.{suffix}"
+            if k in self._phys_keys:
+                raise ValueError(f"physical safetensors key collision: {k!r}")
+        for suffix in ("payload", "scales", "lut", "signs_in", "signs_out", "row_meta"):
+            self._phys_keys.add(f"{name}.ftq.{suffix}")
+        self._entries[name] = (tensor, shard)
+
+    def write(self, path: Union[str, os.PathLike], *, extra_metadata: Optional[Dict[str, str]] = None) -> int:
+        header: Dict[str, object] = {}
+        manifest: Dict[str, dict] = {}
+        chunks: List[bytes] = []
+        offset = 0
+
+        def emit_chunk(key: str, dtype_str: str, shape: List[int], raw_bytes: bytes) -> None:
+            nonlocal offset
+            # Safetensors requires strictly contiguous data_offsets (zero inter-tensor gaps).
+            start = offset
+            end = start + len(raw_bytes)
+            chunks.append(raw_bytes)
+            offset = end
+            header[key] = {
+                "dtype": dtype_str,
+                "shape": shape,
+                "data_offsets": [start, end],
+            }
+
+        def raw_exact_bytes(arr: np.ndarray, nbytes: int) -> bytes:
+            raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
+            if raw.nbytes < nbytes:
+                raise ValueError(f"section buffer too small: have {raw.nbytes} B, need {nbytes} B")
+            return raw[:nbytes].tobytes()
+
+        for name, (t, shard) in self._entries.items():
+            # Re-validate live tensor right before serializing and compute exact C section byte lengths.
+            tv, _ = t._snapshot_and_validate()
+            fmt = tv.fmt
+            flags = int(fmt.flags)
+            rmult = 128 if (flags & FTQ_F_ROT_OUT_128) else 16
+            cmult = 128 if (flags & FTQ_F_ROT_IN_128) else 16
+            pr = ((int(fmt.rows) + rmult - 1) // rmult) * rmult
+            pc = ((int(fmt.cols) + cmult - 1) // cmult) * cmult
+            nr = pr // 16
+            tpr = pc // 16
+
+            if flags & FTQ_F_VAR_RATE:
+                rm_raw = raw_exact_bytes(t.row_meta, nr * ctypes.sizeof(FtqRowMeta))
+                rm_arr = (FtqRowMeta * nr).from_buffer_copy(rm_raw)
+                exact_pl_bytes = 0
+                for ri in range(nr):
+                    exact_pl_bytes += tpr * int(rate_info(rate_q3=int(rm_arr[ri].rate_q3)).tile_bytes)
+            else:
+                rm_raw = None
+                exact_pl_bytes = nr * tpr * int(rate_info(rate_q3=int(fmt.rate_q3)).tile_bytes)
+
+            comps: Dict[str, str] = {}
+
+            k_pl = f"{name}.ftq.payload"
+            pl_bytes = raw_exact_bytes(t.payload, exact_pl_bytes)
+            emit_chunk(k_pl, "U8", [exact_pl_bytes], pl_bytes)
+            comps["payload"] = k_pl
+
+            k_sc = f"{name}.ftq.scales"
+            if int(fmt.scale_kind) == FTQ_SCALE_FP32:
+                sc_bytes = raw_exact_bytes(t.scales, pr * 4)
+                emit_chunk(k_sc, "F32", [pr], sc_bytes)
+            else:
+                sc_bytes = raw_exact_bytes(t.scales, pr * 2)
+                emit_chunk(k_sc, "F16", [pr], sc_bytes)
+            comps["scales"] = k_sc
+
+            if flags & FTQ_F_CUSTOM_LUT:
+                k_lut = f"{name}.ftq.lut"
+                lk = int(fmt.lut_kind)
+                M = 1024 if lk in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
+                if lk in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512):
+                    lut_bytes = raw_exact_bytes(t.lut, M * 2)
+                    emit_chunk(k_lut, "I8", [M, 2], lut_bytes)
+                else:
+                    lut_bytes = raw_exact_bytes(t.lut, M * 4)
+                    emit_chunk(k_lut, "F16", [M, 2], lut_bytes)
+                comps["lut"] = k_lut
+
+            if flags & FTQ_F_ROT_IN_128:
+                k_sin = f"{name}.ftq.signs_in"
+                sin_bytes = raw_exact_bytes(t.signs_in, pc // 8)
+                emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
+                comps["signs_in"] = k_sin
+
+            if flags & FTQ_F_ROT_OUT_128:
+                k_sout = f"{name}.ftq.signs_out"
+                sout_bytes = raw_exact_bytes(t.signs_out, pr // 8)
+                emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
+                comps["signs_out"] = k_sout
+
+            if flags & FTQ_F_VAR_RATE:
+                k_rm = f"{name}.ftq.row_meta"
+                assert rm_raw is not None
+                emit_chunk(k_rm, "U8", [nr, ctypes.sizeof(FtqRowMeta)], rm_raw)
+                comps["row_meta"] = k_rm
+
+            entry_meta: dict = {
+                "format_version": FTQ_FORMAT_VERSION,
+                "logical_shape": [int(fmt.rows), int(fmt.cols)],
+                "flags": flags,
+                "rate_q3": int(fmt.rate_q3),
+                "scale_kind": int(fmt.scale_kind),
+                "lut_kind": int(fmt.lut_kind),
+                "lut_id": int(fmt.lut_id),
+                "lut_version": int(fmt.lut_version),
+                "fine_delta_bits": _f32_to_u32_bits(fmt.fine_delta),
+                "components": comps,
+            }
+            if shard is not None:
+                entry_meta["shard"] = shard
+            manifest[name] = entry_meta
+
+        meta: Dict[str, str] = {}
+        if extra_metadata:
+            for k, v in extra_metadata.items():
+                meta[str(k)] = str(v)
+        meta["ftq.schema"] = FTQ_SAFETENSORS_SCHEMA_VERSION
+        meta["ftq.manifest"] = json.dumps(manifest, separators=(",", ":"), sort_keys=True)
+        header["__metadata__"] = meta
+
+        # Pad JSON header with spaces so data section starts on a 16-byte file offset (8 + hdr_len % 16 == 0)
+        hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        hdr_pad = (-(8 + len(hdr_bytes))) & 15
+        if hdr_pad:
+            hdr_bytes += b" " * hdr_pad
+
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(struct.pack("<Q", len(hdr_bytes)))
+            f.write(hdr_bytes)
+            for c in chunks:
+                f.write(c)
+            return f.tell()
+
+
+class _MmapOwner:
+    """Keeps the mmap alive for as long as any zero-copy Tensor view references it."""
+
+    def __init__(self, path: Path) -> None:
+        with open(path, "rb") as fp:
+            self._mm: Optional[mmap.mmap] = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+
+    def try_close(self) -> bool:
+        """Close the mmap immediately if no exported buffer views remain; otherwise defer until GC."""
+        mm = getattr(self, "_mm", None)
+        if mm is not None:
+            try:
+                mm.close()
+            except BufferError:
+                return False
+            self._mm = None
+        return True
+
+    def __del__(self) -> None:
+        try:
+            self.try_close()
+        except Exception:
+            pass
+
+
+class FtqReader:
+    """Unified zero-copy mmap reader supporting both native `.ftq` blobs and FTQ `.safetensors` files."""
+
+    def __init__(self, path: Union[str, os.PathLike]) -> None:
+        self.path = Path(path)
+        self._owner: Optional[_MmapOwner] = _MmapOwner(self.path)
+        self._view: Optional[np.ndarray] = np.frombuffer(self._owner._mm, dtype=np.uint8)
+        self._kind: str = ""
+        self._manifest: Dict[str, dict] = {}
+        self._st_header: Dict[str, dict] = {}
+        self._data_base: int = 0
+
+        try:
+            raw = self._view
+            assert raw is not None
+            if raw.nbytes >= 4 and bytes(raw[:4]) == b"FTQ1":
+                self._kind = "ftq"
+                self._names = [self.path.stem]
+            else:
+                self._parse_safetensors(raw)
+        except Exception:
+            self.close()
+            raise
+
+    _MAX_ST_HEADER_BYTES = 100 * 1024 * 1024
+    _ST_DTYPE_SIZES = {
+        "BOOL": 1, "U8": 1, "I8": 1, "F8_E5M2": 1, "F8_E4M3": 1,
+        "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+        "I32": 4, "U32": 4, "F32": 4,
+        "I64": 8, "U64": 8, "F64": 8,
+    }
+
+    @staticmethod
+    def _json_loads_no_dups(text: str):
+        def _hook(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError(f"duplicate JSON key {k!r}")
+                obj[k] = v
+            return obj
+
+        return json.loads(text, object_pairs_hook=_hook)
+
+    def _parse_safetensors(self, raw: np.ndarray) -> None:
+        if raw.nbytes < 8:
+            raise ValueError(f"file too small to be .ftq or .safetensors: {self.path}")
+        hdr_len = int(struct.unpack("<Q", bytes(raw[:8]))[0])
+        if hdr_len == 0 or hdr_len > self._MAX_ST_HEADER_BYTES or 8 + hdr_len > raw.nbytes:
+            raise ValueError(f"invalid safetensors header length {hdr_len} in {self.path}")
+        try:
+            hdr = self._json_loads_no_dups(bytes(raw[8 : 8 + hdr_len]).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError(f"invalid safetensors JSON header in {self.path}: {exc}") from exc
+        if not isinstance(hdr, dict) or "__metadata__" not in hdr:
+            raise ValueError(f"missing __metadata__ in safetensors file: {self.path}")
+        meta = hdr["__metadata__"]
+        if not isinstance(meta, dict):
+            raise ValueError(f"invalid __metadata__ in safetensors file: {self.path}")
+        schema = meta.get("ftq.schema")
+        if schema != FTQ_SAFETENSORS_SCHEMA_VERSION:
+            raise ValueError(f"unsupported ftq.schema {schema!r} (expected {FTQ_SAFETENSORS_SCHEMA_VERSION!r})")
+        if "ftq.manifest" not in meta or not isinstance(meta["ftq.manifest"], str):
+            raise ValueError("missing or non-string ftq.manifest in __metadata__")
+        try:
+            manifest = self._json_loads_no_dups(meta["ftq.manifest"])
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError(f"invalid ftq.manifest JSON in {self.path}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise ValueError("invalid ftq.manifest JSON")
+
+        # Validate complete safetensors table: dtype, shape vs byte span, no overlaps, no gaps.
+        data_len = raw.nbytes - (8 + hdr_len)
+        spans: List[Tuple[int, int, str]] = []
+        for key, info in hdr.items():
+            if key == "__metadata__":
+                continue
+            if not isinstance(info, dict):
+                raise ValueError(f"invalid tensor header entry for {key!r}")
+            dtype_str = info.get("dtype")
+            if dtype_str not in self._ST_DTYPE_SIZES:
+                raise ValueError(f"unsupported safetensors dtype {dtype_str!r} for {key!r}")
+            shape = info.get("shape")
+            if not isinstance(shape, list) or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape):
+                raise ValueError(f"invalid shape {shape!r} for {key!r}")
+            offsets = info.get("data_offsets")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not all(isinstance(x, int) and not isinstance(x, bool) for x in offsets)
+            ):
+                raise ValueError(f"invalid data_offsets {offsets!r} for {key!r}")
+            lo, hi = offsets[0], offsets[1]
+            expected_bytes = self._ST_DTYPE_SIZES[dtype_str]
+            for d in shape:
+                expected_bytes *= d
+            if lo < 0 or hi < lo or hi > data_len or (hi - lo) != expected_bytes:
+                raise ValueError(f"invalid byte range [{lo}, {hi}) for {key!r} (expected {expected_bytes} B)")
+            spans.append((lo, hi, key))
+        spans.sort(key=lambda s: (s[0], s[1]))
+        cursor = 0
+        for lo, hi, key in spans:
+            if lo != cursor:
+                raise ValueError(f"non-contiguous or overlapping safetensors offset for {key!r}: got {lo}, expected {cursor}")
+            cursor = hi
+        if cursor != data_len:
+            raise ValueError(f"safetensors data size mismatch: tensor spans end at {cursor}, file data is {data_len}")
+
+        self._kind = "safetensors"
+        self._st_header = hdr
+        self._manifest = manifest
+        self._data_base = 8 + hdr_len
+        self._names = list(manifest.keys())
+
+    @property
+    def kind(self) -> str:
+        return self._kind
+
+    def keys(self) -> List[str]:
+        return list(self._names)
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._names
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._names)
+
+    def _slice_st(self, key: object, expect_dtype: str, align: int, expect_shape: Optional[List[int]] = None) -> np.ndarray:
+        if self._view is None or self._owner is None:
+            raise ValueError("FtqReader is closed")
+        if not isinstance(key, str) or key == "__metadata__" or key not in self._st_header:
+            raise ValueError(f"missing or invalid safetensors component {key!r}")
+        info = self._st_header[key]
+        if info.get("dtype") != expect_dtype:
+            raise ValueError(f"component {key!r} has dtype {info.get('dtype')!r}, expected {expect_dtype!r}")
+        if expect_shape is not None and info.get("shape") != expect_shape:
+            raise ValueError(f"component {key!r} has shape {info.get('shape')!r}, expected {expect_shape!r}")
+        lo, hi = info["data_offsets"]
+        abs_lo = self._data_base + int(lo)
+        abs_hi = self._data_base + int(hi)
+        if lo < 0 or hi < lo or abs_hi > self._view.nbytes:
+            raise ValueError(f"component {key!r} offsets out of range")
+        arr = self._view[abs_lo:abs_hi]
+        if align > 1 and (arr.ctypes.data % align) != 0:
+            arr = arr.copy()
+        return arr
+
+    @staticmethod
+    def _req_int_range(val: object, name: str, lo: int, hi: int) -> int:
+        if not isinstance(val, int) or isinstance(val, bool) or val < lo or val > hi:
+            raise ValueError(f"manifest field {name!r} out of range [{lo}, {hi}]: {val!r}")
+        return int(val)
+
+    def get_tensor(self, name: Optional[str] = None) -> Tensor:
+        if self._view is None or self._owner is None:
+            raise ValueError("FtqReader is closed")
+        if self._kind == "ftq":
+            if name is not None and name != self._names[0]:
+                raise KeyError(name)
+            t = Tensor.from_buffer(self._view)
+            t._owner_blob = (t._owner_blob, self._owner)
+            return t
+
+        if name is None:
+            if len(self._names) != 1:
+                raise ValueError("safetensors archive contains multiple tensors; specify name=")
+            name = self._names[0]
+        if name not in self._manifest:
+            raise KeyError(name)
+
+        ent = self._manifest[name]
+        if not isinstance(ent, dict):
+            raise ValueError(f"invalid manifest entry for {name!r}")
+        if self._req_int_range(ent.get("format_version"), "format_version", 0, 0xFFFF) != FTQ_FORMAT_VERSION:
+            raise ValueError(f"unsupported format_version {ent.get('format_version')} for {name!r}")
+        ls = ent.get("logical_shape")
+        if not isinstance(ls, list) or len(ls) != 2:
+            raise ValueError(f"invalid logical_shape {ls!r} for {name!r}")
+        rows = self._req_int_range(ls[0], "logical_shape[0]", 1, 0xFFFFFFFF)
+        cols = self._req_int_range(ls[1], "logical_shape[1]", 1, 0xFFFFFFFF)
+        rate_q3 = self._req_int_range(ent.get("rate_q3"), "rate_q3", 0, 0xFFFF)
+        flags = self._req_int_range(ent.get("flags"), "flags", 0, 0xFFFFFFFF)
+        scale_kind = self._req_int_range(ent.get("scale_kind"), "scale_kind", 0, 0xFF)
+        lut_kind = self._req_int_range(ent.get("lut_kind"), "lut_kind", 0, 0xFF)
+        lut_id = self._req_int_range(ent.get("lut_id"), "lut_id", 0, 0xFFFF)
+        lut_version = self._req_int_range(ent.get("lut_version"), "lut_version", 0, 0xFFFF)
+        fine_delta_bits = self._req_int_range(ent.get("fine_delta_bits"), "fine_delta_bits", 0, 0xFFFFFFFF)
+
+        fmt = FtqFormat()
+        _lib().ftq_format_init(ctypes.byref(fmt), rows, cols, rate_q3)
+        fmt.flags = flags
+        fmt.scale_kind = scale_kind
+        fmt.lut_kind = lut_kind
+        fmt.lut_id = lut_id
+        fmt.lut_version = lut_version
+        fmt.fine_delta = _u32_bits_to_f32(fine_delta_bits)
+
+        rmult = 128 if (flags & FTQ_F_ROT_OUT_128) else 16
+        cmult = 128 if (flags & FTQ_F_ROT_IN_128) else 16
+        pr = ((rows + rmult - 1) // rmult) * rmult
+        pc = ((cols + cmult - 1) // cmult) * cmult
+
+        comps = ent.get("components")
+        if not isinstance(comps, dict):
+            raise ValueError(f"invalid components dict for {name!r}")
+
+        def _req_comp(field: str) -> str:
+            key = comps.get(field)
+            if not isinstance(key, str) or not key:
+                raise ValueError(f"missing or invalid component {field!r} for {name!r}")
+            return key
+
+        pl_key = _req_comp("payload")
+        payload = self._slice_st(pl_key, "U8", 4)
+        if len(self._st_header[pl_key]["shape"]) != 1:
+            raise ValueError(f"component {pl_key!r} must be 1D U8")
+        sc_dtype = "F32" if fmt.scale_kind == FTQ_SCALE_FP32 else "F16"
+        sc_align = 4 if fmt.scale_kind == FTQ_SCALE_FP32 else 2
+        scales = self._slice_st(_req_comp("scales"), sc_dtype, sc_align, expect_shape=[pr])
+
+        lut = None
+        if fmt.flags & FTQ_F_CUSTOM_LUT:
+            lut_dtype = "I8" if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else "F16"
+            lut_align = 1 if lut_dtype == "I8" else 2
+            M = 1024 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
+            lut = self._slice_st(_req_comp("lut"), lut_dtype, lut_align, expect_shape=[M, 2])
+
+        signs_in = self._slice_st(_req_comp("signs_in"), "U8", 1, expect_shape=[pc // 8]) if (fmt.flags & FTQ_F_ROT_IN_128) else None
+        signs_out = self._slice_st(_req_comp("signs_out"), "U8", 1, expect_shape=[pr // 8]) if (fmt.flags & FTQ_F_ROT_OUT_128) else None
+        row_meta = (
+            self._slice_st(_req_comp("row_meta"), "U8", 8, expect_shape=[pr // 16, ctypes.sizeof(FtqRowMeta)])
+            if (fmt.flags & FTQ_F_VAR_RATE)
+            else None
+        )
+
+        # Validate every section's exact length, alignment & provenance via C ftq_tensor_from_sections!
+        spans = FtqSectionSpans(
+            payload=payload.ctypes.data, payload_bytes=payload.nbytes,
+            scales=scales.ctypes.data, scales_bytes=scales.nbytes,
+            lut=lut.ctypes.data if lut is not None else None, lut_bytes=lut.nbytes if lut is not None else 0,
+            signs_in=signs_in.ctypes.data if signs_in is not None else None,
+            signs_in_bytes=signs_in.nbytes if signs_in is not None else 0,
+            signs_out=signs_out.ctypes.data if signs_out is not None else None,
+            signs_out_bytes=signs_out.nbytes if signs_out is not None else 0,
+            row_meta=row_meta.ctypes.data if row_meta is not None else None,
+            row_meta_bytes=row_meta.nbytes if row_meta is not None else 0,
+        )
+        tv = FtqTensorC()
+        _check(_lib().ftq_tensor_from_sections(ctypes.byref(fmt), ctypes.byref(spans), ctypes.byref(tv)))
+
+        if lut is None:
+            lut = _builtin_lut_view(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
+
+        return Tensor(
+            fmt=fmt,
+            payload=payload,
+            scales=scales,
+            lut=lut,
+            signs_in=signs_in,
+            signs_out=signs_out,
+            row_meta=row_meta,
+            _owner_blob=self._owner,
+        )
+
+    def get_shard_info(self, name: str) -> Optional[dict]:
+        if self._kind != "safetensors":
+            return None
+        return self._manifest[name].get("shard")
+
+    def close(self) -> None:
+        self._view = None
+        if self._owner is not None:
+            self._owner.try_close()
+            self._owner = None
+
+    def __enter__(self) -> "FtqReader":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+def open_reader(path: Union[str, os.PathLike]) -> FtqReader:
+    """Open a `.ftq` single-tensor file or FTQ `.safetensors` archive with the unified reader."""
+    return FtqReader(path)

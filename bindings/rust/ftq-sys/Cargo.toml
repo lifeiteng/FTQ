@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+[package]
+name = "ftq-sys"
+version = "1.0.0"
+edition = "2021"
+description = "Raw C11 FFI bindings to libftq (Flexible Trellis Quantization)"
+license = "AGPL-3.0-only"
+repository = "https://github.com/lifeiteng/FTQ"
+links = "ftq"
+include = ["Cargo.toml", "build.rs", "src/**", "LICENSE", "NOTICE"]
+
+[dependencies]

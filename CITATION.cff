@@ -8,7 +8,8 @@ authors:
 repository-code: "https://github.com/lifeiteng/FTQ"
 url: "https://github.com/lifeiteng/FTQ"
 license: AGPL-3.0-only
-date-released: "2026-12-02"
+version: "1.0.0"
+date-released: "2026-12-05"
 keywords:
   - quantization
   - trellis quantization

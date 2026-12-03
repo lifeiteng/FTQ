@@ -1,0 +1,36 @@
+# FTQ Architecture & Language Design
+
+## 1. Language Choice: C11 Public ABI + C++17 Restricted-Subset Core + Zero-Copy Bindings
+
+A key design question for a cross-platform quantization library is whether to write the core in **C**, **C++**, or **Rust**. FTQ adopts a layered architecture designed to expose a single native C/GPU runtime with thin bindings across languages:
+
+| Layer | Implementation Language | Rationale |
+|---|---|---|
+| **Public ABI (`include/ftq/ftq.h`)** | Pure **C11** (`extern "C"`, fixed POD structs, `struct_size` + `abi_version`) | Universal FFI target across C, C++, Rust, Python, Go, Swift, Zig, llama.cpp, PyTorch, and TensorRT-LLM with zero name mangling and stable ABI. |
+| **Core Engine (`src/core/`)** | **C++17** restricted subset (`-fno-exceptions -fno-rtti`) | Enables compile-time template specialization and clean RAII internals with C-equivalent binary footprint and zero runtime overhead. |
+| **CPU SIMD (`src/simd/`)** | Per-ISA C++17 translation units (**NEON**, **AVX2+FMA**, **AVX-512**) | Separate compilation units prevent COMDAT ISA instruction bleed; runtime CPUID/feature dispatch selects the fastest kernel safely on every host. |
+| **GPU Backends (`src/metal/`, `src/cuda/`)** | **Objective-C++ / MSL** (Apple Silicon) & **CUDA C++17** (`sm_80/86/89/120`) | Direct native access to Metal simdgroup shuffles, CUDA `__hfma2` / `__shfl_sync`, and zero-copy device pointers without FFI marshaling overhead. |
+| **High-Level Wrappers** | **C++17 (`ftq.hpp`)**, **Python (`ctypes` + NumPy)**, **Rust (`ftq-sys` + safe `ftq`)** | Zero-copy views over caller-owned buffers and `.ftq` blobs; Python releases the GIL automatically around all C calls. |
+
+Why not pure Rust for the core? Both **CUDA** (`nvcc`) and **Apple Metal** (`Objective-C++`) are native C/C++ ecosystems, and major inference engines (`llama.cpp`, `ccv`, `vLLM`/`PyTorch`, `TensorRT-LLM`) link directly against C/C++ static/shared libraries. Writing the core in C11/C++17 with thin idiomatic Rust (`ftq-sys` + `ftq`) and Python bindings gives **100% native speed in every ecosystem** from a single source of truth.
+
+---
+
+## 2. Core Algorithmic & Hardware Co-Design
+
+1. **Unified Split-Trellis (1.000 – 8.000 bpw @ 0.125 step)**:
+   - Low bitrates (`1.000–2.875 bpw`) use a pure 16-state-bit tail-biting trellis.
+   - Mid-to-high bitrates (`3.000–8.000 bpw`) pair a fixed fast coarse trellis (`nc = 32` for all integer rates `3..8 bpw`) with `1..6` plane-major fine bits.
+   - Exact predecessor-group-min $O(2^{16})$ 2-pass tail-biting Viterbi encoder with alternating closed-form `(scale, fine_delta)` refinement, plus optional diagonal importance / block-LDLQ curvature weighting and beam-2048 / beam-512 fast presets.
+2. **Single-Load Folded `half2` Emitter & Four Symmetric Versioned Codebooks**:
+   - One 32-bit multiply (`0x61C88647u`), one 32-bit `half2` LUT read (from shared/threadgroup memory), and one sign XOR (`^ (h & 0x80008000u)`) decode two weights simultaneously.
+   - Four symmetric built-in Gaussian pair tables explicitly versioned by `(lut_id, lut_version)`: `FTQ_LUT_INT8_1024` (default, 2 KB) & `FTQ_LUT_INT8_512` (1 KB) on an exact dyadic $2^{-6}$ INT8 grid for single-pass lossless W8A8 prefill + zero-overhead `half2` decode; `FTQ_LUT_FP16_1024` (4 KB) & `FTQ_LUT_FP16_512` (2 KB) for high-precision 6–8 bpw or FP16/BF16 prefill.
+   - Supports per-tensor custom empirical or externally learned LUTs (`FTQ_F_CUSTOM_LUT`, `lut_id = 0`) for unrotated heavy-tail weight distributions.
+3. **Zero-I2F High-Occupancy GPU Kernels**:
+   - **Coalesced 16-lane row-per-lane mapping**: 16 consecutive lanes decode the 16 rows of one tile in lockstep; row `r` obtains row `(r - 1) & 15`'s coarse word via 1-cycle warp shuffle (`simd_shuffle` / `__shfl_sync`) with zero redundant global memory reads.
+   - **Half2 fused coarse + fine dot**: fine sub-planes decompose algebraically via tiny shared-memory `half4`/`half2` LUTs (`f1[16]` 128 B, `f2[16]` 64 B, `f4[256]` 1 KB), eliminating scalar int-to-float conversions and bit-merging.
+   - **On-GPU warp-shuffle FWHT-128**: 32 lanes × 4 floats/lane, 5 XOR shuffle stages + 2 register butterfly stages, zero shared memory.
+4. **Caller-Owned Workspace & Pluggable Concurrency**:
+   - Hot inference and encode APIs (`ftq_decode_f32`, `ftq_gemv_f32`, `ftq_encode_f32`) accept an `ftq_exec` carrying caller-owned scratch workspace (queried via `ftq_workspace_size`) and a pluggable `parallel_for` callback (or built-in `ftq_pool`).
+5. **PyTorch + Triton / MPS Offline Encoder (`bindings/python/ftq/torch_encode.py`)**:
+   - Offline model quantization runs directly on GPU in PyTorch `>=2.10` (with fused Triton kernels on CUDA and vectorized PyTorch fallback on Apple Silicon MPS), natively consuming `FP32`, `BF16`, `FP16`, block-scaled `FP8`, `MXFP4`, and `NVFP4` tensors and emitting bit-exact `FTQ1` blobs consumed directly by the C/Metal/CUDA runtime.

@@ -1,0 +1,152 @@
+# FTQ v1.0 Binary Format Specification (`.ftq`)
+
+This document specifies the exact bit-level representation of **FTQ v1.0** (`ABI_VERSION = 1`) tensors so that any conforming decoder in C, C++, Rust, Python, Metal, or CUDA produces **bit-identical** decoded weights in the stored domain.
+
+---
+
+## 1. Tensor Geometry & Padding
+
+- Logical tensor shape: `rows (N) × cols (K)`.
+- Base tile size: **`16 × 16`** (`256` weights per tile), stored in **row-major tile order** (`tile_rows = padded_rows / 16`, `tiles_per_row = padded_cols / 16`).
+- Alignment / padding:
+  - `padded_rows = align_up(rows, (flags & FTQ_F_ROT_OUT_128) ? 128 : 16)`
+  - `padded_cols = align_up(cols, (flags & FTQ_F_ROT_IN_128)  ? 128 : 16)`
+  - Out-of-bounds logical rows/cols are zero-padded prior to optional FWHT-128 rotation.
+
+---
+
+## 2. Unified 1.000 – 8.000 bpw Split-Trellis Rate Schedule
+
+Every rate is encoded as an exact fixed-point integer **`rate_q3 ∈ [8, 64]`** where `bpw = rate_q3 / 8.0` (exact `0.125` bpw granularity across all 57 rates):
+
+```c
+fine_bits    = (rate_q3 < 24) ? 0 : (rate_q3 - 16) / 8;   // 0..6
+nc           = (rate_q3 - 8 * fine_bits) * 2;              // 16..46 (always even)
+coarse_words = nc / 2;                                     // uint32_t words per tile
+fine_words   = 8 * fine_bits;                              // uint32_t words per tile
+tile_bytes   = 4 * rate_q3;                                // EXACT, zero padding!
+```
+
+| Rate Range (bpw) | `rate_q3` | `nc` | `fine_bits` | Tile Size | Notes |
+|---:|---:|---:|---:|---:|---|
+| 1.000 – 2.875 | 8 – 23 | 16 – 46 | 0 | 32 – 92 B | Pure tail-biting trellis |
+| **2.000** | **16** | **32** | **0** | **64 B** | Fast path (`nc == 32`: 1 coarse word/row) |
+| **3.000** | **24** | **32** | **1** | **96 B** | Fast path (`nc == 32` + 1-bit plane) |
+| **4.000** | **32** | **32** | **2** | **128 B** | Fast path (`nc == 32` + 2-bit plane) |
+| **5.000** | **40** | **32** | **3** | **160 B** | Fast path (`nc == 32` + 2b + 1b planes) |
+| **6.000** | **48** | **32** | **4** | **192 B** | Fast path (`nc == 32` + 4b lo/hi planes) |
+| **7.000** | **56** | **32** | **5** | **224 B** | Fast path (`nc == 32` + 4b + 1b planes) |
+| **8.000** | **64** | **32** | **6** | **256 B** | Fast path (`nc == 32` + 4b + 2b planes) |
+
+All integer rates `2, 3, 4, 5, 6, 7, 8 bpw` share `nc == 32` (exactly **1 `uint32_t` coarse word per 16-weight row**, zero cross-word bit-funneling, 16-branch exact Viterbi).
+
+---
+
+## 3. Tile Bitstream Layout
+
+Each `16 × 16` tile consists of two contiguous little-endian sections:
+
+### 3.1 Coarse Tail-Biting Trellis Stream (`4 * coarse_words` bytes)
+- `V = 2` weights per trellis step (`128` pairs per tile, indexed `j = r * 8 + i` for row `r ∈ [0, 15]`, pair `i ∈ [0, 7]`).
+- `L = 16`-bit shift register over a **tail-biting circular ring** of `B_c = 16 * nc` bits stored MSB-first in `coarse_words = nc / 2` little-endian `uint32_t` words (`bit 0` is bit 31 of `cw[0]`).
+- Pair `j` ends at bit `end_bit = ((j + 1) * nc) >> 3`. Its 16-bit state `s` is the 16-bit window `[end_bit - 16, end_bit)` modulo `B_c`.
+- At `nc == 32` (`16` words `cw[0..15]`):
+  ```c
+  uint32_t prev = cw[(r - 1) & 15];
+  uint32_t curr = cw[r];
+  uint64_t bits = ((uint64_t)(prev & 0xFFFFu) << 32) | curr;
+  uint16_t s_i  = (uint16_t)((bits >> (28 - 4 * i)) & 0xFFFFu); // i = 0..7
+  ```
+  On GPU warps/simdgroups with 16 lanes = 16 rows, `prev` is fetched via a single warp shuffle (`simd_shuffle` / `__shfl_sync`) with **zero extra global loads**.
+
+### 3.2 Single-Load Fibonacci-Quadrant Folded Emitter
+Each 16-bit state `s` emits a pair `(w0_c, w1_c)` from a positive-quadrant magnitude pair LUT (`a[m], b[m] >= 0`):
+```c
+uint32_t h   = (uint32_t)s * 0x61C88647u;
+uint32_t idx = (h >> shift) & mask;   // shift=21, mask=1023 (*_1024); shift=22, mask=511 (*_512)
+// Sign bits folded directly into IEEE binary16 half2 sign bits (1 load + 1 mul + 1 XOR):
+uint32_t pair_h2 = lut_half2[idx] ^ (h & 0x80008000u);
+```
+Four symmetric canonical built-in Gaussian pair tables (`M = 1024` or `512`):
+- `u_m = 0.5 + 0.5 * (m + 0.5) / M`
+- `v_m = 0.5 + 0.5 * frac(m * phi + 0.5 / M)`, where `phi = (sqrt(5) - 1) / 2`
+- `FTQ_LUT_INT8_1024` (default, 2 KB) and `FTQ_LUT_INT8_512` (1 KB): quantized to exact integer magnitudes `q_i8 ∈ [0..127]`, mapped losslessly into FP16/FP32 by exact dyadic factor `2^-6` (`1/64`) so Prefill `dequant_i8` is single-pass exact and Decode `half2` GEMV runs with zero extra instructions.
+- `FTQ_LUT_FP16_1024` (4 KB) and `FTQ_LUT_FP16_512` (2 KB): `(Phi^-1(u_m), Phi^-1(v_m))` rounded to IEEE binary16 with sign bit cleared (ideal for 6–8 bpw or FP16/BF16 Prefill).
+
+### 3.3 Plane-Major Coalesced Fine Sub-Planes (`32 * fine_bits` bytes)
+Immediately following the coarse words, fine quantization codes `u[r][c] ∈ [0, 2^fb - 1]` are packed **plane-major across the 16 rows** (`r = 0..15`), ensuring every sub-plane is unit-stride coalesced across 16 GPU lanes:
+
+| `fine_bits` | Sub-Plane Sequence (contiguous bytes) | Total Fine Bytes | Reconstruction `u[r][c]` |
+|---:|---|---:|---|
+| 0 | *(none)* | 0 B | `0` |
+| 1 | `u16 b1[16]` | 32 B | `(b1[r] >> c) & 1` |
+| 2 | `u32 b2[16]` | 64 B | `(b2[r] >> (2*c)) & 3` |
+| 3 | `u32 b2[16]`, `u16 b1[16]` | 96 B | `b2 \| (b1 << 2)` |
+| 4 | `u32 b4_lo[16]`, `u32 b4_hi[16]` | 128 B | `c<8 ? (lo>>(4*c))&15 : (hi>>(4*(c-8)))&15` |
+| 5 | `u32 b4_lo[16]`, `u32 b4_hi[16]`, `u16 b1[16]` | 160 B | `b4 \| (b1 << 4)` |
+| 6 | `u32 b4_lo[16]`, `u32 b4_hi[16]`, `u32 b2[16]` | 192 B | `b4 \| (b2 << 4)` |
+
+Final reconstructed weight in stored domain:
+```c
+w[r][c] = row_scale[row0 + r] * (w_coarse + fine_delta * ((float)u[r][c] - 0.5f * ((1 << fb) - 1)));
+```
+
+---
+
+## 4. Optional Orthonormal FWHT-128 Rotation
+
+When `FTQ_F_ROT_IN_128` and/or `FTQ_F_ROT_OUT_128` are set:
+- Forward transform: $R = H_{128} \operatorname{diag}(s)$, where $H_{128}$ is the normalized Sylvester Hadamard matrix ($H_{128}^2 = I$) and $s_i \in \{+1, -1\}$ is packed as 1 bit per element (`bit == 1` $\Rightarrow -1$).
+- Stored matrix: $W' = R_{\text{out}} W R_{\text{in}}^T$.
+- Fused GEMV: $y = R_{\text{out}}^T (W' (R_{\text{in}} x))$ where $R^T = \operatorname{diag}(s) H_{128}$.
+
+---
+
+## 5. Self-Contained `.ftq` Blob Container
+
+64-byte little-endian header followed by 16-byte-aligned sections:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | Magic `"FTQ1"` (`0x31515446`) |
+| 4 | 4 | `format_version` (`FTQ_FORMAT_VERSION = 1`) |
+| 8 | 32 | `ftq_format` fields (explicit little-endian serialization): `struct_size(4)`, `abi_version(4)`, `rows(4)`, `cols(4)`, `flags(4)`, `rate_q3(2)`, `lut_kind(1)`, `scale_kind(1)`, `fine_delta(4)`, `lut_id(2)` at offset 36, `lut_version(2)` at offset 38 |
+| 40 | 8 | `payload_bytes` (exact section length) |
+| 48 | 8 | `scales_bytes` (exact section length) |
+| 56 | 4 | IEEE 802.3 CRC32 over the entire `[0 .. blob_bytes)` blob with bytes `[56..60)` zeroed |
+| 60 | 4 | `flags_ext` (bit 0 = has embedded custom `[lut]` section; all upper bits must be 0) |
+
+**Explicit Codebook Provenance & Backward Compatibility**:
+- Built-in codebooks always record explicit `(lut_kind, lut_id, lut_version)` in the 64-byte header (e.g., `lut_id = FTQ_LUT_ID_GAUSS_FIB (1)`, `lut_version = FTQ_LUT_VER_V1 (1)`) with `flags_ext = 0` (zero embedded table bytes). Decoders preserve immutable historical built-in tables by `(lut_id, lut_version)`, reject unknown revisions with `FTQ_E_UNSUPPORTED`, and always bind `ftq_tensor.lut` to the resolved non-NULL table pointer in memory (`ftq_builtin_lut_resolve`).
+- Custom / empirical / learned codebooks set `FTQ_F_CUSTOM_LUT`, `lut_id = FTQ_LUT_ID_CUSTOM (0)`, `lut_version = 0`, `flags_ext = 1`, and embed the raw positive-quadrant pair table in the `[lut]` section (`1024/2048/4096 B` per `lut_kind`).
+
+Sections (each padded to 16-byte boundary; zero-copy `ftq_blob_read` requires the blob base pointer to be at least 8-byte aligned):
+`[payload] [scales] [lut?] [signs_in?] [signs_out?] [row_meta?]`
+
+- **`row_meta` binary layout** (`padded_rows / 16` contiguous 16-byte little-endian records, present iff `FTQ_F_VAR_RATE`):
+  - Offset `0..7`: `uint64_t byte_offset` (monotonically contiguous from `0`; final row end must equal `payload_bytes`)
+  - Offset `8..11`: `float fine_delta` (finite `>= 0.0f`)
+  - Offset `12..13`: `uint16_t rate_q3` (`8..64`)
+  - Offset `14..15`: `uint8_t reserved[2]` (must be `0, 0`)
+- **Exact INT8 Grid Rule (`dequant_i8` / `dequant_i8_ex`)**:
+  - A tile-row uses single-pass lossless INT8 dequant (`scale = row_scale / 64`, `q8 ∈ [-127, 127]`) iff `lut_kind ∈ {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512}` AND (`fine_bits == 0` OR `0 <= fine_delta <= 256.0` with `fine_delta * 64` an exact non-negative even integer `2 * half_step` within `1e-4`). Otherwise all backends (CPU, Metal, CUDA) fall back identically per tile-row to two-pass per-row absmax quantization over the requested extent.
+- **Rotated Prefill GEMM Contract (`FTQ_DEQUANT_PADDED`)**:
+  - For non-128-multiple matrices with `FTQ_F_ROT_IN_128` or `FTQ_F_ROT_OUT_128`, stored rotated weights are non-zero in the padded region `[padded_rows, padded_cols]`. Prefill GEMM MUST request `FTQ_DEQUANT_PADDED` (or `FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED`): zero-pad `X[M, K]` to `[M, padded_cols]` → input FWHT-128 → GEMM against full `[padded_rows, padded_cols]` stored weights (applying row & token scales before output rotation) → inverse output FWHT-128 → crop to `[M, rows]`.
+
+---
+
+## 6. Model-Level HuggingFace Safetensors v1 Schema
+
+To store multi-layer models natively for **vLLM, SGLang, TensorRT-LLM, MLX, Candle/mistral.rs**, and `ftq.open_reader`:
+
+- `__metadata__["ftq.schema"] = "1"`
+- `__metadata__["ftq.manifest"]` = UTF-8 JSON string mapping each logical weight name `<name>` to:
+  - `format_version` (`1`), `logical_shape: [rows, cols]`, `flags`, `rate_q3`, `scale_kind`, `lut_kind`, `lut_id`, `lut_version`, `fine_delta_bits` (exact IEEE-754 `uint32` bit pattern of `fine_delta`), `components` (map of section role to exact safetensors key), and optional `shard` (`{global_shape, offset, rotation_scope}`).
+- Physical safetensors components (packed contiguously with zero inter-tensor gaps per the official Safetensors specification; the JSON header is space-padded so the data section starts on a 16-byte file offset):
+  - `<name>.ftq.payload` (`U8[payload_bytes]`)
+  - `<name>.ftq.scales` (`F16[padded_rows]` or `F32[padded_rows]`)
+  - `<name>.ftq.lut` (`I8[M, 2]` or `F16[M, 2]`, present iff `FTQ_F_CUSTOM_LUT`)
+  - `<name>.ftq.signs_in` (`U8[padded_cols / 8]`, present iff `FTQ_F_ROT_IN_128`)
+  - `<name>.ftq.signs_out` (`U8[padded_rows / 8]`, present iff `FTQ_F_ROT_OUT_128`)
+  - `<name>.ftq.row_meta` (`U8[padded_rows / 16, 16]`, present iff `FTQ_F_VAR_RATE`)
+- Readers bind external spans via C11 `ftq_tensor_from_sections()` so `.ftq` blobs and `.safetensors` models share identical validation and zero-copy semantics.

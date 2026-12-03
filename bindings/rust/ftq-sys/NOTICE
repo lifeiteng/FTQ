@@ -1,0 +1,25 @@
+FTQ - Flexible Trellis Quantization
+Copyright (C) 2026 Feiteng Li
+https://github.com/lifeiteng/FTQ
+
+SPDX-License-Identifier: AGPL-3.0-only
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 of the License only.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+details.
+
+Additional term (GNU AGPL-3.0, Section 7(b)):
+Any copy, modified version, or work based on this program must preserve this
+NOTICE file, or an equivalent legal notice and author attribution that names
+"FTQ - Flexible Trellis Quantization" by Feiteng Li and links to
+https://github.com/lifeiteng/FTQ, in that material and in any Appropriate
+Legal Notices (as defined in Section 0 of the GNU AGPL-3.0) displayed by
+works containing it.
+
+Commercial licenses that are not subject to the AGPL-3.0-only are available
+from the copyright holder. See LICENSING.md.
