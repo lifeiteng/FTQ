@@ -76,12 +76,12 @@ int ftq_test_cuda_interop(void) {
            "cudaMemcpy blob");
 
     ftq_cuda_tensor *ct_blob = nullptr;
-    CCHECK(ftq_cuda_tensor_from_dev_blob(ctx, blob.data(), d_blob_base + kBlobOff, blob_bytes, &ct_blob) == FTQ_OK,
-           "ftq_cuda_tensor_from_dev_blob");
+    CCHECK(ftq_cuda_tensor_from_device_blob(ctx, blob.data(), d_blob_base + kBlobOff, blob_bytes, &ct_blob) == FTQ_OK,
+           "ftq_cuda_tensor_from_device_blob");
 
-    /* 2. Also test ftq_cuda_tensor_from_dev_ptrs directly (vLLM / PyTorch path) */
+    /* 2. Also test ftq_cuda_tensor_from_device_ptrs directly (vLLM / PyTorch path) */
     {
-        ftq_cuda_dev_spans sp{};
+        ftq_cuda_device_spans sp{};
         const uint8_t *db = d_blob_base + kBlobOff;
         sp.d_payload = db + lay.payload_offset;     sp.payload_bytes = lay.payload_bytes;
         sp.d_scales = db + lay.scales_offset;       sp.scales_bytes = lay.scales_bytes;
@@ -89,18 +89,18 @@ int ftq_test_cuda_interop(void) {
         sp.d_signs_in = db + lay.signs_in_offset;   sp.signs_in_bytes = lay.signs_in_bytes;
         sp.d_signs_out = db + lay.signs_out_offset; sp.signs_out_bytes = lay.signs_out_bytes;
         ftq_cuda_tensor *ct_ptrs = nullptr;
-        CCHECK(ftq_cuda_tensor_from_dev_ptrs(ctx, &lay.fmt, &sp, &ct_ptrs) == FTQ_OK,
-               "ftq_cuda_tensor_from_dev_ptrs");
+        CCHECK(ftq_cuda_tensor_from_device_ptrs(ctx, &lay.fmt, &sp, &ct_ptrs) == FTQ_OK,
+               "ftq_cuda_tensor_from_device_ptrs");
         std::vector<float> cpu_rot((size_t)R * C), gpu_rot((size_t)R * C);
         CCHECK(ftq_decode_f32(&tv, 0, 0, cpu_rot.data(), (ptrdiff_t)(C * sizeof(float)),
                               FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu dec");
         CCHECK(ftq_cuda_decode_f32(ctx, ct_ptrs, gpu_rot.data(), FTQ_DECODE_KEEP_ROTATED) == FTQ_OK, "cuda ptrs dec");
         CCHECK(std::memcmp(cpu_rot.data(), gpu_rot.data(), cpu_rot.size() * sizeof(float)) == 0,
-               "CUDA from_dev_ptrs decode bit-identical to CPU");
+               "CUDA from_device_ptrs decode bit-identical to CPU");
         ftq_cuda_tensor_destroy(ct_ptrs);
     }
 
-    /* 3. Also test variable-rate zero-copy wrap via from_dev_blob */
+    /* 3. Also test variable-rate zero-copy wrap via from_device_blob */
     {
         std::vector<float> Wv(32u * 32u);
         for (size_t i = 0; i < Wv.size(); ++i) Wv[i] = 0.25f * std::sin((float)(i * 5 + 2));
@@ -122,17 +122,17 @@ int ftq_test_cuda_interop(void) {
         CCHECK(cudaMalloc(&d_vb, vb_sz) == cudaSuccess, "cudaMalloc var blob");
         CCHECK(cudaMemcpy(d_vb, vb.data(), vb_sz, cudaMemcpyHostToDevice) == cudaSuccess, "cudaMemcpy var blob");
         ftq_cuda_tensor *ct_v = nullptr;
-        CCHECK(ftq_cuda_tensor_from_dev_blob(ctx, vb.data(), d_vb, vb_sz, &ct_v) == FTQ_OK, "var from_dev_blob");
+        CCHECK(ftq_cuda_tensor_from_device_blob(ctx, vb.data(), d_vb, vb_sz, &ct_v) == FTQ_OK, "var from_device_blob");
         std::vector<int8_t> cq(32u * 32u), gq(32u * 32u);
         std::vector<float> cs(32u), gs(32u);
-        CCHECK(ftq_dequant_i8(&tvv, 0, 0, cq.data(), 32, cs.data(), nullptr) == FTQ_OK, "cpu var dq_i8");
+        CCHECK(ftq_dequant_i8(&tvv, 0, 0, cq.data(), 32, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu var dq_i8");
         CCHECK(ftq_cuda_dequant_i8(ctx, ct_v, gq.data(), gs.data()) == FTQ_OK, "cuda var blob dq_i8");
         CCHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "CUDA var-rate blob dq_i8 bit-identical");
         ftq_cuda_tensor_destroy(ct_v);
         cudaFree(d_vb);
     }
 
-    /* 4. Async stream execution: gemv_f16_dev, dequant_i8_dev(PADDED), dequant_f16_dev(DEFAULT & PADDED), fwht128_batch */
+    /* 4. Async stream execution: gemv_f16_device, dequant_i8_device(PADDED), dequant_f16_device(DEFAULT & PADDED), fwht128_batch */
     std::vector<float> X((size_t)B * C);
     for (size_t i = 0; i < X.size(); ++i) X[i] = 0.4f * std::cos((float)(i * 11 + 5));
     std::vector<uint16_t> h_x16(C);
@@ -170,21 +170,21 @@ int ftq_test_cuda_interop(void) {
     const uint8_t *d_signs_in = d_blob_base + kBlobOff + lay.signs_in_offset;
     const uint8_t *d_signs_out = d_blob_base + kBlobOff + lay.signs_out_offset;
 
-    CCHECK(ftq_cuda_gemv_f16_dev(ctx, ct_blob, d_x16, d_y16, stream) == FTQ_OK, "cuda gemv_f16_dev");
-    CCHECK(ftq_cuda_dequant_i8_dev(ctx, ct_blob, d_q8_pad, (ptrdiff_t)PC, d_sc_pad, FTQ_DEQUANT_PADDED, stream) == FTQ_OK,
-           "cuda dequant_i8_dev PADDED");
-    CCHECK(ftq_cuda_dequant_f16_dev(ctx, ct_blob, d_f16_unrot, (ptrdiff_t)(C * sizeof(uint16_t)),
-                                    FTQ_DECODE_DEFAULT, stream) == FTQ_OK,
-           "cuda dequant_f16_dev DEFAULT");
-    CCHECK(ftq_cuda_dequant_f16_dev(ctx, ct_blob, d_f16_pad, (ptrdiff_t)(PC * sizeof(uint16_t)),
-                                    FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, stream) == FTQ_OK,
-           "cuda dequant_f16_dev KEEP_ROTATED|PADDED");
-    CCHECK(ftq_cuda_fwht128_batch_f32_dev(d_xrot_f32, B, PC, d_signs_in, 1, stream) == FTQ_OK,
-           "cuda fwht128_batch_f32_dev signed");
-    CCHECK(ftq_cuda_fwht128_batch_f16_dev(d_xrot_f16, B, PC, d_signs_in, 1, stream) == FTQ_OK,
-           "cuda fwht128_batch_f16_dev signed");
-    CCHECK(ftq_cuda_fwht128_batch_f32_dev(d_xnosign_f32, B, PC, nullptr, 1, stream) == FTQ_OK,
-           "cuda fwht128_batch_f32_dev NULL signs");
+    CCHECK(ftq_cuda_gemv_f16_device(ctx, ct_blob, d_x16, d_y16, stream) == FTQ_OK, "cuda gemv_f16_device");
+    CCHECK(ftq_cuda_dequant_i8_device(ctx, ct_blob, d_q8_pad, (ptrdiff_t)PC, d_sc_pad, FTQ_DECODE_PADDED, stream) == FTQ_OK,
+           "cuda dequant_i8_device PADDED");
+    CCHECK(ftq_cuda_dequant_f16_device(ctx, ct_blob, d_f16_unrot, (ptrdiff_t)(C * sizeof(uint16_t)),
+                                       FTQ_DECODE_DEFAULT, stream) == FTQ_OK,
+           "cuda dequant_f16_device DEFAULT");
+    CCHECK(ftq_cuda_dequant_f16_device(ctx, ct_blob, d_f16_pad, (ptrdiff_t)(PC * sizeof(uint16_t)),
+                                       FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, stream) == FTQ_OK,
+           "cuda dequant_f16_device KEEP_ROTATED|PADDED");
+    CCHECK(ftq_cuda_fwht128_batch_f32_device(d_xrot_f32, B, PC, d_signs_in, 1, stream) == FTQ_OK,
+           "cuda fwht128_batch_f32_device signed");
+    CCHECK(ftq_cuda_fwht128_batch_f16_device(d_xrot_f16, B, PC, d_signs_in, 1, stream) == FTQ_OK,
+           "cuda fwht128_batch_f16_device signed");
+    CCHECK(ftq_cuda_fwht128_batch_f32_device(d_xnosign_f32, B, PC, nullptr, 1, stream) == FTQ_OK,
+           "cuda fwht128_batch_f32_device NULL signs");
 
     std::vector<uint16_t> h_y16(R), h_f16_unrot((size_t)R * C), h_f16_pad((size_t)PR * PC), h_xrot16_out((size_t)B * PC);
     std::vector<int8_t> h_q8_pad((size_t)PR * PC);
@@ -200,7 +200,7 @@ int ftq_test_cuda_interop(void) {
     CCHECK(cudaMemcpyAsync(h_xnosign_out.data(), d_xnosign_f32, h_xnosign_out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h xnosign");
     CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "cudaStreamSynchronize");
 
-    /* Verify gemv_f16_dev */
+    /* Verify gemv_f16_device */
     std::vector<float> cpu_y(R);
     CCHECK(ftq_gemv_f32(&tv, X.data(), cpu_y.data(), nullptr) == FTQ_OK, "cpu gemv");
     double gerr = 0.0, gnorm = 0.0;
@@ -209,20 +209,20 @@ int ftq_test_cuda_interop(void) {
         gerr += d * d;
         gnorm += (double)cpu_y[r] * cpu_y[r];
     }
-    CCHECK(std::sqrt(gerr / (gnorm + 1e-30)) < 2e-3, "CUDA gemv_f16_dev matches CPU GEMV");
+    CCHECK(std::sqrt(gerr / (gnorm + 1e-30)) < 2e-3, "CUDA gemv_f16_device matches CPU GEMV");
 
-    /* Verify dequant_i8_dev(PADDED) */
+    /* Verify dequant_i8_device(PADDED) */
     std::vector<int8_t> cpu_q8((size_t)PR * PC);
     std::vector<float> cpu_sc(PR);
-    CCHECK(ftq_dequant_i8_ex(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)PC, cpu_sc.data(), FTQ_DEQUANT_PADDED, nullptr) == FTQ_OK,
+    CCHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)PC, cpu_sc.data(), FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
            "cpu dq_i8 PADDED");
     CCHECK(std::memcmp(cpu_q8.data(), h_q8_pad.data(), cpu_q8.size()) == 0,
-           "CUDA dequant_i8_dev PADDED bit-identical to CPU");
+           "CUDA dequant_i8_device PADDED bit-identical to CPU");
     for (uint32_t r = 0; r < PR; ++r)
         CCHECK(std::fabs(cpu_sc[r] - h_sc_pad[r]) <= 1e-6f * (1.0f + std::fabs(cpu_sc[r])),
-               "CUDA dequant_i8_dev PADDED scales match CPU");
+               "CUDA dequant_i8_device PADDED scales match CPU");
 
-    /* Verify dequant_f16_dev (DEFAULT + KEEP_ROTATED|PADDED) */
+    /* Verify dequant_f16_device (DEFAULT + KEEP_ROTATED|PADDED) */
     std::vector<uint16_t> cpu_f16_unrot((size_t)R * C), cpu_f16_pad((size_t)PR * PC);
     CCHECK(ftq_decode_f16(&tv, 0, 0, cpu_f16_unrot.data(), (ptrdiff_t)(C * sizeof(uint16_t)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
            "cpu dec f16 default");
@@ -231,9 +231,9 @@ int ftq_test_cuda_interop(void) {
            "cpu dec f16 padded");
     for (size_t i = 0; i < cpu_f16_unrot.size(); ++i)
         CCHECK(std::fabs(f16_to_f32(cpu_f16_unrot[i]) - f16_to_f32(h_f16_unrot[i])) <= 2e-3f,
-               "CUDA dequant_f16_dev DEFAULT matches CPU");
+               "CUDA dequant_f16_device DEFAULT matches CPU");
     CCHECK(std::memcmp(cpu_f16_pad.data(), h_f16_pad.data(), cpu_f16_pad.size() * sizeof(uint16_t)) == 0,
-           "CUDA dequant_f16_dev KEEP_ROTATED|PADDED bit-identical to CPU");
+           "CUDA dequant_f16_device KEEP_ROTATED|PADDED bit-identical to CPU");
 
     /* Verify batch FWHT-128 (f32, f16, unsigned) vs CPU */
     std::vector<float> cpu_xrot = h_xpad_f32, cpu_xnosign = h_xpad_f32;
@@ -242,9 +242,9 @@ int ftq_test_cuda_interop(void) {
         ftq_fwht128_f32(cpu_xnosign.data() + (size_t)b * PC, PC / 128u, nullptr, 1);
     }
     for (size_t i = 0; i < cpu_xrot.size(); ++i) {
-        CCHECK(std::fabs(cpu_xrot[i] - h_xrot32_out[i]) < 1e-5f, "CUDA fwht128_batch_f32_dev matches CPU");
-        CCHECK(std::fabs(cpu_xrot[i] - f16_to_f32(h_xrot16_out[i])) < 3e-3f, "CUDA fwht128_batch_f16_dev matches CPU");
-        CCHECK(std::fabs(cpu_xnosign[i] - h_xnosign_out[i]) < 1e-5f, "CUDA fwht128_batch_f32_dev NULL-signs matches CPU");
+        CCHECK(std::fabs(cpu_xrot[i] - h_xrot32_out[i]) < 1e-5f, "CUDA fwht128_batch_f32_device matches CPU");
+        CCHECK(std::fabs(cpu_xrot[i] - f16_to_f32(h_xrot16_out[i])) < 3e-3f, "CUDA fwht128_batch_f16_device matches CPU");
+        CCHECK(std::fabs(cpu_xnosign[i] - h_xnosign_out[i]) < 1e-5f, "CUDA fwht128_batch_f32_device NULL-signs matches CPU");
     }
 
     /* End-to-end rotated Prefill GEMM:
@@ -259,7 +259,7 @@ int ftq_test_cuda_interop(void) {
         }
     }
     CCHECK(cudaMemcpyAsync(d_yrot_f32, h_yrot.data(), h_yrot.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "h2d yrot");
-    CCHECK(ftq_cuda_fwht128_batch_f32_dev(d_yrot_f32, B, PR, d_signs_out, 0, stream) == FTQ_OK, "cuda iFWHT_out");
+    CCHECK(ftq_cuda_fwht128_batch_f32_device(d_yrot_f32, B, PR, d_signs_out, 0, stream) == FTQ_OK, "cuda iFWHT_out");
     CCHECK(cudaMemcpyAsync(h_yrot.data(), d_yrot_f32, h_yrot.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h yrot");
     CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync yrot");
 
@@ -291,6 +291,6 @@ int ftq_test_cuda_interop(void) {
     cudaFree(d_blob_base);
     cudaStreamDestroy(stream);
     ftq_cuda_destroy(ctx);
-    std::printf("[PASS] 7b. CUDA zero-copy interop (from_dev_blob@+256, from_dev_ptrs, async stream gemv/dq_i8/dq_f16/fwht128_batch, rotated prefill GEMM) verified\n");
+    std::printf("[PASS] 7b. CUDA zero-copy interop (from_device_blob@+256, from_device_ptrs, async stream gemv/dq_i8/dq_f16/fwht128_batch, rotated prefill GEMM) verified\n");
     return 0;
 }

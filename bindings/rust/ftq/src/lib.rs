@@ -363,12 +363,8 @@ impl OwnedTensor {
         self.as_view().decode_f16(decode_flags)
     }
 
-    pub fn dequant_i8(&self) -> Result<(Vec<i8>, Vec<f32>), Error> {
-        self.as_view().dequant_i8()
-    }
-
-    pub fn dequant_i8_ex(&self, dequant_flags: u32) -> Result<(Vec<i8>, Vec<f32>), Error> {
-        self.as_view().dequant_i8_ex(dequant_flags)
+    pub fn dequant_i8(&self, decode_flags: u32) -> Result<(Vec<i8>, Vec<f32>), Error> {
+        self.as_view().dequant_i8(decode_flags)
     }
 
     pub fn gemv_f32(&self, x: &[f32]) -> Result<Vec<f32>, Error> {
@@ -468,12 +464,8 @@ impl<'a> TensorView<'a> {
         Ok(dst)
     }
 
-    pub fn dequant_i8(&self) -> Result<(Vec<i8>, Vec<f32>), Error> {
-        self.dequant_i8_ex(sys::FTQ_DEQUANT_LOGICAL)
-    }
-
-    pub fn dequant_i8_ex(&self, dequant_flags: u32) -> Result<(Vec<i8>, Vec<f32>), Error> {
-        let padded = (dequant_flags & sys::FTQ_DEQUANT_PADDED) != 0;
+    pub fn dequant_i8(&self, decode_flags: u32) -> Result<(Vec<i8>, Vec<f32>), Error> {
+        let padded = (decode_flags & sys::FTQ_DECODE_PADDED) != 0;
         let (rows, cols) = if padded {
             let rm = if (self.raw.fmt.flags & sys::FTQ_F_ROT_OUT_128) != 0 { 128usize } else { 16usize };
             let cm = if (self.raw.fmt.flags & sys::FTQ_F_ROT_IN_128) != 0 { 128usize } else { 16usize };
@@ -488,14 +480,14 @@ impl<'a> TensorView<'a> {
         let mut q8 = vec![0i8; elems];
         let mut scales = vec![0.0f32; rows];
         check(unsafe {
-            sys::ftq_dequant_i8_ex(
+            sys::ftq_dequant_i8(
                 &self.raw,
                 0,
                 0,
                 q8.as_mut_ptr(),
                 cols as isize,
                 scales.as_mut_ptr(),
-                dequant_flags,
+                decode_flags,
                 ptr::null(),
             )
         })?;
@@ -582,10 +574,10 @@ mod tests {
         let rates = [8, 16, 24, 32, 40, 48, 56, 64];
         let t = OwnedTensor::encode_f32(&w, 17, 16, &opts, Some(&rates)).unwrap();
         let view = t.as_view();
-        let (q8, sc8) = view.dequant_i8().unwrap();
+        let (q8, sc8) = view.dequant_i8(sys::FTQ_DECODE_DEFAULT).unwrap();
         assert_eq!(q8.len(), 17 * 16);
         assert_eq!(sc8.len(), 17);
-        let (q8p, sc8p) = view.dequant_i8_ex(sys::FTQ_DEQUANT_PADDED).unwrap();
+        let (q8p, sc8p) = view.dequant_i8(sys::FTQ_DECODE_PADDED).unwrap();
         assert_eq!(q8p.len(), 128 * 128);
         assert_eq!(sc8p.len(), 128);
         let f16 = view.decode_f16(sys::FTQ_DECODE_KEEP_ROTATED).unwrap();

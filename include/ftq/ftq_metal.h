@@ -65,7 +65,7 @@ FTQ_API ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *ctx, const ftq_met
                                                void *mtl_buf_q8, size_t off_q8,
                                                ptrdiff_t dst_row_stride_bytes,
                                                void *mtl_buf_scales, size_t off_scales,
-                                               uint32_t dequant_flags);
+                                               uint32_t decode_flags);
 FTQ_API ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                                 void *mtl_cmd_buf,
                                                 void *mtl_buf_f16, size_t off_f16,
@@ -95,11 +95,6 @@ FTQ_API ftq_status ftq_metal_decode_f32(ftq_metal_ctx *ctx, const ftq_metal_tens
  * Single-pass exact lossless for exact INT8 grid; two-pass absmax fallback otherwise. */
 FTQ_API ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                         int8_t *dst_q8, float *dst_row_scales);
-
-/* Extended host INT8 dequantize with FTQ_DEQUANT_LOGICAL or FTQ_DEQUANT_PADDED extent. */
-FTQ_API ftq_status ftq_metal_dequant_i8_ex(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
-                                           int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
-                                           float *dst_row_scales, uint32_t dequant_flags);
 
 /* Benchmark helper: runs `iters` cold-rotated Metal GEMV dispatches and reports min GPU time (us). */
 FTQ_API ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,

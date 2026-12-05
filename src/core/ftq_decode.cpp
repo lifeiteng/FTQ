@@ -677,14 +677,14 @@ static void dequant_i8_tilerow_task(void *vctx, uint32_t begin, uint32_t end, ui
 }
 } // namespace
 
-FTQ_API ftq_status ftq_dequant_i8_ex(const ftq_tensor *t, uint32_t tile_row_begin, uint32_t tile_row_end,
-                                     int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
-                                     float *dst_row_scales, uint32_t dequant_flags,
-                                     const ftq_exec *exec) {
+FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *t, uint32_t tile_row_begin, uint32_t tile_row_end,
+                                  int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
+                                  float *dst_row_scales, uint32_t decode_flags,
+                                  const ftq_exec *exec) {
     ftq_status st = ftq_tensor_validate(t);
     if (st != FTQ_OK) return st;
     if (!dst_q8 || !dst_row_scales) return FTQ_E_INVALID_ARG;
-    if ((dequant_flags & ~FTQ_DEQUANT_PADDED) != 0u) return FTQ_E_UNSUPPORTED;
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_E_UNSUPPORTED;
     if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_E_INVALID_ARG;
 
     uint32_t pr = ftq_internal::padded_rows_for(t->fmt);
@@ -693,7 +693,7 @@ FTQ_API ftq_status ftq_dequant_i8_ex(const ftq_tensor *t, uint32_t tile_row_begi
     if (tile_row_end == 0u) tile_row_end = total_tr;
     if (tile_row_begin >= tile_row_end || tile_row_end > total_tr) return FTQ_E_INVALID_ARG;
 
-    const bool padded = (dequant_flags & FTQ_DEQUANT_PADDED) != 0u;
+    const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
     const uint32_t out_rows = padded ? pr : t->fmt.rows;
     const uint32_t out_cols = padded ? pc : t->fmt.cols;
     uint32_t row0 = tile_row_begin * FTQ_TILE_DIM;
@@ -757,13 +757,6 @@ FTQ_API ftq_status ftq_dequant_i8_ex(const ftq_tensor *t, uint32_t tile_row_begi
     run_pfor(exec, dequant_i8_tilerow_task, &ctx, tile_row_end - tile_row_begin);
     if (own_scratch) std::free(scratch);
     return FTQ_OK;
-}
-
-FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *t, uint32_t tile_row_begin, uint32_t tile_row_end,
-                                  int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
-                                  float *dst_row_scales, const ftq_exec *exec) {
-    return ftq_dequant_i8_ex(t, tile_row_begin, tile_row_end, dst_q8, dst_row_stride_bytes,
-                             dst_row_scales, FTQ_DEQUANT_LOGICAL, exec);
 }
 
 FTQ_API ftq_status ftq_gemv_f32(const ftq_tensor *t, const float *x, float *y, const ftq_exec *exec) {

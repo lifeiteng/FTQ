@@ -71,9 +71,6 @@ FTQ_DECODE_DEFAULT = 0
 FTQ_DECODE_KEEP_ROTATED = 1 << 0
 FTQ_DECODE_PADDED = 1 << 1
 
-FTQ_DEQUANT_LOGICAL = 0
-FTQ_DEQUANT_PADDED = 1 << 0
-
 
 # ---------------------------------------------------------------------------
 # C11 ABI Struct Mirrors
@@ -320,14 +317,9 @@ def _lib() -> ctypes.CDLL:
 
         lib.ftq_dequant_i8.argtypes = [
             ctypes.POINTER(FtqTensorC), ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_void_p, ctypes.POINTER(FtqExec),
-        ]
-        lib.ftq_dequant_i8.restype = ctypes.c_int32
-        lib.ftq_dequant_i8_ex.argtypes = [
-            ctypes.POINTER(FtqTensorC), ctypes.c_uint32, ctypes.c_uint32,
             ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(FtqExec),
         ]
-        lib.ftq_dequant_i8_ex.restype = ctypes.c_int32
+        lib.ftq_dequant_i8.restype = ctypes.c_int32
 
         lib.ftq_tensor_from_sections.argtypes = [
             ctypes.POINTER(FtqFormat), ctypes.POINTER(FtqSectionSpans), ctypes.POINTER(FtqTensorC),
@@ -646,15 +638,15 @@ class Tensor:
             cmult = 128 if (tv.fmt.flags & FTQ_F_ROT_IN_128) else 16
             rows = ((int(tv.fmt.rows) + rmult - 1) // rmult) * rmult
             cols = ((int(tv.fmt.cols) + cmult - 1) // cmult) * cmult
-            dq_flags = FTQ_DEQUANT_PADDED
+            dq_flags = FTQ_DECODE_PADDED
         else:
             rows, cols = int(tv.fmt.rows), int(tv.fmt.cols)
-            dq_flags = FTQ_DEQUANT_LOGICAL
+            dq_flags = FTQ_DECODE_DEFAULT
         q8 = np.empty((rows, cols), dtype=np.int8)
         scales = np.empty((rows,), dtype=np.float32)
         with pool._use() if pool is not None else nullcontext() as ex:
             _check(
-                _lib().ftq_dequant_i8_ex(
+                _lib().ftq_dequant_i8(
                     ctypes.byref(tv), 0, 0, q8.ctypes.data, q8.strides[0], scales.ctypes.data,
                     dq_flags, ctypes.byref(ex) if ex is not None else None,
                 )
@@ -900,8 +892,6 @@ __all__ = [
     "FTQ_DECODE_DEFAULT",
     "FTQ_DECODE_KEEP_ROTATED",
     "FTQ_DECODE_PADDED",
-    "FTQ_DEQUANT_LOGICAL",
-    "FTQ_DEQUANT_PADDED",
     "FTQ_SAFETENSORS_SCHEMA_VERSION",
     "FtqError",
     "FtqFormat",

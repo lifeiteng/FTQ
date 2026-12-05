@@ -879,9 +879,9 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     return FTQ_OK;
 }
 
-ftq_status ftq_cuda_tensor_from_dev_ptrs(ftq_cuda_ctx *ctx, const ftq_format *fmt,
-                                         const ftq_cuda_dev_spans *sp,
-                                         ftq_cuda_tensor **out) {
+ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format *fmt,
+                                            const ftq_cuda_device_spans *sp,
+                                            ftq_cuda_tensor **out) {
     if (!out) return FTQ_E_INVALID_ARG;
     *out = nullptr;
     if (!ctx || !fmt || !sp || !sp->d_payload || !sp->d_scales) return FTQ_E_INVALID_ARG;
@@ -1023,16 +1023,16 @@ ftq_status ftq_cuda_tensor_from_dev_ptrs(ftq_cuda_ctx *ctx, const ftq_format *fm
     return FTQ_OK;
 }
 
-ftq_status ftq_cuda_tensor_from_dev_blob(ftq_cuda_ctx *ctx, const uint8_t hdr64[64],
-                                         const uint8_t *d_blob, uint64_t blob_bytes,
-                                         ftq_cuda_tensor **out) {
+ftq_status ftq_cuda_tensor_from_device_blob(ftq_cuda_ctx *ctx, const uint8_t hdr64[64],
+                                            const uint8_t *d_blob, uint64_t blob_bytes,
+                                            ftq_cuda_tensor **out) {
     if (!out) return FTQ_E_INVALID_ARG;
     *out = nullptr;
     if (!ctx || !hdr64 || !d_blob) return FTQ_E_INVALID_ARG;
     if ((reinterpret_cast<uintptr_t>(d_blob) & 7u) != 0u) return FTQ_E_BAD_ALIGNMENT;
     ftq_blob_layout lay{};
     TRY(ftq_blob_parse_header(hdr64, blob_bytes, &lay));
-    ftq_cuda_dev_spans sp{};
+    ftq_cuda_device_spans sp{};
     sp.d_payload = d_blob + lay.payload_offset;
     sp.payload_bytes = lay.payload_bytes;
     sp.d_scales = d_blob + lay.scales_offset;
@@ -1053,7 +1053,7 @@ ftq_status ftq_cuda_tensor_from_dev_blob(ftq_cuda_ctx *ctx, const uint8_t hdr64[
         sp.d_row_meta = d_blob + lay.row_meta_offset;
         sp.row_meta_bytes = lay.row_meta_bytes;
     }
-    return ftq_cuda_tensor_from_dev_ptrs(ctx, &lay.fmt, &sp, out);
+    return ftq_cuda_tensor_from_device_ptrs(ctx, &lay.fmt, &sp, out);
 }
 
 void ftq_cuda_tensor_destroy(ftq_cuda_tensor *w) {
@@ -1064,16 +1064,8 @@ void ftq_cuda_tensor_destroy(ftq_cuda_tensor *w) {
     }
 }
 
-ftq_status ftq_cuda_fwht128_f32_dev(float *data, size_t n, const uint8_t *signs,
-                                    int pre, void *stream) {
-    if (!n) return FTQ_OK;
-    if (!data || n > SIZE_MAX / (128 * sizeof(float))) return FTQ_E_INVALID_ARG;
-    (void)cudaGetLastError();
-    return transform(data, n, 1, n, signs, pre != 0, static_cast<cudaStream_t>(stream));
-}
-
-ftq_status ftq_cuda_fwht128_batch_f32_dev(float *data, uint32_t batch, uint32_t padded_width,
-                                          const uint8_t *signs, int pre, void *stream) {
+ftq_status ftq_cuda_fwht128_batch_f32_device(float *data, uint32_t batch, uint32_t padded_width,
+                                             const uint8_t *signs, int pre, void *stream) {
     if (!batch || !padded_width) return FTQ_OK;
     if (!data || (padded_width % 128u) != 0u) return FTQ_E_INVALID_ARG;
     size_t sb = size_t(padded_width / 128u);
@@ -1085,8 +1077,8 @@ ftq_status ftq_cuda_fwht128_batch_f32_dev(float *data, uint32_t batch, uint32_t 
     return transform(data, total_blocks, 1, sb, signs, pre != 0, static_cast<cudaStream_t>(stream));
 }
 
-ftq_status ftq_cuda_fwht128_batch_f16_dev(uint16_t *data, uint32_t batch, uint32_t padded_width,
-                                          const uint8_t *signs, int pre, void *stream) {
+ftq_status ftq_cuda_fwht128_batch_f16_device(uint16_t *data, uint32_t batch, uint32_t padded_width,
+                                             const uint8_t *signs, int pre, void *stream) {
     if (!batch || !padded_width) return FTQ_OK;
     if (!data || (padded_width % 128u) != 0u) return FTQ_E_INVALID_ARG;
     size_t sb = size_t(padded_width / 128u);
@@ -1121,8 +1113,8 @@ ftq_status ftq_cuda_gemv_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     return dy.release();
 }
 
-ftq_status ftq_cuda_gemv_f16_dev(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                 const uint16_t *x, uint16_t *y, void *cuda_stream) {
+ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                    const uint16_t *x, uint16_t *y, void *cuda_stream) {
     if (!x || !y) return FTQ_E_INVALID_ARG;
     DeviceGuard guard;
     TRY(bind(ctx, w, guard));
@@ -1191,14 +1183,14 @@ ftq_status ftq_cuda_decode_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     return m.release();
 }
 
-ftq_status ftq_cuda_dequant_i8_dev(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                   int8_t *d_q8, ptrdiff_t dst_row_stride_bytes,
-                                   float *d_scales, uint32_t dequant_flags, void *cuda_stream) {
+ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                      int8_t *d_q8, ptrdiff_t dst_row_stride_bytes,
+                                      float *d_scales, uint32_t decode_flags, void *cuda_stream) {
     if (!d_q8 || !d_scales) return FTQ_E_INVALID_ARG;
-    if ((dequant_flags & ~FTQ_DEQUANT_PADDED) != 0u) return FTQ_E_UNSUPPORTED;
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_E_UNSUPPORTED;
     DeviceGuard guard;
     TRY(bind(ctx, w, guard));
-    const bool padded = (dequant_flags & FTQ_DEQUANT_PADDED) != 0u;
+    const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
     const unsigned rows = padded ? w->pr : w->fmt.rows;
     const unsigned cols = padded ? w->pc : w->fmt.cols;
     TRY(ftq_internal::validate_row_stride_bytes(dst_row_stride_bytes, sizeof(int8_t), cols, rows));
@@ -1251,9 +1243,9 @@ ftq_status ftq_cuda_dequant_i8_dev(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     return res == FTQ_OK ? cl : res;
 }
 
-ftq_status ftq_cuda_dequant_f16_dev(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                    uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
-                                    uint32_t decode_flags, void *cuda_stream) {
+ftq_status ftq_cuda_dequant_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                       uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
+                                       uint32_t decode_flags, void *cuda_stream) {
     if (!d_f16) return FTQ_E_INVALID_ARG;
     if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_E_UNSUPPORTED;
     const bool keep_rot = (decode_flags & FTQ_DECODE_KEEP_ROTATED) != 0u;
@@ -1308,7 +1300,7 @@ ftq_status ftq_cuda_dequant_i8(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     Buffer<float> ds;
     TRY(dq.alloc(logical_count));
     TRY(ds.alloc(rows));
-    TRY(ftq_cuda_dequant_i8_dev(ctx, w, dq.p, ptrdiff_t(cols), ds.p, FTQ_DEQUANT_LOGICAL, nullptr));
+    TRY(ftq_cuda_dequant_i8_device(ctx, w, dq.p, ptrdiff_t(cols), ds.p, FTQ_DECODE_DEFAULT, nullptr));
     CUDA(cudaMemcpy(dst, dq.p, logical_count, cudaMemcpyDeviceToHost));
     CUDA(cudaMemcpy(scales, ds.p, size_t(rows) * sizeof(float), cudaMemcpyDeviceToHost));
     TRY(ds.release());

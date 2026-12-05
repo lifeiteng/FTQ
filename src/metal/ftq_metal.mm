@@ -1082,12 +1082,12 @@ ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor 
                                        void *mtl_buf_q8, size_t off_q8,
                                        ptrdiff_t dst_row_stride_bytes,
                                        void *mtl_buf_scales, size_t off_scales,
-                                       uint32_t dequant_flags) {
+                                       uint32_t decode_flags) {
     if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_q8 || !mtl_buf_scales)
         return FTQ_E_INVALID_ARG;
-    if ((dequant_flags & ~FTQ_DEQUANT_PADDED) != 0u)
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u)
         return FTQ_E_UNSUPPORTED;
-    const bool padded = (dequant_flags & FTQ_DEQUANT_PADDED) != 0u;
+    const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
     const uint32_t out_rows = padded ? w->pr : w->fmt.rows;
     const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
     ftq_status st = ftq_internal::validate_row_stride_bytes(dst_row_stride_bytes, sizeof(int8_t), out_cols, out_rows);
@@ -1349,41 +1349,27 @@ ftq_status ftq_metal_decode_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, flo
     }
 }
 
-ftq_status ftq_metal_dequant_i8_ex(ftq_metal_ctx *c, const ftq_metal_tensor *w,
-                                   int8_t *dst, ptrdiff_t dst_row_stride_bytes,
-                                   float *scales, uint32_t dequant_flags) {
+ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor *w, int8_t *dst, float *scales) {
     if (!c || !w || w->owner != c || !dst || !scales)
         return FTQ_E_INVALID_ARG;
-    if ((dequant_flags & ~FTQ_DEQUANT_PADDED) != 0u)
-        return FTQ_E_UNSUPPORTED;
-    const bool padded = (dequant_flags & FTQ_DEQUANT_PADDED) != 0u;
-    const uint32_t out_rows = padded ? w->pr : w->fmt.rows;
-    const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
-    ftq_status st = ftq_internal::validate_row_stride_bytes(dst_row_stride_bytes, sizeof(int8_t), out_cols, out_rows);
-    if (st != FTQ_OK) return st;
+    const uint32_t out_rows = w->fmt.rows;
+    const uint32_t out_cols = w->fmt.cols;
     @autoreleasepool {
         Buffer q = allocate(c, size_t(out_rows) * out_cols);
         Buffer sc = allocate(c, size_t(out_rows) * sizeof(float));
         if (!q || !sc) return FTQ_E_OUT_OF_MEMORY;
         Command cmd = [c->queue commandBuffer];
-        st = ftq_metal_encode_dequant_i8(c, w, (__bridge void *)cmd,
-                                         (__bridge void *)q, 0, ptrdiff_t(out_cols),
-                                         (__bridge void *)sc, 0, dequant_flags);
+        ftq_status st = ftq_metal_encode_dequant_i8(c, w, (__bridge void *)cmd,
+                                                    (__bridge void *)q, 0, ptrdiff_t(out_cols),
+                                                    (__bridge void *)sc, 0, FTQ_DECODE_DEFAULT);
         if (st != FTQ_OK) return st;
         st = finish(cmd);
         if (st == FTQ_OK) {
-            const int8_t *qp = static_cast<const int8_t *>(q.contents);
-            for (uint32_t r = 0; r < out_rows; ++r)
-                memcpy(dst + ptrdiff_t(r) * dst_row_stride_bytes, qp + size_t(r) * out_cols, out_cols);
+            memcpy(dst, q.contents, size_t(out_rows) * out_cols);
             memcpy(scales, sc.contents, size_t(out_rows) * sizeof(float));
         }
         return st;
     }
-}
-
-ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor *w, int8_t *dst, float *scales) {
-    if (!w) return FTQ_E_INVALID_ARG;
-    return ftq_metal_dequant_i8_ex(c, w, dst, ptrdiff_t(w->fmt.cols), scales, FTQ_DEQUANT_LOGICAL);
 }
 
 ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *c, const ftq_metal_tensor *w, uint32_t iters, double *out_us,

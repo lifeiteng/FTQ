@@ -49,9 +49,6 @@ pub const FTQ_DECODE_DEFAULT: u32 = 0;
 pub const FTQ_DECODE_KEEP_ROTATED: u32 = 1 << 0;
 pub const FTQ_DECODE_PADDED: u32 = 1 << 1;
 
-pub const FTQ_DEQUANT_LOGICAL: u32 = 0;
-pub const FTQ_DEQUANT_PADDED: u32 = 1 << 0;
-
 pub const FTQ_CPU_SCALAR: u32 = 1 << 0;
 pub const FTQ_CPU_NEON: u32 = 1 << 1;
 pub const FTQ_CPU_AVX2: u32 = 1 << 2;
@@ -272,17 +269,7 @@ extern "C" {
         dst_q8: *mut i8,
         dst_row_stride_bytes: isize,
         dst_row_scales: *mut f32,
-        exec: *const ftq_exec,
-    ) -> ftq_status;
-
-    pub fn ftq_dequant_i8_ex(
-        tensor: *const ftq_tensor,
-        tile_row_begin: u32,
-        tile_row_end: u32,
-        dst_q8: *mut i8,
-        dst_row_stride_bytes: isize,
-        dst_row_scales: *mut f32,
-        dequant_flags: u32,
+        decode_flags: u32,
         exec: *const ftq_exec,
     ) -> ftq_status;
 

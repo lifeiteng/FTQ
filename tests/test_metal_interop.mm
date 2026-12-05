@@ -130,7 +130,7 @@ int ftq_test_metal_interop(void) {
                    "var-rate from_blob_buffer");
             std::vector<int8_t> cq(32u * 32u), gq(32u * 32u);
             std::vector<float> cs(32u), gs(32u);
-            MCHECK(ftq_dequant_i8(&tvv, 0, 0, cq.data(), 32, cs.data(), nullptr) == FTQ_OK, "cpu var dq_i8");
+            MCHECK(ftq_dequant_i8(&tvv, 0, 0, cq.data(), 32, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu var dq_i8");
             MCHECK(ftq_metal_dequant_i8(ctx, mt_v, gq.data(), gs.data()) == FTQ_OK, "metal var blob dq_i8");
             MCHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "Metal var-rate blob dq_i8 bit-identical");
             ftq_metal_tensor_destroy(mt_v);
@@ -174,7 +174,7 @@ int ftq_test_metal_interop(void) {
                "encode_gemv_f16");
         MCHECK(ftq_metal_encode_dequant_i8(ctx, mt_blob, (__bridge void *)cmd,
                                            (__bridge void *)bq8_pad, 0u, (ptrdiff_t)PC,
-                                           (__bridge void *)bsc_pad, 0u, FTQ_DEQUANT_PADDED) == FTQ_OK,
+                                           (__bridge void *)bsc_pad, 0u, FTQ_DECODE_PADDED) == FTQ_OK,
                "encode_dequant_i8 PADDED");
         MCHECK(ftq_metal_encode_dequant_f16(ctx, mt_blob, (__bridge void *)cmd,
                                             (__bridge void *)bf16_unrot, 0u, (ptrdiff_t)(C * sizeof(uint16_t)),
@@ -223,7 +223,7 @@ int ftq_test_metal_interop(void) {
         /* Verify 2: encode_dequant_i8(PADDED) bit-exact vs CPU */
         std::vector<int8_t> cpu_q8((size_t)PR * PC);
         std::vector<float> cpu_sc(PR);
-        MCHECK(ftq_dequant_i8_ex(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)PC, cpu_sc.data(), FTQ_DEQUANT_PADDED, nullptr) == FTQ_OK,
+        MCHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)PC, cpu_sc.data(), FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
                "cpu dq_i8 PADDED");
         MCHECK(std::memcmp(cpu_q8.data(), bq8_pad.contents, cpu_q8.size()) == 0,
                "Metal encode_dequant_i8 PADDED bit-identical to CPU");

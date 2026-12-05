@@ -121,7 +121,7 @@ int main() {
         CHECK(ftq_decode_f32(&parsed, 0, 0, Wrot.data(), (ptrdiff_t)C * sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "decode_f32 rot");
         std::vector<int8_t> q8((size_t)R * C);
         std::vector<float> sc8(R);
-        CHECK(ftq_dequant_i8(&parsed, 0, 0, q8.data(), (ptrdiff_t)C, sc8.data(), nullptr) == FTQ_OK, "dequant_i8");
+        CHECK(ftq_dequant_i8(&parsed, 0, 0, q8.data(), (ptrdiff_t)C, sc8.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "dequant_i8");
         double max_i8_diff = 0.0;
         for (uint32_t r = 0; r < R; r++) {
             for (uint32_t c = 0; c < C; c++) {
@@ -182,7 +182,7 @@ int main() {
         /* Logical-size dequant_i8 must NOT overflow a VR x VC buffer */
         std::vector<int8_t> q8((size_t)VR * VC + 16, 0x55);
         std::vector<float> sc8(VR + 4, -99.0f);
-        CHECK(ftq_dequant_i8(&tv, 0, 0, q8.data(), (ptrdiff_t)VC, sc8.data(), nullptr) == FTQ_OK, "logical dequant_i8");
+        CHECK(ftq_dequant_i8(&tv, 0, 0, q8.data(), (ptrdiff_t)VC, sc8.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "logical dequant_i8");
         CHECK(q8[(size_t)VR * VC] == 0x55 && sc8[VR] == -99.0f, "logical dequant_i8 does not write past logical bounds");
         double snrs[3];
         for (int tr = 0; tr < 3; tr++) {
@@ -274,7 +274,7 @@ int main() {
             /* Verify logical-shape Metal dequant_i8 matches CPU bit-for-bit (including 17x19 nc=32 & all 4 LUTs) */
             std::vector<int8_t> cpu_q8((size_t)mR * mC), gpu_q8((size_t)mR * mC);
             std::vector<float> cpu_sc(mR), gpu_sc(mR);
-            CHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)mC, cpu_sc.data(), nullptr) == FTQ_OK, "cpu dq_i8");
+            CHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)mC, cpu_sc.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu dq_i8");
             CHECK(ftq_metal_dequant_i8(mctx, mt, gpu_q8.data(), gpu_sc.data()) == FTQ_OK, "metal dq_i8");
             CHECK(std::memcmp(cpu_q8.data(), gpu_q8.data(), cpu_q8.size()) == 0, "Metal dequant_i8 matches CPU bit-for-bit");
             for (uint32_t r = 0; r < mR; r++) CHECK(std::fabs(cpu_sc[r] - gpu_sc[r]) <= 1e-6f * (1.0f + std::fabs(cpu_sc[r])), "Metal dequant_i8 scales match CPU");
@@ -294,7 +294,7 @@ int main() {
             CHECK(ftq_metal_tensor_create(mctx, &tv, &mt) == FTQ_OK, "metal offgrid tensor");
             std::vector<int8_t> cq(16 * 32), gq(16 * 32);
             std::vector<float> cs(16), gs(16);
-            CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 32, cs.data(), nullptr) == FTQ_OK, "cpu offgrid dq_i8");
+            CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 32, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu offgrid dq_i8");
             CHECK(ftq_metal_dequant_i8(mctx, mt, gq.data(), gs.data()) == FTQ_OK, "metal offgrid dq_i8");
             for (int r = 0; r < 16; r++) CHECK(std::fabs(cs[r] - gs[r]) <= 1e-5f * (1.0f + std::fabs(cs[r])), "Metal off-grid INT8 fallback scales match CPU");
             /* High-magnitude FP16 overflow test on ftq_metal_gemv_f16 (Codex P1-7): x = 10000.0 (FP16 0x70E2) */
@@ -329,7 +329,7 @@ int main() {
             CHECK(ftq_metal_tensor_create(mctx, &tv, &mt) == FTQ_OK, "metal mixed var-rate tensor");
             std::vector<int8_t> cq(32 * 32), gq(32 * 32);
             std::vector<float> cs(32), gs(32);
-            CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 32, cs.data(), nullptr) == FTQ_OK, "cpu mixed var dq_i8");
+            CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 32, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu mixed var dq_i8");
             CHECK(ftq_metal_dequant_i8(mctx, mt, gq.data(), gs.data()) == FTQ_OK, "metal mixed var dq_i8");
             CHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "Metal mixed var-rate dequant_i8 bit-identical to CPU");
             for (int r = 0; r < 32; r++)
@@ -344,7 +344,7 @@ int main() {
             std::vector<int8_t> ccq(17 * 19), gcq(17 * 19);
             std::vector<float> ccs(17), gcs(17), cref(17 * 19);
             CHECK(ftq_decode_f32(&tvc, 0, 0, cref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu clip ref");
-            CHECK(ftq_dequant_i8(&tvc, 0, 0, ccq.data(), 19, ccs.data(), nullptr) == FTQ_OK, "cpu clip dq_i8");
+            CHECK(ftq_dequant_i8(&tvc, 0, 0, ccq.data(), 19, ccs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu clip dq_i8");
             CHECK(ftq_metal_dequant_i8(mctx, mt, gcq.data(), gcs.data()) == FTQ_OK, "metal clip dq_i8");
             CHECK(std::memcmp(ccq.data(), gcq.data(), ccq.size()) == 0, "Metal fine_delta=4.0f clipped dequant_i8 matches CPU bit-for-bit");
             for (int r = 0; r < 17; r++) {
@@ -417,7 +417,7 @@ int main() {
             /* Verify logical-shape CUDA dequant_i8 matches CPU bit-for-bit (including 17x19 nc=32 & all 4 LUTs) */
             std::vector<int8_t> cpu_q8((size_t)cR * cC), gpu_q8((size_t)cR * cC);
             std::vector<float> cpu_sc(cR), gpu_sc(cR);
-            CHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)cC, cpu_sc.data(), nullptr) == FTQ_OK, "cpu dq_i8");
+            CHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)cC, cpu_sc.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu dq_i8");
             CHECK(ftq_cuda_dequant_i8(cctx, ct, gpu_q8.data(), gpu_sc.data()) == FTQ_OK, "cuda dq_i8");
             CHECK(std::memcmp(cpu_q8.data(), gpu_q8.data(), cpu_q8.size()) == 0, "CUDA dequant_i8 matches CPU bit-for-bit");
             for (uint32_t r = 0; r < cR; r++) CHECK(std::fabs(cpu_sc[r] - gpu_sc[r]) <= 1e-6f * (1.0f + std::fabs(cpu_sc[r])), "CUDA dequant_i8 scales match CPU");
@@ -432,7 +432,7 @@ int main() {
             CHECK(ftq_cuda_tensor_create(cctx, &tv, &ct) == FTQ_OK, "cuda offgrid tensor");
             std::vector<int8_t> cq(17 * 19), gq(17 * 19);
             std::vector<float> cs(17), gs(17);
-            CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 19, cs.data(), nullptr) == FTQ_OK, "cpu offgrid dq_i8");
+            CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 19, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu offgrid dq_i8");
             CHECK(ftq_cuda_dequant_i8(cctx, ct, gq.data(), gs.data()) == FTQ_OK, "cuda offgrid dq_i8");
             for (int r = 0; r < 17; r++) CHECK(std::fabs(cs[r] - gs[r]) <= 1e-5f * (1.0f + std::fabs(cs[r])), "CUDA off-grid INT8 fallback scales match CPU");
             ftq_cuda_tensor_destroy(ct);
@@ -450,7 +450,7 @@ int main() {
             CHECK(ftq_cuda_tensor_create(cctx, &tv, &ct) == FTQ_OK, "cuda mixed var-rate tensor");
             std::vector<int8_t> cq(32 * 32), gq(32 * 32);
             std::vector<float> cs(32), gs(32);
-            CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 32, cs.data(), nullptr) == FTQ_OK, "cpu mixed var dq_i8");
+            CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 32, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu mixed var dq_i8");
             CHECK(ftq_cuda_dequant_i8(cctx, ct, gq.data(), gs.data()) == FTQ_OK, "cuda mixed var dq_i8");
             CHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "CUDA mixed var-rate dequant_i8 bit-identical to CPU");
             for (int r = 0; r < 32; r++)
@@ -465,7 +465,7 @@ int main() {
             std::vector<int8_t> ccq(17 * 19), gcq(17 * 19);
             std::vector<float> ccs(17), gcs(17), cref(17 * 19);
             CHECK(ftq_decode_f32(&tvc, 0, 0, cref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu clip ref");
-            CHECK(ftq_dequant_i8(&tvc, 0, 0, ccq.data(), 19, ccs.data(), nullptr) == FTQ_OK, "cpu clip dq_i8");
+            CHECK(ftq_dequant_i8(&tvc, 0, 0, ccq.data(), 19, ccs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu clip dq_i8");
             CHECK(ftq_cuda_dequant_i8(cctx, ct, gcq.data(), gcs.data()) == FTQ_OK, "cuda clip dq_i8");
             CHECK(std::memcmp(ccq.data(), gcq.data(), ccq.size()) == 0, "CUDA fine_delta=4.0f clipped dequant_i8 matches CPU bit-for-bit");
             for (int r = 0; r < 17; r++) {
@@ -732,7 +732,7 @@ int main() {
             CHECK(ftq_blob_size(&tvc, &bsz_c) == FTQ_OK && bsz_c == bsz_k + 2048u,
                   "custom LUT blob embeds exact 2048B LUT section");
 
-            /* 8l. ftq_blob_parse_header + ftq_tensor_from_sections + padded stored dequant_i8_ex */
+            /* 8l. ftq_blob_parse_header + ftq_tensor_from_sections + padded stored dequant_i8 */
             ftq_blob_layout lay{};
             CHECK(ftq_blob_parse_header(bp, bsz_k, &lay) == FTQ_OK, "blob_parse_header");
             CHECK(lay.payload_offset == 64u && lay.lut_bytes == 0u, "header layout offsets");
@@ -750,8 +750,13 @@ int main() {
             auto tvr = enc_r.view();
             std::vector<int8_t> qpad(128u * 128u);
             std::vector<float> scpad(128u);
-            CHECK(ftq_dequant_i8_ex(&tvr, 0, 0, qpad.data(), 128, scpad.data(), FTQ_DEQUANT_PADDED, nullptr) == FTQ_OK,
-                  "dequant_i8_ex FTQ_DEQUANT_PADDED");
+            CHECK(ftq_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(), FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
+                  "dequant_i8 FTQ_DECODE_PADDED");
+            CHECK(ftq_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(),
+                                 FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
+                  "dequant_i8 FTQ_DECODE_KEEP_ROTATED|PADDED");
+            CHECK(ftq_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(), (1u << 2), nullptr) == FTQ_E_UNSUPPORTED,
+                  "dequant_i8 rejects unknown flag bits");
 
             /* 8m. FTQ_DECODE_PADDED sentinel test (FP32 & FP16) + extreme fine_delta overflow guard */
             auto enc_nr = ftq::encode_f32(W.data(), 17, 19, 32, 0, FTQ_QUALITY_FAST, &pool);
@@ -775,7 +780,7 @@ int main() {
             auto tv_big = enc_nr.view();
             std::vector<int8_t> qbig(17u * 19u);
             std::vector<float> sbig(17u);
-            CHECK(ftq_dequant_i8(&tv_big, 0, 0, qbig.data(), 19, sbig.data(), nullptr) == FTQ_OK,
+            CHECK(ftq_dequant_i8(&tv_big, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
                   "extreme fine_delta=1e30f safe fallback");
 
             /* CPU exact-grid fine_delta=4.0f clipping fallback preserves full dynamic range */
@@ -783,7 +788,7 @@ int main() {
             auto tv_clip = enc_nr.view();
             std::vector<float> fref(17u * 19u);
             CHECK(ftq_decode_f32(&tv_clip, 0, 0, fref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu clip decode");
-            CHECK(ftq_dequant_i8(&tv_clip, 0, 0, qbig.data(), 19, sbig.data(), nullptr) == FTQ_OK, "cpu clip dq_i8");
+            CHECK(ftq_dequant_i8(&tv_clip, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu clip dq_i8");
             for (uint32_t r = 0; r < 17u; r++)
                 for (uint32_t c = 0; c < 19u; c++)
                     CHECK(std::fabs((float)qbig[r * 19u + c] * sbig[r] - fref[r * 19u + c]) <= sbig[r] * 0.55f + 1e-5f,

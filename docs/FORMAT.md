@@ -128,10 +128,10 @@ Sections (each padded to 16-byte boundary; zero-copy `ftq_blob_read` requires th
   - Offset `8..11`: `float fine_delta` (finite `>= 0.0f`)
   - Offset `12..13`: `uint16_t rate_q3` (`8..64`)
   - Offset `14..15`: `uint8_t reserved[2]` (must be `0, 0`)
-- **Exact INT8 Grid Rule (`dequant_i8` / `dequant_i8_ex`)**:
+- **Exact INT8 Grid Rule (`dequant_i8`)**:
   - A tile-row uses single-pass lossless INT8 dequant (`scale = row_scale / 64`, `q8 ∈ [-127, 127]`) iff `lut_kind ∈ {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512}` AND (`fine_bits == 0` OR `0 <= fine_delta <= 256.0` with `fine_delta * 64` an exact non-negative even integer `2 * half_step` within `1e-4`). Otherwise all backends (CPU, Metal, CUDA) fall back identically per tile-row to two-pass per-row absmax quantization over the requested extent.
-- **Rotated Prefill GEMM Contract (`FTQ_DEQUANT_PADDED`)**:
-  - For non-128-multiple matrices with `FTQ_F_ROT_IN_128` or `FTQ_F_ROT_OUT_128`, stored rotated weights are non-zero in the padded region `[padded_rows, padded_cols]`. Prefill GEMM MUST request `FTQ_DEQUANT_PADDED` (or `FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED`): zero-pad `X[M, K]` to `[M, padded_cols]` → input FWHT-128 → GEMM against full `[padded_rows, padded_cols]` stored weights (applying row & token scales before output rotation) → inverse output FWHT-128 → crop to `[M, rows]`.
+- **Rotated Prefill GEMM Contract (`FTQ_DECODE_PADDED`)**:
+  - For non-128-multiple matrices with `FTQ_F_ROT_IN_128` or `FTQ_F_ROT_OUT_128`, stored rotated weights are non-zero in the padded region `[padded_rows, padded_cols]`. Prefill GEMM MUST request `FTQ_DECODE_PADDED` (combined with `FTQ_DECODE_KEEP_ROTATED` for FP32/FP16, optional for INT8): zero-pad `X[M, K]` to `[M, padded_cols]` → input FWHT-128 → GEMM against full `[padded_rows, padded_cols]` stored weights (applying row & token scales before output rotation) → inverse output FWHT-128 → crop to `[M, rows]`.
 
 ---
 

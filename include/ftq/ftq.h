@@ -151,14 +151,10 @@ typedef int32_t ftq_status;
 #define FTQ_OP_DECODE        1u
 #define FTQ_OP_GEMV          2u
 
-/* Decode behavior flags */
-#define FTQ_DECODE_DEFAULT       0u
-#define FTQ_DECODE_KEEP_ROTATED  (1u << 0) /* Skip inverse FWHT (stay in rotated domain) */
-#define FTQ_DECODE_PADDED        (1u << 1) /* Output full [padded_rows, padded_cols] stored matrix (with KEEP_ROTATED) */
-
-/* Dequantization extent flags (for ftq_dequant_i8_ex and GPU *_dequant_i8_dev) */
-#define FTQ_DEQUANT_LOGICAL      0u         /* Output logical [rows, cols] stored weights */
-#define FTQ_DEQUANT_PADDED       (1u << 0)  /* Output full [padded_rows, padded_cols] stored weights (for rotated prefill GEMM) */
+/* Decode / dequantization behavior flags */
+#define FTQ_DECODE_DEFAULT       0u         /* Logical [rows, cols]; unrotated for f32/f16, stored/rotated domain for dequant_i8 */
+#define FTQ_DECODE_KEEP_ROTATED  (1u << 0)  /* Skip inverse FWHT (stay in stored rotated domain; implicit for dequant_i8) */
+#define FTQ_DECODE_PADDED        (1u << 1)  /* Output full [padded_rows, padded_cols] stored matrix (for rotated prefill GEMM) */
 
 /* CPU SIMD feature bits */
 #define FTQ_CPU_SCALAR       (1u << 0)
@@ -415,21 +411,15 @@ FTQ_API ftq_status ftq_decode_f16(const ftq_tensor *tensor,
                                   uint16_t *dst, ptrdiff_t dst_row_stride_bytes,
                                   uint32_t decode_flags, const ftq_exec *exec);
 
-/* Dequantize tile rows [tile_row_begin, tile_row_end) to signed int8_t codes [nrows, cols]
- * + per-row FP32 scales [nrows] in the stored (rotated) domain, using logical tensor dimensions
- * (matching ftq_decode_f32 / ftq_decode_f16). dst_row_stride_bytes must be >= cols. */
+/* Dequantize tile rows [tile_row_begin, tile_row_end) to signed int8_t codes + per-row FP32 scales
+ * in the stored (rotated) domain. Pass FTQ_DECODE_DEFAULT for logical [rows, cols], or
+ * FTQ_DECODE_PADDED (optionally combined with FTQ_DECODE_KEEP_ROTATED) for full
+ * [padded_rows, padded_cols] stored weights (for rotated prefill GEMM). */
 FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *tensor,
                                   uint32_t tile_row_begin, uint32_t tile_row_end,
                                   int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
-                                  float *dst_row_scales, const ftq_exec *exec);
-
-/* Extended INT8 dequantization with explicit extent flags (FTQ_DEQUANT_LOGICAL or FTQ_DEQUANT_PADDED).
- * Use FTQ_DEQUANT_PADDED for rotated prefill GEMM: X_pad -> FWHT_in -> GEMM(W_padded) -> iFWHT_out -> crop. */
-FTQ_API ftq_status ftq_dequant_i8_ex(const ftq_tensor *tensor,
-                                     uint32_t tile_row_begin, uint32_t tile_row_end,
-                                     int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
-                                     float *dst_row_scales, uint32_t dequant_flags,
-                                     const ftq_exec *exec);
+                                  float *dst_row_scales, uint32_t decode_flags,
+                                  const ftq_exec *exec);
 
 /* Fused matrix-vector product: y[rows] = W * x[cols] (m = 1).
  * Automatically applies input/output FWHT-128 in workspace when rotation flags are set. */
