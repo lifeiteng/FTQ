@@ -201,6 +201,27 @@ class FtqBufferSizes(ctypes.Structure):
     ]
 
 
+class FtqBlobLayout(ctypes.Structure):
+    _fields_ = [
+        ("fmt", FtqFormat),
+        ("blob_bytes", ctypes.c_uint64),
+        ("payload_offset", ctypes.c_uint64),
+        ("payload_bytes", ctypes.c_uint64),
+        ("scales_offset", ctypes.c_uint64),
+        ("scales_bytes", ctypes.c_uint64),
+        ("lut_offset", ctypes.c_uint64),
+        ("lut_bytes", ctypes.c_uint64),
+        ("signs_in_offset", ctypes.c_uint64),
+        ("signs_in_bytes", ctypes.c_uint64),
+        ("signs_out_offset", ctypes.c_uint64),
+        ("signs_out_bytes", ctypes.c_uint64),
+        ("row_meta_offset", ctypes.c_uint64),
+        ("row_meta_bytes", ctypes.c_uint64),
+        ("crc32", ctypes.c_uint32),
+        ("flags_ext", ctypes.c_uint32),
+    ]
+
+
 class FtqError(RuntimeError):
     def __init__(self, code: int, msg: str):
         super().__init__(f"FTQ error {code}: {msg}")
@@ -327,6 +348,11 @@ def _lib() -> ctypes.CDLL:
         lib.ftq_tensor_from_sections.restype = ctypes.c_int32
 
         lib.ftq_fwht128_f32.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int]
+
+        lib.ftq_blob_parse_header.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(FtqBlobLayout),
+        ]
+        lib.ftq_blob_parse_header.restype = ctypes.c_int32
 
         lib.ftq_blob_size.argtypes = [ctypes.POINTER(FtqTensorC), ctypes.POINTER(ctypes.c_uint64)]
         lib.ftq_blob_size.restype = ctypes.c_int32
@@ -574,6 +600,31 @@ class Tensor:
     def lut_version(self) -> int:
         return int(self.fmt.lut_version)
 
+    def with_scales(self, new_scales: np.ndarray) -> "Tensor":
+        """Return a new `Tensor` sharing payload/signs/LUT with updated per-row scales."""
+        rmult = 128 if (self.fmt.flags & FTQ_F_ROT_OUT_128) else 16
+        padded_rows = ((int(self.fmt.rows) + rmult - 1) // rmult) * rmult
+        sc = np.asarray(new_scales, dtype=np.float32)
+        if sc.ndim != 1 or sc.shape[0] != padded_rows:
+            raise ValueError(f"new_scales must be 1D of length {padded_rows}, got {sc.shape}")
+        if not bool(np.isfinite(sc).all()):
+            raise ValueError("new_scales must be finite")
+        if int(self.fmt.scale_kind) == FTQ_SCALE_FP32:
+            scales_u8 = np.ascontiguousarray(sc, dtype="<f4").view(np.uint8).copy()
+        else:
+            scales_u8 = np.clip(sc, -65504.0, 65504.0).astype("<f2").view(np.uint8).copy()
+        fmt = FtqFormat.from_buffer_copy(self.fmt)
+        return Tensor(
+            fmt=fmt,
+            payload=self.payload,
+            scales=scales_u8,
+            lut=self.lut,
+            signs_in=self.signs_in,
+            signs_out=self.signs_out,
+            row_meta=self.row_meta,
+            _owner_blob=self._owner_blob,
+        )
+
     def _c_view(self) -> FtqTensorC:
         tv, _ = self._snapshot_and_validate()
         return tv
@@ -736,6 +787,123 @@ def from_bytes(data: Union[bytes, bytearray, memoryview, np.ndarray]) -> Tensor:
     return Tensor.from_buffer(data)
 
 
+def parse_blob_header(
+    data: Union[bytes, bytearray, memoryview, np.ndarray],
+    blob_bytes: Optional[int] = None,
+) -> FtqBlobLayout:
+    """Parse only the 64-byte `.ftq` header via C `ftq_blob_parse_header`."""
+    arr = np.frombuffer(data, dtype=np.uint8)
+    if arr.nbytes < 64:
+        raise ValueError("FTQ header requires at least 64 bytes")
+    total_bytes = arr.nbytes if blob_bytes is None else int(blob_bytes)
+    hdr = np.ascontiguousarray(arr[:64], dtype=np.uint8)
+    layout = FtqBlobLayout()
+    _check(_lib().ftq_blob_parse_header(hdr.ctypes.data, total_bytes, ctypes.byref(layout)))
+    return layout
+
+
+def blob_size_for_format(
+    rows: int,
+    cols: int,
+    *,
+    bpw: Optional[float] = None,
+    rate_q3: Optional[int] = None,
+    hadamard: bool = True,
+    rot_in: Optional[bool] = None,
+    rot_out: Optional[bool] = None,
+    lut_kind: int = FTQ_LUT_INT8_1024,
+    scale_kind: int = FTQ_SCALE_FP16,
+    custom_lut: bool = False,
+    row_rates_q3: Optional[Sequence[int]] = None,
+    row_bpws: Optional[Sequence[float]] = None,
+) -> int:
+    """Compute exact `.ftq` serialized blob byte length via C `ftq_encode_sizes`."""
+    if int(rows) < 1 or int(cols) < 1:
+        raise ValueError("rows and cols must be positive integers")
+    if row_bpws is not None and row_rates_q3 is not None:
+        raise ValueError("supply only one of row_bpws and row_rates_q3")
+    rq = 16 if (bpw is None and rate_q3 is None) else _rate_q3(bpw, rate_q3)
+    fmt = FtqFormat()
+    _lib().ftq_format_init(ctypes.byref(fmt), int(rows), int(cols), rq)
+    fmt.lut_kind = int(lut_kind)
+    fmt.scale_kind = int(scale_kind)
+    use_rot_in = hadamard if rot_in is None else bool(rot_in)
+    use_rot_out = hadamard if rot_out is None else bool(rot_out)
+    if use_rot_in:
+        fmt.flags |= FTQ_F_ROT_IN_128
+    if use_rot_out:
+        fmt.flags |= FTQ_F_ROT_OUT_128
+    row_rates = row_bpws if row_bpws is not None else row_rates_q3
+    if row_rates is not None:
+        fmt.flags |= FTQ_F_VAR_RATE
+    if custom_lut:
+        fmt.flags |= FTQ_F_CUSTOM_LUT
+        fmt.lut_id = FTQ_LUT_ID_CUSTOM
+        fmt.lut_version = FTQ_LUT_VER_CUSTOM
+
+    rr_arr = None
+    if row_rates is not None:
+        rates = (
+            [_rate_q3(bpw=r) for r in row_rates]
+            if row_bpws is not None
+            else [_rate_q3(rate_q3=r) for r in row_rates]
+        )
+        if len(rates) != _tile_rows(fmt):
+            raise ValueError(f"expected {_tile_rows(fmt)} tile-row rates, got {len(rates)}")
+        rr_arr = np.array(rates, dtype=np.uint16)
+
+    sz = FtqBufferSizes()
+    _check(
+        _lib().ftq_encode_sizes(
+            ctypes.byref(fmt),
+            rr_arr.ctypes.data if rr_arr is not None else None,
+            ctypes.byref(sz),
+        )
+    )
+
+    def _align16(n: int) -> int:
+        return (n + 15) & ~15
+
+    total = 64
+    for section_bytes in (
+        int(sz.payload_bytes),
+        int(sz.scales_bytes),
+        int(sz.lut_bytes) if custom_lut else 0,
+        int(sz.signs_in_bytes),
+        int(sz.signs_out_bytes),
+        int(sz.row_meta_entries) * ctypes.sizeof(FtqRowMeta),
+    ):
+        if section_bytes:
+            total += _align16(section_bytes)
+    return total
+
+
+def fwht128_rows(
+    data: np.ndarray,
+    signs: Optional[np.ndarray] = None,
+    *,
+    pre_sign: int = 0,
+) -> np.ndarray:
+    """Apply orthonormal 128-point FWHT along each row via C `ftq_fwht128_f32`."""
+    out = np.array(data, dtype=np.float32, copy=True, order="C")
+    if out.ndim != 2 or out.shape[0] < 1 or out.shape[1] < 128 or (out.shape[1] % 128) != 0:
+        raise ValueError(f"data must be 2D with cols a positive multiple of 128, got {out.shape}")
+    rows, cols = out.shape
+    n_blocks = cols // 128
+    signs_arr = None
+    signs_ptr = None
+    if signs is not None:
+        signs_arr = np.ascontiguousarray(signs, dtype=np.uint8)
+        if signs_arr.ndim != 1 or signs_arr.nbytes < cols // 8:
+            raise ValueError(f"signs must be 1D uint8 with at least {cols // 8} bytes")
+        signs_ptr = signs_arr.ctypes.data
+    fn = _lib().ftq_fwht128_f32
+    for r in range(rows):
+        fn(out[r].ctypes.data, n_blocks, signs_ptr, int(pre_sign))
+    _ = signs_arr
+    return out
+
+
 def encode(
     weights: np.ndarray,
     bpw: Optional[float] = None,
@@ -895,6 +1063,7 @@ __all__ = [
     "FTQ_SAFETENSORS_SCHEMA_VERSION",
     "FtqError",
     "FtqFormat",
+    "FtqBlobLayout",
     "FtqRateSpec",
     "FtqRowMeta",
     "FtqSectionSpans",
@@ -908,6 +1077,10 @@ __all__ = [
     "version",
     "cpu_features",
     "rate_info",
+    "parse_blob_header",
+    "blob_size_for_format",
+    "fwht128_rows",
+    "from_bytes",
     "encode",
     "encode_torch",
 ]

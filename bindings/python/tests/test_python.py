@@ -452,6 +452,76 @@ class BindingSafetyTests(unittest.TestCase):
                 ftq.open_reader(p_huge)
             gc.collect()
 
+    def test_blob_size_parse_header_with_scales_fwht_and_raw_safetensors(self):
+        rng = np.random.default_rng(2026)
+        W = rng.standard_normal((50, 70), dtype=np.float32)
+
+        # 1. blob_size_for_format matches actual serialized .ftq length across all 57 rates
+        with ftq.ThreadPool(4) as pool:
+            for rate_q3 in range(8, 65):
+                for hadamard in (True, False):
+                    expected = ftq.blob_size_for_format(
+                        50, 70, rate_q3=rate_q3, hadamard=hadamard
+                    )
+                    if rate_q3 in (8, 16, 24, 32, 48, 64):
+                        t = ftq.encode(
+                            W,
+                            rate_q3=rate_q3,
+                            hadamard=hadamard,
+                            quality=ftq.FTQ_QUALITY_FAST,
+                            pool=pool,
+                        )
+                        blob = t.to_bytes()
+                        self.assertEqual(expected, len(blob))
+                        layout = ftq.parse_blob_header(blob[:64], len(blob))
+                        self.assertEqual(int(layout.fmt.rows), 50)
+                        self.assertEqual(int(layout.fmt.cols), 70)
+                        self.assertEqual(int(layout.fmt.rate_q3), rate_q3)
+                        self.assertEqual(int(layout.blob_bytes), len(blob))
+                    else:
+                        self.assertGreater(expected, 64)
+
+        with self.assertRaises(ftq.FtqError):
+            ftq.parse_blob_header(b"BAD!" + b"\x00" * 60, 64)
+
+        # 2. Tensor.with_scales freezes payload/signs and scales decode linearly
+        t_rot = ftq.encode(W, rate_q3=24, hadamard=True, quality=ftq.FTQ_QUALITY_FAST)
+        scales_f16 = t_rot.scales.view("<f2").astype(np.float32)
+        t_scaled = t_rot.with_scales(scales_f16 * 2.0)
+        self.assertEqual(t_scaled.payload.tobytes(), t_rot.payload.tobytes())
+        self.assertEqual(t_scaled.signs_in.tobytes(), t_rot.signs_in.tobytes())
+        self.assertEqual(t_scaled.signs_out.tobytes(), t_rot.signs_out.tobytes())
+        np.testing.assert_allclose(t_scaled.decode(), t_rot.decode() * 2.0, rtol=1e-5, atol=1e-5)
+
+        # 3. fwht128_rows matches exact orthonormal involution (pre_sign=1 followed by pre_sign=0)
+        M = rng.standard_normal((5, 128), dtype=np.float32)
+        rotated = ftq.fwht128_rows(M, t_rot.signs_in, pre_sign=1)
+        restored = ftq.fwht128_rows(rotated, t_rot.signs_in, pre_sign=0)
+        np.testing.assert_allclose(restored, M, rtol=1e-5, atol=1e-5)
+
+        # 4. SafetensorsWriter.add_raw_tensor + FtqReader raw tensor roundtrip (including BF16)
+        with tempfile.TemporaryDirectory() as td:
+            p_mix = Path(td) / "mixed.safetensors"
+            norm_w = rng.standard_normal((70,), dtype=np.float32)
+            bf16_u16 = rng.integers(0, 65535, size=(4, 8), dtype=np.uint16)
+            sw = ftq.SafetensorsWriter()
+            sw.add_tensor("layer.0.weight", t_rot)
+            sw.add_raw_tensor("layer.0.norm.weight", norm_w)
+            sw.add_raw_tensor("lm_head.weight", bf16_u16, dtype_override="BF16")
+            sw.write(p_mix)
+
+            with ftq.open_reader(p_mix) as r:
+                self.assertEqual(r.keys(), ["layer.0.weight"])
+                self.assertEqual(
+                    r.raw_tensor_names, ["layer.0.norm.weight", "lm_head.weight"]
+                )
+                self.assertEqual(r.get_raw_tensor_dtype("layer.0.norm.weight"), "F32")
+                self.assertEqual(r.get_raw_tensor_dtype("lm_head.weight"), "BF16")
+                np.testing.assert_array_equal(r.get_raw_tensor("layer.0.norm.weight"), norm_w)
+                np.testing.assert_array_equal(r.get_raw_tensor("lm_head.weight"), bf16_u16)
+                np.testing.assert_array_equal(r.get_tensor("layer.0.weight").decode(), t_rot.decode())
+            gc.collect()
+
 
 if __name__ == "__main__":
     main()

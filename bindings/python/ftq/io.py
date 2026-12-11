@@ -53,8 +53,29 @@ FTQ_SAFETENSORS_SCHEMA_VERSION = "1"
 _DTYPE_TO_NP = {
     "U8": np.dtype("<u1"),
     "I8": np.dtype("<i1"),
+    "U16": np.dtype("<u2"),
+    "I16": np.dtype("<i2"),
     "F16": np.dtype("<f2"),
+    "BF16": np.dtype("<u2"),
+    "I32": np.dtype("<i4"),
+    "U32": np.dtype("<u4"),
     "F32": np.dtype("<f4"),
+    "I64": np.dtype("<i8"),
+    "U64": np.dtype("<u8"),
+    "F64": np.dtype("<f8"),
+}
+_NP_TO_ST_DTYPE = {
+    np.dtype(np.float32): "F32",
+    np.dtype(np.float16): "F16",
+    np.dtype(np.float64): "F64",
+    np.dtype(np.int8): "I8",
+    np.dtype(np.uint8): "U8",
+    np.dtype(np.int16): "I16",
+    np.dtype(np.uint16): "U16",
+    np.dtype(np.int32): "I32",
+    np.dtype(np.uint32): "U32",
+    np.dtype(np.int64): "I64",
+    np.dtype(np.uint64): "U64",
 }
 
 
@@ -86,6 +107,7 @@ class SafetensorsWriter:
 
     def __init__(self) -> None:
         self._entries: Dict[str, Tuple[Tensor, Optional[dict]]] = {}
+        self._raw_entries: Dict[str, Tuple[str, List[int], bytes]] = {}
         self._phys_keys: set[str] = set()
 
     def add_tensor(
@@ -108,6 +130,38 @@ class SafetensorsWriter:
         for suffix in ("payload", "scales", "lut", "signs_in", "signs_out", "row_meta"):
             self._phys_keys.add(f"{name}.ftq.{suffix}")
         self._entries[name] = (tensor, shard)
+
+    def add_raw_tensor(
+        self,
+        name: str,
+        array: np.ndarray,
+        *,
+        dtype_override: Optional[str] = None,
+    ) -> None:
+        """Add an unquantized / auxiliary tensor directly to the Safetensors file."""
+        if not name or not isinstance(name, str) or name == "__metadata__":
+            raise ValueError(f"invalid raw tensor name: {name!r}")
+        if name in self._phys_keys:
+            raise ValueError(f"physical safetensors key collision: {name!r}")
+        arr = np.ascontiguousarray(array)
+        if dtype_override is not None:
+            if dtype_override not in _DTYPE_TO_NP:
+                raise ValueError(f"unsupported dtype_override: {dtype_override!r}")
+            expected_np = _DTYPE_TO_NP[dtype_override]
+            if arr.dtype.itemsize != expected_np.itemsize:
+                raise ValueError(
+                    f"array itemsize {arr.dtype.itemsize} incompatible with {dtype_override}"
+                )
+            st_dtype = dtype_override
+            raw = arr.astype(arr.dtype.newbyteorder("<"), copy=False).tobytes()
+        else:
+            dt = np.dtype(arr.dtype)
+            if dt.newbyteorder("=") not in _NP_TO_ST_DTYPE:
+                raise ValueError(f"unsupported numpy dtype for safetensors: {arr.dtype!r}")
+            st_dtype = _NP_TO_ST_DTYPE[dt.newbyteorder("=")]
+            raw = arr.astype(_DTYPE_TO_NP[st_dtype], copy=False).tobytes()
+        self._phys_keys.add(name)
+        self._raw_entries[name] = (st_dtype, list(arr.shape), raw)
 
     def write(self, path: Union[str, os.PathLike], *, extra_metadata: Optional[Dict[str, str]] = None) -> int:
         header: Dict[str, object] = {}
@@ -217,6 +271,9 @@ class SafetensorsWriter:
             if shard is not None:
                 entry_meta["shard"] = shard
             manifest[name] = entry_meta
+
+        for raw_name, (st_dtype, raw_shape, raw_bytes) in self._raw_entries.items():
+            emit_chunk(raw_name, st_dtype, raw_shape, raw_bytes)
 
         meta: Dict[str, str] = {}
         if extra_metadata:
@@ -380,6 +437,38 @@ class FtqReader:
         self._manifest = manifest
         self._data_base = 8 + hdr_len
         self._names = list(manifest.keys())
+        ftq_phys_keys: set[str] = set()
+        for ent in manifest.values():
+            if isinstance(ent, dict) and isinstance(ent.get("components"), dict):
+                for comp_key in ent["components"].values():
+                    if isinstance(comp_key, str):
+                        ftq_phys_keys.add(comp_key)
+        self._raw_names = sorted(
+            k for k in hdr.keys() if k != "__metadata__" and k not in ftq_phys_keys
+        )
+
+    @property
+    def raw_tensor_names(self) -> List[str]:
+        return list(getattr(self, "_raw_names", ()))
+
+    def get_raw_tensor_dtype(self, name: str) -> str:
+        if self._kind != "safetensors" or name not in self._raw_names:
+            raise KeyError(name)
+        return str(self._st_header[name]["dtype"])
+
+    def get_raw_tensor(self, name: str) -> np.ndarray:
+        if self._view is None or self._owner is None:
+            raise ValueError("FtqReader is closed")
+        if self._kind != "safetensors" or name not in self._raw_names:
+            raise KeyError(name)
+        info = self._st_header[name]
+        dtype_str = info["dtype"]
+        if dtype_str not in _DTYPE_TO_NP:
+            raise ValueError(f"unsupported raw safetensors dtype {dtype_str!r} for {name!r}")
+        shape = list(info["shape"])
+        lo, hi = info["data_offsets"]
+        raw = self._view[self._data_base + int(lo) : self._data_base + int(hi)]
+        return np.array(raw, copy=True).view(_DTYPE_TO_NP[dtype_str]).reshape(shape)
 
     @property
     def kind(self) -> str:
