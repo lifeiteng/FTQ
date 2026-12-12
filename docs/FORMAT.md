@@ -70,8 +70,8 @@ uint32_t pair_h2 = lut_half2[idx] ^ (h & 0x80008000u);
 Four symmetric canonical built-in Gaussian pair tables (`M = 1024` or `512`):
 - `u_m = 0.5 + 0.5 * (m + 0.5) / M`
 - `v_m = 0.5 + 0.5 * frac(m * phi + 0.5 / M)`, where `phi = (sqrt(5) - 1) / 2`
-- `FTQ_LUT_INT8_1024` (default, 2 KB) and `FTQ_LUT_INT8_512` (1 KB): quantized to exact integer magnitudes `q_i8 ∈ [0..127]`, mapped losslessly into FP16/FP32 by exact dyadic factor `2^-6` (`1/64`) so Decode `half2` GEMV runs with zero extra instructions and `dequant_i8` can use the exact INT8 grid path when tile-row eligible (with per-row `absmax / 127` fallback if an element overflows `[-127, 127]`).
-- `FTQ_LUT_FP16_1024` (4 KB) and `FTQ_LUT_FP16_512` (2 KB): `(Phi^-1(u_m), Phi^-1(v_m))` rounded to IEEE binary16 with sign bit cleared (ideal for 6–8 bpw or FP16/BF16 Prefill).
+- `FTQ_LUT_INT8_1024` (default `< 5.500 bpw`, 2 KB) and `FTQ_LUT_INT8_512` (1 KB): quantized to exact integer magnitudes `q_i8 ∈ [0..127]`, mapped losslessly into FP16/FP32 by exact dyadic factor `2^-6` (`1/64`) so Decode `half2` GEMV runs with zero extra instructions and `dequant_i8` can use the exact INT8 grid path when tile-row eligible (with per-row `absmax / 127` fallback if an element overflows `[-127, 127]`).
+- `FTQ_LUT_FP16_1024` (default `>= 5.500 bpw`, 4 KB) and `FTQ_LUT_FP16_512` (2 KB): `(Phi^-1(u_m), Phi^-1(v_m))` rounded to IEEE binary16 with sign bit cleared (ideal for `5.5–8.0 bpw` or FP16/BF16 Prefill; raw C callers passing a custom INT8 LUT at `rate_q3 >= 44` must set `fmt.lut_kind` explicitly after `ftq_format_init`).
 
 ### 3.3 Plane-Major Coalesced Fine Sub-Planes (`32 * fine_bits` bytes)
 Immediately following the coarse words, fine quantization codes `u[r][c] ∈ [0, 2^fb - 1]` are packed **plane-major across the 16 rows** (`r = 0..15`), ensuring every sub-plane is unit-stride coalesced across 16 GPU lanes:

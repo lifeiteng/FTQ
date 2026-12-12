@@ -1018,7 +1018,7 @@ __device__ __forceinline__ void quantize_rows_to_i8_impl(
 
     float local_mx = 0.0f;
     bool local_nan = false;
-    for (unsigned c = tid; c < valid_cols; c += gemv_threads) {
+    for (size_t c = tid; c < size_t(valid_cols); c += gemv_threads) {
         float v = read_x(x_row[c]);
         if (isnan(v)) local_nan = true;
         else local_mx = fmaxf(local_mx, fabsf(v));
@@ -1062,14 +1062,14 @@ __device__ __forceinline__ void quantize_rows_to_i8_impl(
 
     const float inv = sm_has_nan ? 0.0f : sm_inv;
     int8_t *q_row = q_x + size_t(m) * k_pad32;
-    for (unsigned c4 = tid * 4u; c4 < k_pad32; c4 += gemv_threads * 4u) {
+    for (size_t c4 = size_t(tid) * 4u; c4 < size_t(k_pad32); c4 += size_t(gemv_threads) * 4u) {
         uint32_t packed = 0u;
         if (!sm_has_nan) {
             #pragma unroll
             for (unsigned k = 0u; k < 4u; ++k) {
-                unsigned col = c4 + k;
+                size_t col = c4 + k;
                 int q = 0;
-                if (col < valid_cols) {
+                if (col < size_t(valid_cols)) {
                     q = __float2int_rn(read_x(x_row[col]) * inv);
                     q = max(-127, min(127, q));
                 }
@@ -2386,7 +2386,7 @@ __global__ void __launch_bounds__(256) compute_fp16_row_scales_f32_kernel(
         const float *x_row = x + ptrdiff_t(m) * ld_x;
         float local_mx = 0.0f;
         bool local_nf = false;
-        for (unsigned c = tid; c < valid_cols; c += gemv_threads) {
+        for (size_t c = tid; c < size_t(valid_cols); c += gemv_threads) {
             float v = x_row[c];
             if (!isfinite(v)) local_nf = true;
             else local_mx = fmaxf(local_mx, fabsf(v));
@@ -4890,7 +4890,7 @@ __global__ void __launch_bounds__(256) moe_compute_fp16_scales_kernel(
         const float *x_row = d_x + ptrdiff_t(t) * x_token_stride + ptrdiff_t(sx) * x_slot_stride;
         float local_mx = 0.0f;
         bool local_nf = false;
-        for (unsigned c = tid; c < cols; c += gemv_threads) {
+        for (size_t c = tid; c < size_t(cols); c += gemv_threads) {
             float v = x_row[c];
             if (!isfinite(v)) local_nf = true;
             else local_mx = fmaxf(local_mx, fabsf(v));
@@ -4957,7 +4957,7 @@ __global__ void __launch_bounds__(256) moe_prep_unique_i8_kernel(
 
     float local_mx = 0.0f;
     bool local_nan = false;
-    for (unsigned c = tid; c < cols; c += gemv_threads) {
+    for (size_t c = tid; c < size_t(cols); c += gemv_threads) {
         float v = x_row[c];
         if (isnan(v)) local_nan = true;
         else local_mx = fmaxf(local_mx, fabsf(v));
@@ -4997,14 +4997,14 @@ __global__ void __launch_bounds__(256) moe_prep_unique_i8_kernel(
     __syncthreads();
     const float inv = sm_has_nan ? 0.0f : sm_inv;
     int8_t *q_row = q_x + size_t(row_id) * k_pad32;
-    for (unsigned c4 = tid * 4u; c4 < k_pad32; c4 += gemv_threads * 4u) {
+    for (size_t c4 = size_t(tid) * 4u; c4 < size_t(k_pad32); c4 += size_t(gemv_threads) * 4u) {
         uint32_t packed = 0u;
         if (!sm_has_nan) {
             #pragma unroll
             for (unsigned k = 0u; k < 4u; ++k) {
-                unsigned col = c4 + k;
+                size_t col = c4 + k;
                 int q = 0;
-                if (col < cols) {
+                if (col < size_t(cols)) {
                     q = __float2int_rn(x_row[col] * inv);
                     q = max(-127, min(127, q));
                 }
@@ -5021,7 +5021,7 @@ __global__ void moe_prep_sorted_rot_in_kernel(
     const uint8_t * const *d_signs_in, const Weights *d_experts,
     const float *d_x, ptrdiff_t x_slot_stride, ptrdiff_t x_token_stride,
     unsigned cols, unsigned pc_max,
-    const float *d_f16_inv_scales, float *d_x_rot_f32, uint16_t *d_x_rot_f16) {
+    const float *d_f16_scales, const float *d_f16_inv_scales, float *d_x_rot_f32, uint16_t *d_x_rot_f16) {
     uint32_t n_valid = *d_num_valid;
     const bool write_f32 = (d_x_rot_f32 != nullptr) && ((d_bucket_count[0] | d_bucket_count[2]) != 0u);
     const bool write_f16 = (d_x_rot_f16 != nullptr) && (d_bucket_count[1] != 0u);
@@ -5044,9 +5044,10 @@ __global__ void moe_prep_sorted_rot_in_kernel(
         uint32_t s = p - t * top_k;
         uint32_t sx = s % n_x_slots;
         const float *x_row = d_x + ptrdiff_t(t) * x_token_stride + ptrdiff_t(sx) * x_slot_stride;
-        const float f16_inv = (write_f16 && d_f16_inv_scales)
-            ? d_f16_inv_scales[size_t(t) * n_x_slots + size_t(sx)]
-            : 1.0f;
+        const bool pre_scale = write_f16 && (d_f16_inv_scales != nullptr);
+        const size_t xr_in = size_t(t) * n_x_slots + size_t(sx);
+        const float f16_inv = pre_scale ? d_f16_inv_scales[xr_in] : 1.0f;
+        const float f16_sc = pre_scale ? d_f16_scales[xr_in] : 1.0f;
         if (!signs) {
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -5065,7 +5066,7 @@ __global__ void moe_prep_sorted_rot_in_kernel(
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
             size_t col = col_base + i;
-            a[k] = (col < cols) ? x_row[col] : 0.0f;
+            a[k] = ((col < cols) ? x_row[col] : 0.0f) * f16_inv;
             if ((signs[sb * 16u + i / 8u] >> (i & 7u)) & 1u) a[k] = -a[k];
         }
         #pragma unroll
@@ -5084,8 +5085,8 @@ __global__ void moe_prep_sorted_rot_in_kernel(
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
             float val = a[k] * 0.08838834764831844f;
-            if (write_f32) d_x_rot_f32[size_t(pos) * pc_max + col_base + i] = val;
-            if (write_f16) write_value(d_x_rot_f16 + size_t(pos) * pc_max + col_base + i, val * f16_inv);
+            if (write_f32) d_x_rot_f32[size_t(pos) * pc_max + col_base + i] = val * f16_sc;
+            if (write_f16) write_value(d_x_rot_f16 + size_t(pos) * pc_max + col_base + i, val);
         }
     }
 }
@@ -5104,7 +5105,7 @@ __global__ void __launch_bounds__(256) moe_quantize_sorted_i8_kernel(
         const float *x_row = d_x_rot_f32 + size_t(pos) * pc_max;
         float local_mx = 0.0f;
         bool local_nan = false;
-        for (unsigned c = tid; c < vcols; c += gemv_threads) {
+        for (size_t c = tid; c < size_t(vcols); c += gemv_threads) {
             float v = x_row[c];
             if (isnan(v)) local_nan = true;
             else local_mx = fmaxf(local_mx, fabsf(v));
@@ -5692,7 +5693,7 @@ ftq_status run_moe_grouped_dispatch(
             d_num_valid, d_bucket_count, top_k, n_x_slots,
             d_pair_ids, d_pair_slots, tbl->d_signs_in.p, tbl->d_experts.p,
             d_x, x_slot_stride, x_token_stride, tbl->cols, tbl->pc_max,
-            d_f16_inv, d_x_rot_f32, d_x16);
+            d_f16_sc, d_f16_inv, d_x_rot_f32, d_x16);
         FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         if (want_w8a8) {
             unsigned qblocks = std::min<unsigned>(n_max_active, 65535u);

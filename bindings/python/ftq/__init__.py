@@ -845,7 +845,7 @@ def blob_size_for_format(
     if row_bpws is not None and row_rates_q3 is not None:
         raise ValueError("supply only one of row_bpws and row_rates_q3")
     rq = 16 if (bpw is None and rate_q3 is None) else _rate_q3(bpw, rate_q3)
-    is_custom_arr = not isinstance(custom_lut, bool) and custom_lut is not None
+    is_custom_arr = isinstance(custom_lut, np.ndarray)
     has_custom_lut = is_custom_arr or bool(custom_lut)
     fmt = FtqFormat()
     _lib().ftq_format_init(ctypes.byref(fmt), int(rows), int(cols), rq)

@@ -1410,6 +1410,7 @@ int run_stage2_f32_and_moe_regressions() {
                                   FTQ_GEMM_DEFAULT, 70000.0f, 1e-4, "dense f32 default >65504 rot_both") != 0) return 1;
             }
             if (run_dense_f32(enc_u.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_FP16, 1.0f, 3e-3, "dense f32 allow_fp16") != 0) return 1;
+            if (run_dense_f32(enc_u.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_FP16, 70000.0f, 3e-3, "dense f32 unrot 70000 allow_fp16") != 0) return 1;
             if (run_dense_f32(enc_u.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_W8A8, 1.0f, 2e-2, "dense f32 allow_w8a8 int8") != 0) return 1;
             /* ALLOW_W8A8 WITHOUT ALLOW_FP16 on FP16-LUT tensor MUST fall back to pure-F32 (no Inf on >65504!) */
             if (run_dense_f32(enc_fp16lut.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_W8A8, 70000.0f, 1e-4, "dense f32 allow_w8a8->f32 fallback >65504") != 0) return 1;
@@ -1461,6 +1462,50 @@ int run_stage2_f32_and_moe_regressions() {
             if (run_coherent_f32(enc_rb.view(), FTQ_GEMM_ALLOW_W8A8, 6000.0f, 2e-2, "dense f32 rot_both coherent 6000 allow_w8a8") != 0) return 1;
             if (run_coherent_f32(enc_rb_fp16.view(), FTQ_GEMM_ALLOW_W8A8, 6000.0f, 1e-4, "dense f32 rot_both fp16lut allow_w8a8->f32") != 0) return 1;
             if (run_coherent_f32(enc_rb_fp16.view(), FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16, 6000.0f, 3e-3, "dense f32 rot_both fp16lut w8a8|fp16->fp16") != 0) return 1;
+            /* Extreme +/-2^122 coherent input (unscaled butterfly sum 128 * 2^122 = Inf in F32) checked against double matmul */
+            {
+                std::vector<float> W_tiny(128u * 128u);
+                for (size_t i = 0; i < W_tiny.size(); ++i) W_tiny[i] = 1e-4f * W_rb[i];
+                auto enc_tiny = ftq::encode_f32(W_tiny.data(), 128u, 128u, 32u, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_FAST,
+                                                &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
+                const ftq_tensor tv_t = enc_tiny.view();
+                std::vector<float> wd(128u * 128u);
+                CCHECK(ftq_decode_f32(&tv_t, 0, 0, wd.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "decode tiny");
+                const uint32_t B_ex = 10u;
+                std::vector<float> hx((size_t)B_ex * 128u), hy((size_t)B_ex * 128u, 0.0f);
+                const float amp_ex = std::ldexp(1.0f, 122);
+                for (uint32_t m = 0; m < B_ex; ++m) {
+                    for (uint32_t c = 0; c < 128u; ++c) {
+                        bool neg = (((tv_t.signs_in[c / 8u] >> (c & 7u)) & 1u) != 0u);
+                        float amp = (m == 0u) ? 0.5f : amp_ex;
+                        hx[(size_t)m * 128u + c] = neg ? -amp : amp;
+                    }
+                }
+                ftq_cuda_tensor *ct_ex = nullptr;
+                CCHECK(ftq_cuda_tensor_create(ctx, &tv_t, &ct_ex) == FTQ_OK, "ct extreme");
+                float *dx = nullptr, *dy = nullptr;
+                CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, "dx extreme");
+                CCHECK(cudaMalloc(&dy, hy.size() * sizeof(float)) == cudaSuccess, "dy extreme");
+                CCHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "h2d extreme");
+                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_ex, B_ex, dx, 0, dy, 0, FTQ_GEMM_ALLOW_FP16, stream) == FTQ_OK, "dense 2^122 allow_fp16");
+                CCHECK(cudaMemcpyAsync(hy.data(), dy, hy.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h extreme");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync extreme");
+                for (uint32_t m = 0; m < B_ex; ++m) {
+                    double err2 = 0.0, norm2 = 0.0;
+                    for (uint32_t r = 0; r < 128u; ++r) {
+                        double rv = 0.0;
+                        for (uint32_t c = 0; c < 128u; ++c) rv += double(wd[(size_t)r * 128u + c]) * double(hx[(size_t)m * 128u + c]);
+                        float gv = hy[(size_t)m * 128u + r];
+                        CCHECK(std::isfinite(gv), "dense 2^122 finite");
+                        double d = double(gv) - rv;
+                        err2 += d * d;
+                        norm2 += rv * rv;
+                    }
+                    CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 3e-3, "dense 2^122 rel_err");
+                }
+                cudaFree(dy); cudaFree(dx);
+                ftq_cuda_tensor_destroy(ct_ex);
+            }
         }
     }
 
@@ -1878,9 +1923,9 @@ int run_stage2_f32_and_moe_regressions() {
                 if (run_moe_case(tbl_odd, vodd, B, 4u, 2u, 0u, nullptr, {0, 1, 2, 3, 3, -1, 0, 2},
                                  0, 0, 0, 0, 0, 0, FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16, 1.0f, 2e-2, false, false, "moe odd 137x195 rot") != 0) return 1;
             }
-            /* MoE ROT_IN coherent +/-6000 (>65504 post-FWHT) under ALLOW_FP16 */
+            /* MoE ROT_IN coherent +/-6000 & +/-2^122 (>= 5 pairs per slot -> genuinely hits bucket 1 FP16 MMA!) */
             {
-                const uint32_t B = 6u, K = 2u;
+                const uint32_t B = 20u, K = 2u; /* 40 pairs across 4 slots => 10 pairs/slot >= 5 */
                 std::vector<int32_t> h_ids(B * K);
                 std::vector<float> h_x((size_t)B * OC, 0.0f), h_y((size_t)B * K * OR, -1.0f), ref_y((size_t)B * K * OR, 0.0f);
                 for (uint32_t t = 0; t < B; ++t) {
@@ -1925,6 +1970,108 @@ int run_stage2_f32_and_moe_regressions() {
                     CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 3e-3, "moe coherent rel_err");
                 }
                 cudaFree(d_y_c); cudaFree(d_x_c); cudaFree(d_ids_c);
+            }
+            /* MoE unrotated >65504 (unique_f16 path, 10 pairs/slot >= 5) + MoE rotated +/-2^122 extreme scale */
+            {
+                const uint32_t UE = 2u, UB = 10u, UK = 2u; /* 20 pairs across 2 slots => 10 pairs/slot */
+                std::vector<ftq::OwnedTensor> eun;
+                std::vector<ftq_tensor> vun(UE);
+                std::vector<std::vector<uint8_t>> ublobs(UE);
+                std::vector<uint8_t> uheaders(UE * 64u);
+                size_t umax = 0u;
+                for (uint32_t e = 0; e < UE; ++e) {
+                    for (float &v : Wo) v = 1e-4f * nd_m(rng_m);
+                    eun.push_back(ftq::encode_f32(Wo.data(), OR, OC, 32u, 0u, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32));
+                    vun[e] = eun.back().view();
+                    if (serialize_blob(vun[e], ublobs[e]) != 0) return 1;
+                    std::memcpy(uheaders.data() + size_t(e) * 64u, ublobs[e].data(), 64u);
+                    umax = std::max(umax, ublobs[e].size());
+                }
+                const uint64_t ustride = (uint64_t(umax) + 63ull) & ~63ull;
+                std::vector<uint8_t> h_un(UE * size_t(ustride), 0u);
+                for (uint32_t e = 0; e < UE; ++e) std::memcpy(h_un.data() + size_t(e) * size_t(ustride), ublobs[e].data(), ublobs[e].size());
+                uint8_t *d_un = nullptr;
+                CCHECK(cudaMalloc(&d_un, h_un.size()) == cudaSuccess, "unrot moe malloc");
+                CCHECK(cudaMemcpyAsync(d_un, h_un.data(), h_un.size(), cudaMemcpyHostToDevice, stream) == cudaSuccess, "unrot moe h2d");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "unrot moe sync");
+                ftq_cuda_moe_table *tbl_un = nullptr;
+                CCHECK(ftq_cuda_moe_table_from_device_blobs(ctx, UE, uheaders.data(), d_un, ustride, &tbl_un) == FTQ_OK, "unrot moe tbl");
+                if (run_moe_case(tbl_un, vun, UB, UK, 1u, 0u, nullptr, {0, 1},
+                                 0, 0, 0, 0, 0, 0, FTQ_GEMM_ALLOW_FP16, 70000.0f, 3e-3, false, false, "moe unrot 70000 allow_fp16") != 0) return 1;
+                ftq_cuda_moe_table_destroy(tbl_un);
+                cudaFree(d_un);
+
+                /* Rotated +/-2^122 extreme MoE test against double decoded reference */
+                std::vector<ftq::OwnedTensor> erot_ex;
+                std::vector<ftq_tensor> vrot_ex(UE);
+                std::vector<std::vector<float>> w_dec_ex(UE, std::vector<float>((size_t)OR * OC));
+                std::vector<std::vector<uint8_t>> rblobs(UE);
+                std::vector<uint8_t> rheaders(UE * 64u);
+                size_t rmax = 0u;
+                for (uint32_t e = 0; e < UE; ++e) {
+                    for (float &v : Wo) v = 1e-4f * nd_m(rng_m);
+                    erot_ex.push_back(ftq::encode_f32(Wo.data(), OR, OC, 32u, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32));
+                    vrot_ex[e] = erot_ex.back().view();
+                    CCHECK(ftq_decode_f32(&vrot_ex[e], 0, 0, w_dec_ex[e].data(), OC * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "decode rot ex");
+                    if (serialize_blob(vrot_ex[e], rblobs[e]) != 0) return 1;
+                    std::memcpy(rheaders.data() + size_t(e) * 64u, rblobs[e].data(), 64u);
+                    rmax = std::max(rmax, rblobs[e].size());
+                }
+                const uint64_t rstride = (uint64_t(rmax) + 63ull) & ~63ull;
+                std::vector<uint8_t> h_rex(UE * size_t(rstride), 0u);
+                for (uint32_t e = 0; e < UE; ++e) std::memcpy(h_rex.data() + size_t(e) * size_t(rstride), rblobs[e].data(), rblobs[e].size());
+                uint8_t *d_rex = nullptr;
+                CCHECK(cudaMalloc(&d_rex, h_rex.size()) == cudaSuccess, "rot ex malloc");
+                CCHECK(cudaMemcpyAsync(d_rex, h_rex.data(), h_rex.size(), cudaMemcpyHostToDevice, stream) == cudaSuccess, "rot ex h2d");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "rot ex sync");
+                ftq_cuda_moe_table *tbl_rex = nullptr;
+                CCHECK(ftq_cuda_moe_table_from_device_blobs(ctx, UE, rheaders.data(), d_rex, rstride, &tbl_rex) == FTQ_OK, "rot ex tbl");
+
+                std::vector<int32_t> h_ids(UB * UK);
+                std::vector<float> h_x((size_t)UB * OC), h_y((size_t)UB * UK * OR, 0.0f);
+                const float amp_ex = std::ldexp(1.0f, 122);
+                const uint8_t *sg_ex = vrot_ex[1].signs_in;
+                for (uint32_t t = 0; t < UB; ++t) {
+                    for (uint32_t c = 0; c < OC; ++c) {
+                        bool neg = ((sg_ex[c / 8u] >> (c & 7u)) & 1u) != 0u;
+                        float amp = (t == 0u) ? 0.5f : amp_ex;
+                        h_x[(size_t)t * OC + c] = neg ? -amp : amp;
+                    }
+                    h_ids[(size_t)t * UK + 0u] = 0;
+                    h_ids[(size_t)t * UK + 1u] = 1;
+                }
+                int32_t *d_ids_ex = nullptr; float *d_x_ex = nullptr, *d_y_ex = nullptr;
+                CCHECK(cudaMalloc(&d_ids_ex, h_ids.size() * sizeof(int32_t)) == cudaSuccess, "rot ex ids");
+                CCHECK(cudaMalloc(&d_x_ex, h_x.size() * sizeof(float)) == cudaSuccess, "rot ex x");
+                CCHECK(cudaMalloc(&d_y_ex, h_y.size() * sizeof(float)) == cudaSuccess, "rot ex y");
+                CCHECK(cudaMemcpyAsync(d_ids_ex, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "rot ex h2d ids");
+                CCHECK(cudaMemcpyAsync(d_x_ex, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "rot ex h2d x");
+                ftq_moe_gemm_desc d_ex{};
+                d_ex.struct_size = sizeof(d_ex);
+                d_ex.flags = FTQ_GEMM_ALLOW_FP16;
+                d_ex.n_tokens = UB; d_ex.top_k = UK; d_ex.n_x_slots = 1u;
+                CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_rex, &d_ex, d_ids_ex, nullptr, d_x_ex, d_y_ex, stream) == FTQ_OK, "moe 2^122 allow_fp16");
+                CCHECK(cudaMemcpyAsync(h_y.data(), d_y_ex, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "rot ex d2h");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "rot ex sync2");
+                for (uint32_t t = 0; t < UB; ++t) {
+                    for (uint32_t s = 0; s < UK; ++s) {
+                        uint32_t slot = uint32_t(h_ids[(size_t)t * UK + s]);
+                        double err2 = 0.0, norm2 = 0.0;
+                        for (uint32_t r = 0; r < OR; ++r) {
+                            double rv = 0.0;
+                            for (uint32_t c = 0; c < OC; ++c) rv += double(w_dec_ex[slot][(size_t)r * OC + c]) * double(h_x[(size_t)t * OC + c]);
+                            float gv = h_y[((size_t)t * UK + s) * OR + r];
+                            CCHECK(std::isfinite(gv), "moe 2^122 finite");
+                            double d = double(gv) - rv;
+                            err2 += d * d;
+                            norm2 += rv * rv;
+                        }
+                        CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 3e-3, "moe 2^122 rel_err");
+                    }
+                }
+                cudaFree(d_y_ex); cudaFree(d_x_ex); cudaFree(d_ids_ex);
+                ftq_cuda_moe_table_destroy(tbl_rex);
+                cudaFree(d_rex);
             }
             ftq_cuda_moe_table_destroy(tbl_odd);
             cudaFree(d_odd);
