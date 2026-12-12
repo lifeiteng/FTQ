@@ -194,7 +194,7 @@ if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda.cu"
     add_library(ftq_cuda SHARED src/cuda/ftq_cuda.cu)
     set_target_properties(ftq_cuda PROPERTIES
         VERSION ${PROJECT_VERSION}
-        SOVERSION 1
+        SOVERSION 2
         INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH}"
     )
     target_include_directories(ftq_cuda PUBLIC

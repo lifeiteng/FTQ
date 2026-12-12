@@ -94,8 +94,9 @@ int main() {
     double prev_snr = -1e9;
     for (size_t ti = 0; ti < sizeof(test_rates) / sizeof(test_rates[0]); ti++) {
         uint16_t q3 = test_rates[ti];
-        /* Test default FTQ_LUT_INT8_1024 */
-        auto encoded = ftq::encode_f32(W.data(), R, C, q3, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_EXACT, &pool);
+        /* Explicitly test INT8-1024 across 1.0..8.0 bpw (including lossless dequant_i8) */
+        auto encoded = ftq::encode_f32(W.data(), R, C, q3, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_EXACT, &pool,
+                                       nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
         auto tv = encoded.view();
         CHECK(ftq_tensor_validate(&tv) == FTQ_OK, "encoded tensor valid");
 
@@ -163,6 +164,20 @@ int main() {
                q3 / 8.0, q3, snr, max_i8_diff, rel_gemv, (unsigned long long)bsz);
     }
     printf("[PASS] 3. Full 1.0..8.0 bpw roundtrip + header CRC32 + lossless INT8 dequant + GEMV verified\n");
+
+    /* 3b. Default LUT selection threshold (>= 5.5 bpw / rate_q3 >= 44 -> FTQ_LUT_FP16_1024) */
+    {
+        ftq_format fmt_lo{}, fmt_hi{};
+        ftq_format_init(&fmt_lo, 16u, 16u, 43u);
+        ftq_format_init(&fmt_hi, 16u, 16u, 44u);
+        CHECK(fmt_lo.lut_kind == FTQ_LUT_INT8_1024, "rate_q3=43 format_init defaults to INT8_1024");
+        CHECK(fmt_hi.lut_kind == FTQ_LUT_FP16_1024, "rate_q3=44 format_init defaults to FP16_1024");
+        std::vector<float> W16(16u * 16u, 0.25f);
+        auto e_lo = ftq::encode_f32(W16.data(), 16u, 16u, 43u, 0u, FTQ_QUALITY_FAST, &pool);
+        auto e_hi = ftq::encode_f32(W16.data(), 16u, 16u, 44u, 0u, FTQ_QUALITY_FAST, &pool);
+        CHECK(e_lo.fmt.lut_kind == FTQ_LUT_INT8_1024, "encode_f32 rate_q3=43 defaults to INT8_1024");
+        CHECK(e_hi.fmt.lut_kind == FTQ_LUT_FP16_1024, "encode_f32 rate_q3=44 defaults to FP16_1024");
+    }
 
     /* 4. Variable-rate per tile-row + true non-multiple shape (50 x 70) including logical dequant_i8 */
     {

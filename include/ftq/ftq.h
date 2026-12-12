@@ -117,10 +117,16 @@ typedef int32_t ftq_status;
  * INT8 kinds store exact integer magnitudes in [0, 127]; decoded values are q_i8 * (1/64) in
  * normalized coordinates so IEEE FP16 conversion is lossless and coarse-only dequant_i8 uses
  * exact integer LUT codes without per-row absmax requantization. */
-#define FTQ_LUT_INT8_1024    0u  /* 1024 x int8[2] (2048 bytes) - default: exact INT8 grid for W8A8 Prefill + lossless half2 Decode */
+#define FTQ_LUT_INT8_1024    0u  /* 1024 x int8[2] (2048 bytes) - default for < 5.5 bpw: exact INT8 grid for W8A8 Prefill + lossless half2 Decode */
 #define FTQ_LUT_INT8_512     1u  /*  512 x int8[2] (1024 bytes) - compact 1 KB exact INT8 grid */
-#define FTQ_LUT_FP16_1024    2u  /* 1024 x half2   (4096 bytes) - high-precision FP16 grid (best for 5.5-8 bpw / FP16 Prefill) */
+#define FTQ_LUT_FP16_1024    2u  /* 1024 x half2   (4096 bytes) - default for >= 5.5 bpw (rate_q3 >= 44): high-precision FP16 grid */
 #define FTQ_LUT_FP16_512     3u  /*  512 x half2   (2048 bytes) - compact 2 KB FP16 grid */
+
+#define FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 44u /* >= 5.500 bpw defaults to FTQ_LUT_FP16_1024 */
+
+static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
+    return (rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3) ? FTQ_LUT_FP16_1024 : FTQ_LUT_INT8_1024;
+}
 
 /* Explicit codebook provenance (lut_id + lut_version in ftq_format and 64B .ftq header).
  * Built-in codebooks are always identified explicitly by (lut_kind, lut_id, lut_version) in the header
@@ -436,7 +442,8 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
 /* GEMM precision & MoE routing flags (shared across CPU / CUDA / Metal).
  * flags == 0: F32 activations and F32 accumulation at every batch size (matches ftq_gemm_f32).
  * FTQ_GEMM_ALLOW_FP16:  allows FP16 activation conversion & FP16 Tensor Core MMA when safe
- *                       (caller guarantees |x| <= 65504 when enabled).
+ *                       (caller guarantees |x| <= 65504 — and when FTQ_F_ROT_IN_128 is set, that rotated
+ *                       activations |R_in * x| remain <= 65504, e.g. |x| <= 5789; omit for arbitrary F32).
  * FTQ_GEMM_ALLOW_W8A8:  allows online per-token symmetric INT8 W8A8 MMA for eligible tensors/slots;
  *                       ineligible ones fall back to FP16 iff FTQ_GEMM_ALLOW_FP16 is set, else F32.
  * FTQ_MOE_SKIP_MISSING: MoE only; id < 0 / out-of-range leaves y untouched (default: zero). Dense rejects.

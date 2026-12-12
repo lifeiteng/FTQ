@@ -56,15 +56,18 @@ FTQ_CUDA_API ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tens
 
 /* Zero-copy wrap of caller-owned device section pointers (for PyTorch/vLLM/TRT-LLM).
  * Contracts:
- *   - Caller must keep borrowed buffers alive until after all streams finish and ftq_cuda_tensor_destroy().
- *   - Any non-default producer stream writing metadata (d_row_meta, FP16 d_scales, or custom d_lut)
- *     must have completed before calling this function (metadata sidecars copy on the default stream).
+ *   - Caller must keep all borrowed device buffers immutable and alive until after all consumer
+ *     streams finish and ftq_cuda_tensor_destroy() returns (in-place overwrite requires destroy + recreate).
+ *   - Any non-default producer stream writing borrowed buffers (including d_payload for the +159
+ *     overflow scan, d_row_meta, FP16 d_scales, or custom d_lut) must have completed before calling
+ *     this function (constructor inspects d_payload and metadata sidecars on the default stream).
  *   - Borrowed FP32 d_scales are not read back to host and must contain finite, non-negative values. */
 FTQ_CUDA_API ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format *fmt,
                                                          const ftq_cuda_device_spans *spans,
                                                          ftq_cuda_tensor **out_tensor);
 
 /* Zero-copy wrap of a device-resident .ftq blob using its 64-byte CPU header (for llama.cpp / custom runtimes).
+ * Contracts: same lifetime/immutability/producer-sync guarantees as ftq_cuda_tensor_from_device_ptrs().
  * Note: Parses hdr64 only and does NOT recompute full-blob CRC32 or re-read the header from device memory;
  * use ftq_blob_read() on host if full-blob integrity verification is required. */
 FTQ_CUDA_API ftq_status ftq_cuda_tensor_from_device_blob(ftq_cuda_ctx *ctx, const uint8_t hdr64[64],
@@ -171,7 +174,8 @@ FTQ_CUDA_API ftq_status ftq_cuda_moe_table_from_device_blobs(
 
 FTQ_CUDA_API void ftq_cuda_moe_table_destroy(ftq_cuda_moe_table *tbl);
 
-/* Routing-driven MoE GEMM with zero host sync after table construction and direct F32 I/O.
+/* Routing-driven MoE GEMM with zero host sync after table construction (when CUDA stream-ordered
+ * memory pools are supported) and direct F32 I/O.
  *   desc:             Layout descriptor (zero-initialized with struct_size = sizeof(ftq_moe_gemm_desc); byte strides).
  *                     flags == 0 runs F32 math across all slots; ALLOW_FP16 / ALLOW_W8A8 permit per-slot fast paths.
  *   d_ids:            [n_tokens, top_k] int32 expert/slot indices on device.

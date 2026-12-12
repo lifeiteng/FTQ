@@ -72,12 +72,22 @@ pub fn rate_info(rate_q3: u16) -> Result<sys::ftq_rate_spec, Error> {
     Ok(spec)
 }
 
+pub const FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3: u16 = 44;
+
+pub fn default_lut_kind(rate_q3: u16) -> u8 {
+    if rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 {
+        sys::FTQ_LUT_FP16_1024 as u8
+    } else {
+        sys::FTQ_LUT_INT8_1024 as u8
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EncodeOptions {
     pub rate_q3: u16,
     pub rot_in: bool,
     pub rot_out: bool,
-    pub lut_kind: u8,
+    pub lut_kind: Option<u8>,
     pub scale_kind: u8,
     pub quality: u32,
     pub fit_custom_lut: bool,
@@ -90,7 +100,7 @@ impl Default for EncodeOptions {
             rate_q3: 32, // 4.000 bpw
             rot_in: true,
             rot_out: true,
-            lut_kind: sys::FTQ_LUT_INT8_1024,
+            lut_kind: None,
             scale_kind: sys::FTQ_SCALE_FP16,
             quality: sys::FTQ_QUALITY_EXACT,
             fit_custom_lut: false,
@@ -266,7 +276,9 @@ impl OwnedTensor {
             fmt.lut_id = sys::FTQ_LUT_ID_CUSTOM;
             fmt.lut_version = sys::FTQ_LUT_VER_CUSTOM;
         }
-        fmt.lut_kind = opts.lut_kind;
+        if let Some(lk) = opts.lut_kind {
+            fmt.lut_kind = lk;
+        }
         fmt.scale_kind = opts.scale_kind;
 
         let mut eopts = MaybeUninit::<sys::ftq_encode_opts>::uninit();
@@ -567,7 +579,7 @@ mod tests {
         let w = gen_normal(17 * 16, 123);
         let opts = EncodeOptions {
             fit_custom_lut: true,
-            lut_kind: sys::FTQ_LUT_FP16_512,
+            lut_kind: Some(sys::FTQ_LUT_FP16_512),
             quality: sys::FTQ_QUALITY_FAST,
             ..Default::default()
         };
@@ -652,6 +664,26 @@ mod tests {
             }
             let rel = (num / (den + 1e-12)).sqrt();
             assert!(rel < 1e-5, "GEMV parity failed: rel={:.3e}", rel);
+            let expected_lut = if q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 {
+                sys::FTQ_LUT_FP16_1024 as u8
+            } else {
+                sys::FTQ_LUT_INT8_1024 as u8
+            };
+            assert_eq!(view.raw.fmt.lut_kind, expected_lut);
+        }
+    }
+
+    #[test]
+    fn default_lut_kind_switches_at_55_bpw() {
+        assert_eq!(default_lut_kind(43), sys::FTQ_LUT_INT8_1024 as u8);
+        assert_eq!(default_lut_kind(44), sys::FTQ_LUT_FP16_1024 as u8);
+        let w = gen_normal(16 * 16, 77);
+        for &(q3, expected) in &[(43u16, sys::FTQ_LUT_INT8_1024 as u8), (44u16, sys::FTQ_LUT_FP16_1024 as u8)] {
+            let mut opts = EncodeOptions::default();
+            opts.rate_q3 = q3;
+            opts.quality = sys::FTQ_QUALITY_FAST;
+            let t = OwnedTensor::encode_f32(&w, 16, 16, &opts, None).unwrap();
+            assert_eq!(t.as_view().raw.fmt.lut_kind, expected);
         }
     }
 }

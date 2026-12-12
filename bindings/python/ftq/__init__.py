@@ -45,6 +45,12 @@ FTQ_LUT_INT8_1024 = 0
 FTQ_LUT_INT8_512 = 1
 FTQ_LUT_FP16_1024 = 2
 FTQ_LUT_FP16_512 = 3
+FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 = 44  # >= 5.500 bpw defaults to FTQ_LUT_FP16_1024
+
+
+def default_lut_kind(rate_q3: int) -> int:
+    """Return canonical default built-in LUT kind (FP16_1024 at >= 5.5 bpw, else INT8_1024)."""
+    return FTQ_LUT_FP16_1024 if int(rate_q3) >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 else FTQ_LUT_INT8_1024
 
 FTQ_LUT_ID_CUSTOM = 0
 FTQ_LUT_ID_GAUSS_FIB = 1
@@ -815,7 +821,7 @@ def blob_size_for_format(
     hadamard: bool = True,
     rot_in: Optional[bool] = None,
     rot_out: Optional[bool] = None,
-    lut_kind: int = FTQ_LUT_INT8_1024,
+    lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
     custom_lut: bool = False,
     row_rates_q3: Optional[Sequence[int]] = None,
@@ -829,7 +835,8 @@ def blob_size_for_format(
     rq = 16 if (bpw is None and rate_q3 is None) else _rate_q3(bpw, rate_q3)
     fmt = FtqFormat()
     _lib().ftq_format_init(ctypes.byref(fmt), int(rows), int(cols), rq)
-    fmt.lut_kind = int(lut_kind)
+    if lut_kind is not None:
+        fmt.lut_kind = int(lut_kind)
     fmt.scale_kind = int(scale_kind)
     use_rot_in = hadamard if rot_in is None else bool(rot_in)
     use_rot_out = hadamard if rot_out is None else bool(rot_out)
@@ -916,7 +923,7 @@ def encode(
     row_rates_q3: Optional[Sequence[int]] = None,
     hadamard: bool = True,
     quality: int = FTQ_QUALITY_EXACT,
-    lut_kind: int = FTQ_LUT_INT8_1024,
+    lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
     fit_custom_lut: bool = False,
     custom_lut: Optional[np.ndarray] = None,
@@ -932,10 +939,21 @@ def encode(
         raise ValueError("weights must be a 2D float32 array")
     rows, cols = w.shape
     rate_q3 = 16 if bpw is None and rate_q3 is None else _rate_q3(bpw, rate_q3)
+    if lut_kind is None:
+        if custom_lut is not None:
+            cl_arr = np.asarray(custom_lut)
+            if cl_arr.dtype == np.float16:
+                resolved_lut = FTQ_LUT_FP16_512 if cl_arr.ndim >= 1 and cl_arr.shape[0] == FTQ_LUT_FIB512 else FTQ_LUT_FP16_1024
+            else:
+                resolved_lut = FTQ_LUT_INT8_512 if cl_arr.ndim >= 1 and cl_arr.shape[0] == FTQ_LUT_FIB512 else FTQ_LUT_INT8_1024
+        else:
+            resolved_lut = default_lut_kind(rate_q3)
+    else:
+        resolved_lut = int(lut_kind)
 
     fmt = FtqFormat()
     _lib().ftq_format_init(ctypes.byref(fmt), rows, cols, rate_q3)
-    fmt.lut_kind = int(lut_kind)
+    fmt.lut_kind = resolved_lut
     fmt.scale_kind = int(scale_kind)
     if hadamard:
         fmt.flags |= FTQ_F_ROT_BOTH_128
@@ -983,7 +1001,7 @@ def encode(
     payload = np.empty(sz.payload_bytes, dtype=np.uint8)
     scales = np.empty(sz.scales_bytes, dtype=np.uint8)
     if custom_lut is not None:
-        lut = _normalize_custom_lut_np(custom_lut, int(lut_kind))
+        lut = _normalize_custom_lut_np(custom_lut, resolved_lut)
     elif fit_custom_lut:
         lut = np.empty(sz.lut_bytes, dtype=np.uint8)
     else:
@@ -1041,6 +1059,8 @@ __all__ = [
     "FTQ_LUT_INT8_512",
     "FTQ_LUT_FP16_1024",
     "FTQ_LUT_FP16_512",
+    "FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3",
+    "default_lut_kind",
     "FTQ_LUT_ID_CUSTOM",
     "FTQ_LUT_ID_GAUSS_FIB",
     "FTQ_LUT_VER_CUSTOM",

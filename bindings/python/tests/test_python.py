@@ -191,6 +191,11 @@ class BindingSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "overlap"):
             bad_out = np.frombuffer(self.tensor.payload[:4 * 17], dtype=np.float32)
             self.tensor.gemv(np.ones(17, dtype=np.float32), out=bad_out)
+        w_tiny = rng.standard_normal((16, 16), dtype=np.float32)
+        t_lo = ftq.encode(w_tiny, bpw=5.375, hadamard=False, quality=ftq.FTQ_QUALITY_FAST)
+        t_hi = ftq.encode(w_tiny, bpw=5.5, hadamard=False, quality=ftq.FTQ_QUALITY_FAST)
+        self.assertEqual(t_lo.lut_kind, ftq.FTQ_LUT_INT8_1024)
+        self.assertEqual(t_hi.lut_kind, ftq.FTQ_LUT_FP16_1024)
 
     def test_custom_lut_and_safetensors_unified_reader(self):
         import tempfile

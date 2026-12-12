@@ -1409,6 +1409,11 @@ int run_stage2_f32_and_moe_regressions() {
             if (run_dense_f32(enc_fp16lut.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_W8A8, 70000.0f, 1e-4, "dense f32 allow_w8a8->f32 fallback >65504") != 0) return 1;
             /* ALLOW_W8A8 | ALLOW_FP16 on FP16-LUT tensor falls back cleanly to FP16 MMA */
             if (run_dense_f32(enc_fp16lut.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16, 1.0f, 3e-3, "dense f32 w8a8|fp16->fp16 fallback") != 0) return 1;
+            /* ROT_IN domain check: |x|=6000 can exceed 65504 post-FWHT (~67882) -> pure F32 / F32-fallback stays finite; |x|=5000 stays safe under ALLOW_FP16 */
+            if (run_dense_f32(enc_rb.view(), 35u, ptrdiff_t((128u + 3u) * sizeof(float)), ptrdiff_t((128u + 5u) * sizeof(float)),
+                              FTQ_GEMM_DEFAULT, 6000.0f, 1e-4, "dense f32 rot_both 6000 default") != 0) return 1;
+            if (run_dense_f32(enc_rb.view(), 35u, ptrdiff_t((128u + 3u) * sizeof(float)), ptrdiff_t((128u + 5u) * sizeof(float)),
+                              FTQ_GEMM_ALLOW_FP16, 5000.0f, 3e-3, "dense f32 rot_both 5000 allow_fp16") != 0) return 1;
         }
     }
 

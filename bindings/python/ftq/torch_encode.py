@@ -47,6 +47,7 @@ from . import (
     _normalize_custom_lut_np,
     _rate_q3,
     rate_info,
+    default_lut_kind,
 )
 from .triton_viterbi import (
     _DYADIC_SCALE,
@@ -426,7 +427,7 @@ def encode_torch(
     hadamard: bool = True,
     rot_in: Optional[bool] = None,
     rot_out: Optional[bool] = None,
-    lut_kind: int = FTQ_LUT_INT8_1024,
+    lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
     fit_custom_lut: bool = False,
     custom_lut: Optional[Union[np.ndarray, torch.Tensor]] = None,
@@ -470,6 +471,18 @@ def encode_torch(
 
     rows, cols = int(W_in.shape[0]), int(W_in.shape[1])
     rq = 16 if (bpw is None and rate_q3 is None) else _rate_q3(bpw, rate_q3)
+    if lut_kind is None:
+        if custom_lut is not None:
+            is_f16 = (custom_lut.dtype == torch.float16) if isinstance(custom_lut, torch.Tensor) else (np.asarray(custom_lut).dtype == np.float16)
+            m0 = custom_lut.shape[0] if len(custom_lut.shape) >= 1 else FTQ_LUT_FIB1024
+            if is_f16:
+                lut_kind = FTQ_LUT_FP16_512 if m0 == FTQ_LUT_FIB512 else FTQ_LUT_FP16_1024
+            else:
+                lut_kind = FTQ_LUT_INT8_512 if m0 == FTQ_LUT_FIB512 else FTQ_LUT_INT8_1024
+        else:
+            lut_kind = default_lut_kind(rq)
+    else:
+        lut_kind = int(lut_kind)
     spec = rate_info(rate_q3=rq)
     nc, fb = int(spec.nc), int(spec.fine_bits)
 

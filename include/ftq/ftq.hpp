@@ -117,13 +117,13 @@ inline OwnedTensor encode_f32(
     uint32_t quality = FTQ_QUALITY_EXACT,
     ThreadPool *pool = nullptr,
     const ftq_encode_opts *custom_opts = nullptr,
-    uint8_t lut_kind = FTQ_LUT_INT8_1024,
+    uint8_t lut_kind = 0xFFu,
     uint8_t scale_kind = FTQ_SCALE_FP16)
 {
     OwnedTensor out;
     ftq_format_init(&out.fmt, rows, cols, rate_q3);
     out.fmt.flags = flags;
-    out.fmt.lut_kind = lut_kind;
+    if (lut_kind != 0xFFu) out.fmt.lut_kind = lut_kind;
     out.fmt.scale_kind = scale_kind;
 
     ftq_encode_opts opts{};

@@ -100,6 +100,11 @@ class TorchEncodeTests(unittest.TestCase):
             y_r = w_rec @ x_np
             rel = np.linalg.norm(y_g - y_r) / (np.linalg.norm(y_r) + 1e-12)
             self.assertLess(rel, 1e-4)
+        w_tiny = torch.randn((16, 16), dtype=torch.float32, device=self.device)
+        t_lo = ftq.encode_torch(w_tiny, bpw=5.375, hadamard=False, device=self.device)
+        t_hi = ftq.encode_torch(w_tiny, bpw=5.5, hadamard=False, device=self.device)
+        self.assertEqual(t_lo.lut_kind, ftq.FTQ_LUT_INT8_1024)
+        self.assertEqual(t_hi.lut_kind, ftq.FTQ_LUT_FP16_1024)
 
     def test_ldlq_asymmetric_hessian_on_gpu(self):
         rng = np.random.default_rng(123)

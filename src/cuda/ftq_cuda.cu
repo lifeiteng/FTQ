@@ -3396,6 +3396,7 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                                      : (y_row_stride_bytes / ptrdiff_t(sizeof(uint16_t)));
     if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_E_INVALID_ARG;
     if (batch == 0u) return FTQ_OK;
+    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
     if (!d_x || !d_y) return FTQ_E_INVALID_ARG;
     if (batch == 1u) return ftq_cuda_gemv_f16_device(ctx, w, d_x, d_y, cuda_stream);
 
@@ -3736,6 +3737,7 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                                      : (y_row_stride_bytes / ptrdiff_t(sizeof(float)));
     if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_E_INVALID_ARG;
     if (batch == 0u) return FTQ_OK;
+    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
     if (!d_x || !d_y) return FTQ_E_INVALID_ARG;
 
     size_t span_x_elems = 0, span_y_elems = 0;
@@ -4172,7 +4174,7 @@ ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
         return status(cudaGetLastError());
     };
     ftq_status res = enqueue();
-    ftq_status cl = status(cudaFreeAsync(tmp, stream));
+    ftq_status cl = free_scratch_async(ctx, tmp, stream);
     return res == FTQ_OK ? cl : res;
 }
 
@@ -5518,7 +5520,6 @@ ftq_status run_moe_grouped_dispatch(
     const uint32_t *d_num_valid, const uint32_t *d_pair_ids, const uint32_t *d_pair_slots,
     uint8_t *work_cursor, size_t x_pre_aligned, size_t qx_aligned, size_t xsc_aligned,
     size_t x16_aligned, size_t y_rot_aligned, unsigned k_pad32, cudaStream_t stream) {
-    (void)ctx;
     float *d_x_rot_f32 = x_pre_aligned ? reinterpret_cast<float *>(work_cursor) : nullptr; work_cursor += x_pre_aligned;
     int8_t *d_qx = qx_aligned ? reinterpret_cast<int8_t *>(work_cursor) : nullptr; work_cursor += qx_aligned;
     float *d_xsc = xsc_aligned ? reinterpret_cast<float *>(work_cursor) : nullptr; work_cursor += xsc_aligned;
@@ -5559,7 +5560,8 @@ ftq_status run_moe_grouped_dispatch(
     }
 
     const unsigned tr_out = (write_rot_out ? tbl->pr_max : ((tbl->rows + 15u) & ~15u)) / 16u;
-    const unsigned gy_tiles = std::max(1u, std::min<unsigned>(max_tiles_bound, 65535u));
+    const unsigned gy_cap = std::max<unsigned>(1u, uint32_t(ctx->sm_count) * 4u);
+    const unsigned gy_tiles = std::max(1u, std::min<unsigned>(max_tiles_bound, std::min<unsigned>(gy_cap, 65535u)));
     const dim3 g_tiles(tr_out, gy_tiles);
 
     if (want_w8a8) {
@@ -5978,7 +5980,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
     const ptrdiff_t y_tok_s = ptrdiff_t(y_tok_e);
 
     size_t n_pairs_sz = 0u;
-    if (!ftq_internal::safe_mul_size(size_t(n_tokens), size_t(top_k), &n_pairs_sz) || n_pairs_sz > UINT32_MAX) {
+    if (!ftq_internal::safe_mul_size(size_t(n_tokens), size_t(top_k), &n_pairs_sz) || n_pairs_sz > (UINT32_MAX - 256u)) {
         return FTQ_E_BAD_SHAPE;
     }
     const uint32_t n_pairs = uint32_t(n_pairs_sz);
@@ -6052,7 +6054,10 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
     const bool need_f16_mma = allow_f16_mma;
     const bool need_simt = true;
     const bool large_slots = (tbl->max_slots > 1024u);
-    const uint32_t max_tiles = n_pairs;
+    const uint64_t max_tiles_u64 = std::min<uint64_t>(
+        uint64_t(n_pairs),
+        uint64_t(n_pairs / 16u) + uint64_t(std::min<uint32_t>(tbl->max_slots, n_pairs)));
+    const uint32_t max_tiles = uint32_t(std::max<uint64_t>(1ull, max_tiles_u64));
 
     size_t meta_aligned = 0u, pids_aligned = 0u, pslots_aligned = 0u, tiles_aligned = 0u, lg_aux_aligned = 0u;
     size_t x_pre_aligned = 0u, qx_aligned = 0u, xsc_aligned = 0u, x16_aligned = 0u, y_rot_aligned = 0u;
