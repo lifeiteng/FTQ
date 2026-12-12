@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <vector>
 
 #define CCHECK(cond, msg)                                                                   \
@@ -867,6 +868,244 @@ int run_cuda_full_matrix_regressions() {
             tv.row_meta = rm.data();
             tv.lut = ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version);
             if (verify_gemm_f16(tv, 5u, 0, 0, false) != 0) return 1;
+        }
+    }
+
+    /* 7d. Phase-3b ftq_cuda_gemm_w8a8_f16_device parity (eligibility, exact i8-grid x, odd tiles, rotations, fallback) */
+    {
+        auto verify_w8a8 = [&](const ftq_tensor &tv, uint32_t batch, ptrdiff_t ld_x_arg,
+                               ptrdiff_t ld_y_arg, bool check_overlap, bool exact_grid_x,
+                               double tol, bool use_blob, const char *tag) -> int {
+            const uint32_t R = tv.fmt.rows, C = tv.fmt.cols;
+            const ptrdiff_t ld_x = ld_x_arg ? ld_x_arg : ptrdiff_t(C);
+            const ptrdiff_t ld_y = ld_y_arg ? ld_y_arg : ptrdiff_t(R);
+
+            ftq_cuda_tensor *ct = nullptr;
+            uint8_t *d_blob = nullptr;
+            std::vector<uint8_t> h_blob;
+            if (use_blob) {
+                uint64_t bsz = 0;
+                CCHECK(ftq_blob_size(&tv, &bsz) == FTQ_OK, "w8a8 blob_size");
+                h_blob.resize(bsz);
+                CCHECK(ftq_blob_write(&tv, h_blob.data(), bsz, &bsz) == FTQ_OK, "w8a8 blob_write");
+                CCHECK(cudaMalloc(&d_blob, bsz + 256u) == cudaSuccess, "w8a8 malloc blob");
+                CCHECK(cudaMemcpyAsync(d_blob + 128u, h_blob.data(), bsz, cudaMemcpyHostToDevice, stream) == cudaSuccess, "w8a8 h2d blob");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "w8a8 sync blob");
+                CCHECK(ftq_cuda_tensor_from_device_blob(ctx, h_blob.data(), d_blob + 128u, bsz, &ct) == FTQ_OK, "w8a8 from_device_blob");
+            } else {
+                CCHECK(ftq_cuda_tensor_create(ctx, &tv, &ct) == FTQ_OK, "w8a8 cuda create");
+            }
+
+            const bool expect_elig =
+                (tv.fmt.lut_kind == FTQ_LUT_INT8_1024 || tv.fmt.lut_kind == FTQ_LUT_INT8_512) &&
+                std::fabs(tv.fmt.fine_delta - 0.1f) > 1e-4f;
+            if (expect_elig && !(tv.fmt.flags & FTQ_F_VAR_RATE)) {
+                CCHECK(ftq_cuda_tensor_is_w8a8_eligible(ct) == 1, tag);
+            }
+
+            const size_t x_elems = (batch ? (size_t(batch - 1u) * size_t(ld_x) + C) : 1u);
+            const size_t y_elems = (batch ? (size_t(batch - 1u) * size_t(ld_y) + R) : 1u);
+            std::vector<uint16_t> hx(x_elems, 0x7E00u), hy(y_elems, 0u);
+            std::vector<float> ref_y((size_t)batch * R), ref_q_y((size_t)batch * R);
+            std::mt19937 rng_x(20261212u + batch + R * 17u);
+            std::normal_distribution<float> nd_x(0.0f, 1.0f);
+            static const float kGridVals[7] = {-127.0f / 64.0f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 127.0f / 64.0f};
+            for (uint32_t m = 0; m < batch; ++m) {
+                std::vector<float> xm32(C), xq32(C);
+                float mx = 0.0f;
+                for (uint32_t c = 0; c < C; ++c) {
+                    float v = 0.0f;
+                    if (exact_grid_x) {
+                        if (c == 0u) v = 127.0f / 64.0f;
+                        else if (c == 1u) v = -127.0f / 64.0f;
+                        else v = kGridVals[(c * 13u + m * 7u + 3u) % 7u];
+                    } else {
+                        v = nd_x(rng_x);
+                    }
+                    hx[size_t(m) * size_t(ld_x) + c] = f32_to_f16(v);
+                    xm32[c] = f16_to_f32(hx[size_t(m) * size_t(ld_x) + c]);
+                    mx = std::max(mx, std::fabs(xm32[c]));
+                }
+                CCHECK(ftq_gemv_f32(&tv, xm32.data(), ref_y.data() + size_t(m) * R, nullptr) == FTQ_OK, "w8a8 cpu row");
+                float sc = mx / 127.0f;
+                float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+                for (uint32_t c = 0; c < C; ++c) {
+                    long q = std::lrintf(xm32[c] * inv);
+                    q = std::max(-127l, std::min(127l, q));
+                    xq32[c] = float(q) * sc;
+                }
+                CCHECK(ftq_gemv_f32(&tv, xq32.data(), ref_q_y.data() + size_t(m) * R, nullptr) == FTQ_OK, "w8a8 cpu qrow");
+            }
+
+            uint16_t *dx = nullptr, *dy = nullptr;
+            const size_t max_elems = std::max(x_elems, y_elems);
+            CCHECK(cudaMalloc(&dx, max_elems * sizeof(uint16_t)) == cudaSuccess, "w8a8 malloc dx");
+            CCHECK(cudaMalloc(&dy, max_elems * sizeof(uint16_t)) == cudaSuccess, "w8a8 malloc dy");
+            CCHECK(cudaMemcpyAsync(dx, hx.data(), x_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "w8a8 h2d");
+            CCHECK(cudaMemsetAsync(dy, 0, y_elems * sizeof(uint16_t), stream) == cudaSuccess, "w8a8 zero dy");
+            CCHECK(ftq_cuda_gemm_w8a8_f16_device(ctx, ct, batch, dx, ld_x_arg, dy, ld_y_arg, stream) == FTQ_OK, tag);
+            CCHECK(cudaMemcpyAsync(hy.data(), dy, y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "w8a8 d2h");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "w8a8 sync");
+
+            for (uint32_t m = 0; m < batch; ++m) {
+                double err2 = 0.0, norm2 = 0.0, qerr2 = 0.0, qnorm2 = 0.0;
+                for (uint32_t r = 0; r < R; ++r) {
+                    double gv = double(f16_to_f32(hy[size_t(m) * size_t(ld_y) + r]));
+                    double rv = double(ref_y[size_t(m) * R + r]);
+                    double rqv = double(ref_q_y[size_t(m) * R + r]);
+                    err2 += (gv - rv) * (gv - rv);
+                    norm2 += rv * rv;
+                    qerr2 += (gv - rqv) * (gv - rqv);
+                    qnorm2 += rqv * rqv;
+                }
+                CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < tol, tag);
+                if ((tv.fmt.flags & FTQ_F_ROT_IN_128) == 0u && !(tv.fmt.flags & FTQ_F_VAR_RATE)) {
+                    CCHECK(std::sqrt(qerr2 / (qnorm2 + 1e-12)) < 1.5e-3, tag);
+                }
+            }
+
+            if (check_overlap && ld_x == ld_y && C == R) {
+                CCHECK(cudaMemcpyAsync(dx, hx.data(), x_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "w8a8 h2d ip");
+                CCHECK(ftq_cuda_gemm_w8a8_f16_device(ctx, ct, batch, dx, ld_x_arg, dx, ld_y_arg, stream) == FTQ_OK, "w8a8 inplace");
+                CCHECK(cudaMemcpyAsync(hy.data(), dx, y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "w8a8 d2h ip");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "w8a8 sync ip");
+                for (uint32_t m = 0; m < batch; ++m) {
+                    double err2 = 0.0, norm2 = 0.0;
+                    for (uint32_t r = 0; r < R; ++r) {
+                        double d = double(f16_to_f32(hy[size_t(m) * size_t(ld_y) + r])) - double(ref_y[size_t(m) * R + r]);
+                        double rv = double(ref_y[size_t(m) * R + r]);
+                        err2 += d * d;
+                        norm2 += rv * rv;
+                    }
+                    CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < tol, "w8a8 inplace parity");
+                }
+            }
+
+            cudaFree(dy);
+            cudaFree(dx);
+            ftq_cuda_tensor_destroy(ct);
+            if (d_blob) cudaFree(d_blob);
+            return 0;
+        };
+
+        ftq::ThreadPool pool(2);
+        ftq_encode_opts eo{};
+        ftq_encode_opts_init(&eo);
+        eo.quality = FTQ_QUALITY_FAST;
+
+        /* Eligibility checks across INT8, FP16, off-grid, and mixed var-rate */
+        {
+            std::vector<float> W(32u * 32u);
+            for (size_t i = 0; i < W.size(); ++i) W[i] = 0.4f * std::sin(float(i * 7 + 1));
+            auto enc_fp16 = ftq::encode_f32(W.data(), 32u, 32u, 44u, 0u, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
+            auto tv_fp16 = enc_fp16.view();
+            ftq_cuda_tensor *ct_fp16 = nullptr;
+            CCHECK(ftq_cuda_tensor_create(ctx, &tv_fp16, &ct_fp16) == FTQ_OK, "elig fp16 create");
+            CCHECK(ftq_cuda_tensor_is_w8a8_eligible(ct_fp16) == 0, "FP16 LUT must not be w8a8 eligible");
+
+            /* FP16 LUT fallback via ftq_cuda_gemm_w8a8_f16_device */
+            const uint32_t B_fb = 12u;
+            std::vector<uint16_t> hx_fb(B_fb * 32u), hy_w8(B_fb * 32u), hy_f16(B_fb * 32u);
+            for (size_t i = 0; i < hx_fb.size(); ++i) hx_fb[i] = f32_to_f16(0.3f * std::cos(float(i * 3 + 2)));
+            uint16_t *dx_fb = nullptr, *dy_w8 = nullptr, *dy_f16 = nullptr;
+            CCHECK(cudaMalloc(&dx_fb, hx_fb.size() * sizeof(uint16_t)) == cudaSuccess, "fb dx");
+            CCHECK(cudaMalloc(&dy_w8, hy_w8.size() * sizeof(uint16_t)) == cudaSuccess, "fb dy_w8");
+            CCHECK(cudaMalloc(&dy_f16, hy_f16.size() * sizeof(uint16_t)) == cudaSuccess, "fb dy_f16");
+            CCHECK(cudaMemcpyAsync(dx_fb, hx_fb.data(), hx_fb.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "fb h2d");
+            CCHECK(ftq_cuda_gemm_w8a8_f16_device(ctx, ct_fp16, B_fb, dx_fb, 0, dy_w8, 0, stream) == FTQ_OK, "fp16 fallback w8a8 call");
+            CCHECK(ftq_cuda_gemm_f16_device(ctx, ct_fp16, B_fb, dx_fb, 0, dy_f16, 0, stream) == FTQ_OK, "fp16 direct gemm_f16");
+            CCHECK(cudaMemcpyAsync(hy_w8.data(), dy_w8, hy_w8.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "fb d2h w8");
+            CCHECK(cudaMemcpyAsync(hy_f16.data(), dy_f16, hy_f16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "fb d2h f16");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "fb sync");
+            double fb_err2 = 0.0, fb_norm2 = 0.0;
+            for (size_t i = 0; i < hy_w8.size(); ++i) {
+                double a = double(f16_to_f32(hy_w8[i])), b = double(f16_to_f32(hy_f16[i]));
+                fb_err2 += (a - b) * (a - b);
+                fb_norm2 += b * b;
+            }
+            CCHECK(std::sqrt(fb_err2 / (fb_norm2 + 1e-12)) < 1e-3, "FP16 LUT fallback parity");
+            cudaFree(dy_f16);
+            cudaFree(dy_w8);
+            cudaFree(dx_fb);
+            ftq_cuda_tensor_destroy(ct_fp16);
+
+            auto offgrid = make_synth_tensor(32u, 32u, 32u, FTQ_LUT_INT8_1024, 0.1f, -1, 123u);
+            ftq_cuda_tensor *ct_off = nullptr;
+            CCHECK(ftq_cuda_tensor_create(ctx, &offgrid.view, &ct_off) == FTQ_OK, "elig offgrid create");
+            CCHECK(ftq_cuda_tensor_is_w8a8_eligible(ct_off) == 0, "off-grid fine_delta must not be w8a8 eligible");
+            ftq_cuda_tensor_destroy(ct_off);
+
+            uint16_t mix_q3[2] = {16u, 32u};
+            ftq_encode_opts mo = eo;
+            mo.row_rates_q3 = mix_q3;
+            auto enc_mix = ftq::encode_f32(W.data(), 32u, 32u, 32u, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST, &pool, &mo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            enc_mix.row_meta[1].fine_delta = 0.1f;
+            auto tv_mix = enc_mix.view();
+            ftq_cuda_tensor *ct_mix = nullptr;
+            CCHECK(ftq_cuda_tensor_create(ctx, &tv_mix, &ct_mix) == FTQ_OK, "elig mix create");
+            CCHECK(ftq_cuda_tensor_is_w8a8_eligible(ct_mix) == 0, "mixed var-rate off-grid must not be w8a8 eligible");
+            ftq_cuda_tensor_destroy(ct_mix);
+        }
+
+        /* Exact i8-grid x across key INT8 rates and batches (zero activation quantization error) */
+        const uint16_t w8_rates[] = {16u, 20u, 22u, 32u, 44u, 64u};
+        const uint32_t w8_batches[] = {1u, 2u, 3u, 5u, 8u, 12u, 16u, 32u, 35u, 64u, 70u};
+        {
+            std::vector<float> W128(128u * 128u);
+            for (size_t i = 0; i < W128.size(); ++i)
+                W128[i] = 0.38f * std::sin(float(i * 11 + 3)) + 0.17f * std::cos(float(i * 5 + 7));
+            for (uint16_t q3 : w8_rates) {
+                for (uint8_t lk : {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512}) {
+                    if (lk == FTQ_LUT_INT8_512 && q3 != 16u && q3 != 32u) continue;
+                    auto enc = ftq::encode_f32(W128.data(), 128u, 128u, q3, 0u, FTQ_QUALITY_FAST,
+                                               &pool, &eo, lk, FTQ_SCALE_FP16);
+                    for (uint32_t bm : w8_batches) {
+                        if (q3 == 32u || bm == 5u || bm == 16u || bm == 35u || bm == 70u) {
+                            if (verify_w8a8(enc.view(), bm, 0, 0, bm == 5u || bm == 70u, true, 1.5e-3,
+                                            (bm == 12u && q3 == 32u), "w8a8 exact grid") != 0)
+                                return 1;
+                        }
+                    }
+                    if (q3 == 32u || q3 == 44u) {
+                        if (verify_w8a8(enc.view(), 35u, 128 + 7, 128 + 5, false, true, 1.5e-3, false, "w8a8 strided") != 0)
+                            return 1;
+                    }
+                }
+            }
+        }
+
+        /* Odd-tile non-32-multiple shape 50x70 (PC=80, tiles=5 odd) with mixed INT8 var-rate */
+        {
+            const uint32_t R = 50u, C = 70u;
+            std::vector<float> Wodd((size_t)R * C);
+            for (size_t i = 0; i < Wodd.size(); ++i)
+                Wodd[i] = 0.33f * std::sin(float(i * 13 + 2)) + 0.12f * std::cos(float(i * 7 + 5));
+            uint16_t row_q3[4] = {16u, 40u, 32u, 22u};
+            ftq_encode_opts vo = eo;
+            vo.row_rates_q3 = row_q3;
+            auto enc_odd = ftq::encode_f32(Wodd.data(), R, C, 32u, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST,
+                                           &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            if (verify_w8a8(enc_odd.view(), 35u, 70 + 3, 50 + 5, false, true, 1.5e-3, true, "w8a8 var_rate 50x70") != 0)
+                return 1;
+        }
+
+        /* Rotations (ROT_IN, ROT_OUT, ROT_BOTH) + Gaussian activations */
+        std::mt19937 rng_w(42u);
+        std::normal_distribution<float> nd_w(0.0f, 1.0f);
+        const uint32_t rot_flags[] = {FTQ_F_ROT_IN_128, FTQ_F_ROT_OUT_128, FTQ_F_ROT_BOTH_128};
+        for (uint32_t fl : rot_flags) {
+            for (auto shp : std::vector<std::pair<uint32_t, uint32_t>>{{256u, 256u}, {50u, 70u}}) {
+                std::vector<float> W((size_t)shp.first * shp.second);
+                for (float &v : W) v = 0.2f * nd_w(rng_w);
+                auto enc = ftq::encode_f32(W.data(), shp.first, shp.second, 32u, fl, FTQ_QUALITY_FAST,
+                                           &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+                if (verify_w8a8(enc.view(), 5u, 0, 0, shp.first == 256u, false, 1.5e-2, false, "w8a8 rot B=5") != 0)
+                    return 1;
+                if (shp.first == 256u) {
+                    if (verify_w8a8(enc.view(), 35u, 256 + 7, 256 + 5, false, false, 1.5e-2, true, "w8a8 rot B=35") != 0)
+                        return 1;
+                }
+            }
         }
     }
 

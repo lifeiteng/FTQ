@@ -60,6 +60,7 @@ struct Weights {
     const float2 *precise;
     const float *scales;
     const uint32_t *lut_h2;
+    const uint16_t *lut_i8;
     unsigned lut_shift, lut_mask;
     unsigned pc;
     size_t tile_row_pitch_bytes;
@@ -917,6 +918,264 @@ __global__ void __launch_bounds__(256) gemm_f16_mma(
                 #pragma unroll
                 for (unsigned k = 0u; k < WARPS; ++k) sum += sh.partials[k][r_loc][m_loc];
                 write_value(y + ptrdiff_t(m_glob) * ld_y + row, sum * w.scales[row]);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ uint16_t pack_i8x2(int a, int b) {
+    return uint16_t(uint8_t(int8_t(a))) | (uint16_t(uint8_t(int8_t(b))) << 8);
+}
+
+__device__ __forceinline__ void mma_m16n8k32_s8_s32(
+    int32_t &d0, int32_t &d1, int32_t &d2, int32_t &d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+template<unsigned BLOCK_THREADS>
+__device__ __forceinline__ void load_lut_i8_signed_smem(uint16_t *lut_signed_sm, Weights w) {
+    unsigned entries = w.lut_mask + 1u;
+    for (unsigned m = threadIdx.x; m < entries; m += BLOCK_THREADS) {
+        uint16_t raw = w.lut_i8[m];
+        int qa = int(raw & 0xFFu);
+        int qb = int(raw >> 8);
+        lut_signed_sm[(m << 2) | 0u] = pack_i8x2(qa, qb);
+        lut_signed_sm[(m << 2) | 1u] = pack_i8x2(-qa, qb);
+        lut_signed_sm[(m << 2) | 2u] = pack_i8x2(qa, -qb);
+        lut_signed_sm[(m << 2) | 3u] = pack_i8x2(-qa, -qb);
+    }
+    __syncthreads();
+}
+
+template<int FB_STATIC>
+__device__ __forceinline__ uint16_t decode_mma_i8_pair_u16(
+    const uint16_t *lut_signed_sm, unsigned s, FineWarpWords fw, unsigned fb,
+    unsigned r, unsigned i, unsigned lut_shift, unsigned lut_mask,
+    int half_step, int lf_m1) {
+    uint32_t h = s * 0x61C88647u;
+    unsigned idx = (h >> lut_shift) & lut_mask;
+    unsigned sg = ((h >> 15) & 1u) | ((h >> 30) & 2u);
+    uint16_t p = lut_signed_sm[(idx << 2) | sg];
+    if constexpr (FB_STATIC == 0) {
+        return p;
+    } else {
+        if (fb == 0u) return p;
+        unsigned ca = 0u, cb = 0u;
+        unpack_fine_pair_warp_t<FB_STATIC>(fw, fb, r, i, ca, cb);
+        int a = int(int8_t(p & 0xFFu)) + (2 * int(ca) - lf_m1) * half_step;
+        int b = int(int8_t(p >> 8)) + (2 * int(cb) - lf_m1) * half_step;
+        a = max(-127, min(127, a));
+        b = max(-127, min(127, b));
+        return pack_i8x2(a, b);
+    }
+}
+
+// 在线 per-token 对称 INT8 激活量化（k_pad32 须为 32 的倍数，尾部严格填零）。
+__global__ void quantize_f16_to_i8_rows(
+    const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols, unsigned k_pad32,
+    uint32_t batch, int8_t *q_x, float *x_scales) {
+    unsigned m = blockIdx.x;
+    if (m >= batch) return;
+    unsigned tid = threadIdx.x;
+    unsigned warp = tid >> 5, lane = tid & 31u;
+    const uint16_t *x_row = x + ptrdiff_t(m) * ld_x;
+
+    float local_mx = 0.0f;
+    for (unsigned c = tid; c < valid_cols; c += gemv_threads) {
+        local_mx = fmaxf(local_mx, fabsf(read_value(x_row[c])));
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        local_mx = fmaxf(local_mx, __shfl_xor_sync(full, local_mx, d));
+    }
+    __shared__ float sm_warp_mx[WARPS];
+    __shared__ float sm_inv;
+    if (lane == 0u) sm_warp_mx[warp] = local_mx;
+    __syncthreads();
+
+    if (tid < 32u) {
+        float mx = (tid < WARPS) ? sm_warp_mx[tid] : 0.0f;
+        #pragma unroll
+        for (int d = WARPS / 2; d > 0; d >>= 1) {
+            mx = fmaxf(mx, __shfl_xor_sync(full, mx, d));
+        }
+        if (tid == 0u) {
+            float scale = __fdiv_rn(mx, 127.0f);
+            x_scales[m] = scale;
+            sm_inv = (mx > 0.0f) ? __fdiv_rn(127.0f, mx) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv = sm_inv;
+    int8_t *q_row = q_x + size_t(m) * k_pad32;
+    for (unsigned c4 = tid * 4u; c4 < k_pad32; c4 += gemv_threads * 4u) {
+        uint32_t packed = 0u;
+        #pragma unroll
+        for (unsigned k = 0u; k < 4u; ++k) {
+            unsigned col = c4 + k;
+            int q = 0;
+            if (col < valid_cols) {
+                q = __float2int_rn(read_value(x_row[col]) * inv);
+                q = max(-127, min(127, q));
+            }
+            packed |= uint32_t(uint8_t(int8_t(q))) << (8u * k);
+        }
+        *reinterpret_cast<uint32_t *>(q_row + c4) = packed;
+    }
+}
+
+// Tensor Core (mma.sync.m16n8k32.s32.s8.s8.s32) 融合 W8A8 GEMM：寄存器内解包 INT8 权重并复用 N_CHUNKS 个 8-token 片段。
+template<int NC_STATIC, int FB_STATIC, bool FullTile, int N_CHUNKS, class Y>
+__global__ void __launch_bounds__(256) gemm_w8a8_mma(
+    Weights w, uint32_t batch, const int8_t *q_x, unsigned k_pad32, const float *x_scales,
+    Y *y, ptrdiff_t ld_y, unsigned ny) {
+    static_assert(N_CHUNKS == 1 || N_CHUNKS == 2 || N_CHUNKS == 4 || N_CHUNKS == 8,
+                  "N_CHUNKS must be 1, 2, 4, or 8");
+    constexpr unsigned BM = unsigned(N_CHUNKS) * 8u;
+    constexpr unsigned PARTIAL_M = (BM < 16u) ? BM : 16u;
+    constexpr unsigned CH_STEP = (N_CHUNKS < 2) ? unsigned(N_CHUNKS) : 2u;
+    constexpr unsigned PASSES = unsigned(N_CHUNKS) / CH_STEP;
+    union SharedW8A8Mma {
+        uint16_t lut_signed[FTQ_LUT_MAX_ENTRIES * 4u];
+        int32_t partials[WARPS][16][PARTIAL_M];
+    };
+    __shared__ SharedW8A8Mma sh;
+    load_lut_i8_signed_smem<gemv_threads>(sh.lut_signed, w);
+
+    unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    unsigned gid = lane >> 2, t = lane & 3u;
+    TileRowRate rate{};
+    unsigned nc_dyn = 0u, fb_dyn = 0u, n_coarse = 0u;
+    size_t row_off = 0u;
+    unsigned tile_bytes = 0u;
+    float fine_delta = 0.0f;
+    if constexpr (NC_STATIC > 0 && FB_STATIC >= 0) {
+        row_off = size_t(blockIdx.x) * w.tile_row_pitch_bytes;
+        tile_bytes = unsigned((NC_STATIC / 2) + 8 * FB_STATIC) * 4u;
+        fine_delta = w.fixed.fine_delta;
+    } else {
+        rate = tile_row_rate(w, blockIdx.x);
+        nc_dyn = rate.nc;
+        fb_dyn = rate.fine_bits;
+        n_coarse = rate.nc >> 1;
+        row_off = rate.byte_offset;
+        tile_bytes = rate.tile_bytes;
+        fine_delta = rate.fine_delta;
+    }
+    const unsigned fb = (FB_STATIC >= 0) ? unsigned(FB_STATIC) : fb_dyn;
+    const int half_step = fb ? __float2int_rn(fine_delta * 32.0f) : 0;
+    const int lf_m1 = fb ? int((1u << fb) - 1u) : 0;
+
+    unsigned m0 = blockIdx.y * BM;
+    unsigned tiles = w.pc / 16u;
+    int32_t c[N_CHUNKS][4];
+    #pragma unroll
+    for (int ch = 0; ch < N_CHUNKS; ++ch) {
+        c[ch][0] = 0; c[ch][1] = 0; c[ch][2] = 0; c[ch][3] = 0;
+    }
+
+    for (unsigned tc2 = warp * 2u; tc2 < tiles; tc2 += WARPS * 2u) {
+        const uint32_t *words0 = reinterpret_cast<const uint32_t *>(w.payload + row_off + size_t(tc2) * tile_bytes);
+        uint32_t w_lane0 = load_coarse_word_warp_t<NC_STATIC>(words0, n_coarse, lane);
+        FineWarpWords fw0{};
+        if constexpr (FB_STATIC != 0) {
+            if (fb) fw0 = load_fine_warp_t<FB_STATIC>(
+                words0 + ((NC_STATIC > 0) ? unsigned(NC_STATIC >> 1) : n_coarse), fb, lane);
+        }
+        unsigned s0_lo = extract_state_warp_t<NC_STATIC>(w_lane0, nc_dyn, n_coarse, 8u * gid + 2u * t);
+        unsigned s0_hi = extract_state_warp_t<NC_STATIC>(w_lane0, nc_dyn, n_coarse, 8u * gid + 2u * t + 1u);
+        unsigned s1_lo = extract_state_warp_t<NC_STATIC>(w_lane0, nc_dyn, n_coarse, 8u * (gid + 8u) + 2u * t);
+        unsigned s1_hi = extract_state_warp_t<NC_STATIC>(w_lane0, nc_dyn, n_coarse, 8u * (gid + 8u) + 2u * t + 1u);
+
+        uint16_t p0_lo = decode_mma_i8_pair_u16<FB_STATIC>(
+            sh.lut_signed, s0_lo, fw0, fb, gid, 2u * t, w.lut_shift, w.lut_mask, half_step, lf_m1);
+        uint16_t p0_hi = decode_mma_i8_pair_u16<FB_STATIC>(
+            sh.lut_signed, s0_hi, fw0, fb, gid, 2u * t + 1u, w.lut_shift, w.lut_mask, half_step, lf_m1);
+        uint16_t p1_lo = decode_mma_i8_pair_u16<FB_STATIC>(
+            sh.lut_signed, s1_lo, fw0, fb, gid + 8u, 2u * t, w.lut_shift, w.lut_mask, half_step, lf_m1);
+        uint16_t p1_hi = decode_mma_i8_pair_u16<FB_STATIC>(
+            sh.lut_signed, s1_hi, fw0, fb, gid + 8u, 2u * t + 1u, w.lut_shift, w.lut_mask, half_step, lf_m1);
+        uint32_t a0 = uint32_t(p0_lo) | (uint32_t(p0_hi) << 16);
+        uint32_t a1 = uint32_t(p1_lo) | (uint32_t(p1_hi) << 16);
+
+        uint32_t a2 = 0u, a3 = 0u;
+        if (FullTile || (tc2 + 1u < tiles)) {
+            const uint32_t *words1 = reinterpret_cast<const uint32_t *>(w.payload + row_off + size_t(tc2 + 1u) * tile_bytes);
+            uint32_t w_lane1 = load_coarse_word_warp_t<NC_STATIC>(words1, n_coarse, lane);
+            FineWarpWords fw1{};
+            if constexpr (FB_STATIC != 0) {
+                if (fb) fw1 = load_fine_warp_t<FB_STATIC>(
+                    words1 + ((NC_STATIC > 0) ? unsigned(NC_STATIC >> 1) : n_coarse), fb, lane);
+            }
+            unsigned s2_lo = extract_state_warp_t<NC_STATIC>(w_lane1, nc_dyn, n_coarse, 8u * gid + 2u * t);
+            unsigned s2_hi = extract_state_warp_t<NC_STATIC>(w_lane1, nc_dyn, n_coarse, 8u * gid + 2u * t + 1u);
+            unsigned s3_lo = extract_state_warp_t<NC_STATIC>(w_lane1, nc_dyn, n_coarse, 8u * (gid + 8u) + 2u * t);
+            unsigned s3_hi = extract_state_warp_t<NC_STATIC>(w_lane1, nc_dyn, n_coarse, 8u * (gid + 8u) + 2u * t + 1u);
+
+            uint16_t p2_lo = decode_mma_i8_pair_u16<FB_STATIC>(
+                sh.lut_signed, s2_lo, fw1, fb, gid, 2u * t, w.lut_shift, w.lut_mask, half_step, lf_m1);
+            uint16_t p2_hi = decode_mma_i8_pair_u16<FB_STATIC>(
+                sh.lut_signed, s2_hi, fw1, fb, gid, 2u * t + 1u, w.lut_shift, w.lut_mask, half_step, lf_m1);
+            uint16_t p3_lo = decode_mma_i8_pair_u16<FB_STATIC>(
+                sh.lut_signed, s3_lo, fw1, fb, gid + 8u, 2u * t, w.lut_shift, w.lut_mask, half_step, lf_m1);
+            uint16_t p3_hi = decode_mma_i8_pair_u16<FB_STATIC>(
+                sh.lut_signed, s3_hi, fw1, fb, gid + 8u, 2u * t + 1u, w.lut_shift, w.lut_mask, half_step, lf_m1);
+            a2 = uint32_t(p2_lo) | (uint32_t(p2_hi) << 16);
+            a3 = uint32_t(p3_lo) | (uint32_t(p3_hi) << 16);
+        }
+
+        #pragma unroll
+        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+            unsigned m_tok = m0 + unsigned(ch) * 8u + gid;
+            uint32_t b0 = 0u, b1 = 0u;
+            if (m_tok < batch) {
+                const int8_t *qm = q_x + size_t(m_tok) * k_pad32 + tc2 * 16u + 4u * t;
+                b0 = *reinterpret_cast<const uint32_t *>(qm);
+                b1 = *reinterpret_cast<const uint32_t *>(qm + 16u);
+            }
+            mma_m16n8k32_s8_s32(c[ch][0], c[ch][1], c[ch][2], c[ch][3], a0, a1, a2, a3, b0, b1);
+        }
+    }
+
+    #pragma unroll
+    for (unsigned pass = 0u; pass < PASSES; ++pass) {
+        __syncthreads();
+        #pragma unroll
+        for (unsigned sub = 0u; sub < CH_STEP; ++sub) {
+            unsigned ch = pass * CH_STEP + sub;
+            unsigned m_off = sub * 8u;
+            sh.partials[warp][gid][m_off + 2u * t]           = c[ch][0];
+            sh.partials[warp][gid][m_off + 2u * t + 1u]      = c[ch][1];
+            sh.partials[warp][gid + 8u][m_off + 2u * t]      = c[ch][2];
+            sh.partials[warp][gid + 8u][m_off + 2u * t + 1u] = c[ch][3];
+        }
+        __syncthreads();
+        if (tid < 16u * PARTIAL_M) {
+            unsigned r_loc = tid / PARTIAL_M;
+            unsigned m_loc = tid % PARTIAL_M;
+            unsigned row = blockIdx.x * 16u + r_loc;
+            unsigned m_glob = m0 + pass * 16u + m_loc;
+            if (m_glob < batch && row < ny) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (unsigned k = 0u; k < WARPS; ++k) sum += float(sh.partials[k][r_loc][m_loc]);
+                float row_scale = w.scales[row] * ftq_internal::FTQ_INT8_DYADIC_SCALE;
+                write_value(y + ptrdiff_t(m_glob) * ld_y + row, sum * row_scale * x_scales[m_glob]);
             }
         }
     }
@@ -1969,7 +2228,12 @@ enum I8GridMode : uint8_t {
 };
 } // namespace
 
-struct ftq_cuda_ctx { int device; unsigned sm_count; cudaDeviceProp prop; };
+struct ftq_cuda_ctx {
+    int device;
+    unsigned sm_count;
+    cudaDeviceProp prop;
+    cudaMemPool_t scratch_pool = nullptr;
+};
 struct ftq_cuda_tensor {
     int device;
     ftq_format fmt;
@@ -1986,6 +2250,7 @@ struct ftq_cuda_tensor {
     Buffer<float> scales;
     Buffer<float2> precise;
     Buffer<uint32_t> lut_h2;
+    Buffer<uint16_t> lut_i8_u16;
     Buffer<float> i8_logical_scales, i8_logical_inv;
     Buffer<float> i8_padded_scales, i8_padded_inv;
     /* Effective device pointers (either owned Buffer::p or caller-borrowed device pointers). */
@@ -1995,7 +2260,7 @@ struct ftq_cuda_tensor {
     const float   *scales_ptr;
     unsigned lut_shift, lut_mask;
     Weights view() const {
-        return {payload_ptr, rates.p, fixed, precise.p, scales_ptr, lut_h2.p, lut_shift, lut_mask, pc, tile_row_pitch_bytes};
+        return {payload_ptr, rates.p, fixed, precise.p, scales_ptr, lut_h2.p, lut_i8_u16.p, lut_shift, lut_mask, pc, tile_row_pitch_bytes};
     }
 };
 
@@ -2158,6 +2423,80 @@ ftq_status launch_gemm_f16(Weights v, unsigned pr, uint32_t batch,
     return launch_gemm_f16_mma<4>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
 }
 
+template<int N_CHUNKS, class Y>
+ftq_status launch_gemm_w8a8_mma(Weights v, unsigned pr, uint32_t batch,
+                                const int8_t *q_x, unsigned k_pad32, const float *x_scales,
+                                Y *y, ptrdiff_t ld_y, unsigned ny, cudaStream_t stream) {
+    constexpr unsigned BM = unsigned(N_CHUNKS) * 8u;
+    const dim3 g(pr / 16u, (batch + BM - 1u) / BM);
+    const bool full_tile = !v.rates && ((v.pc % 32u) == 0u);
+    if (!full_tile) {
+        if (v.rates) {
+            gemm_w8a8_mma<0, -1, false, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(
+                v, batch, q_x, k_pad32, x_scales, y, ld_y, ny);
+        } else if (v.fixed.fine_bits == 0u) {
+            gemm_w8a8_mma<0, 0, false, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(
+                v, batch, q_x, k_pad32, x_scales, y, ld_y, ny);
+        } else {
+            gemm_w8a8_mma<0, -1, false, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(
+                v, batch, q_x, k_pad32, x_scales, y, ld_y, ny);
+        }
+    } else if (v.fixed.nc == 32u) {
+        #define W8_CASE_32(F) case F: gemm_w8a8_mma<32, F, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, q_x, k_pad32, x_scales, y, ld_y, ny); break
+        switch (v.fixed.fine_bits) {
+            W8_CASE_32(0); W8_CASE_32(1); W8_CASE_32(2); W8_CASE_32(3);
+            W8_CASE_32(4); W8_CASE_32(5); W8_CASE_32(6);
+            default: return FTQ_E_UNSUPPORTED;
+        }
+        #undef W8_CASE_32
+    } else if (v.fixed.nc == 40u) {
+        #define W8_CASE_40(F) case F: gemm_w8a8_mma<40, F, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, q_x, k_pad32, x_scales, y, ld_y, ny); break
+        switch (v.fixed.fine_bits) {
+            W8_CASE_40(0); W8_CASE_40(1); W8_CASE_40(2); W8_CASE_40(3);
+            W8_CASE_40(4); W8_CASE_40(5);
+            default: gemm_w8a8_mma<0, -1, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, q_x, k_pad32, x_scales, y, ld_y, ny); break;
+        }
+        #undef W8_CASE_40
+    } else if (v.fixed.nc == 44u && v.fixed.fine_bits == 0u) {
+        gemm_w8a8_mma<44, 0, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, q_x, k_pad32, x_scales, y, ld_y, ny);
+    } else if (v.fixed.fine_bits == 0u) {
+        gemm_w8a8_mma<0, 0, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, q_x, k_pad32, x_scales, y, ld_y, ny);
+    } else {
+        gemm_w8a8_mma<0, -1, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, q_x, k_pad32, x_scales, y, ld_y, ny);
+    }
+    return status(cudaGetLastError());
+}
+
+template<class Y>
+ftq_status launch_gemm_w8a8(Weights v, unsigned pr, uint32_t batch,
+                            const int8_t *q_x, unsigned k_pad32, const float *x_scales,
+                            Y *y, ptrdiff_t ld_y, unsigned ny, cudaStream_t stream) {
+    if (batch <= 8u)  return launch_gemm_w8a8_mma<1>(v, pr, batch, q_x, k_pad32, x_scales, y, ld_y, ny, stream);
+    if (batch <= 16u) return launch_gemm_w8a8_mma<2>(v, pr, batch, q_x, k_pad32, x_scales, y, ld_y, ny, stream);
+    if (batch <= 32u) return launch_gemm_w8a8_mma<4>(v, pr, batch, q_x, k_pad32, x_scales, y, ld_y, ny, stream);
+    return launch_gemm_w8a8_mma<8>(v, pr, batch, q_x, k_pad32, x_scales, y, ld_y, ny, stream);
+}
+
+ftq_status resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
+                              const void *custom_lut, uint16_t out[FTQ_LUT_MAX_ENTRIES],
+                              uint32_t *out_entries) {
+    if (!ftq_internal::is_lut_int8(lut_kind)) {
+        if (out_entries) *out_entries = 0u;
+        return FTQ_OK;
+    }
+    const uint32_t M = ftq_internal::lut_entry_count(lut_kind);
+    const void *src = custom_lut ? custom_lut : ftq_builtin_lut_resolve(lut_kind, lut_id, lut_version);
+    if (!src || M == 0u || M > FTQ_LUT_MAX_ENTRIES) return FTQ_E_UNSUPPORTED;
+    const int8_t *p = static_cast<const int8_t *>(src);
+    for (uint32_t m = 0u; m < M; ++m) {
+        int qa = p[2u * m + 0u]; if (qa < 0) qa = -qa; if (qa > 127) qa = 127;
+        int qb = p[2u * m + 1u]; if (qb < 0) qb = -qb; if (qb > 127) qb = 127;
+        out[m] = uint16_t(uint8_t(qa)) | (uint16_t(uint8_t(qb)) << 8);
+    }
+    if (out_entries) *out_entries = M;
+    return FTQ_OK;
+}
+
 static bool probe_cpu_decode_uses_fma() {
     static const bool fused = [] {
         ftq_format fmt{};
@@ -2196,6 +2535,13 @@ ftq_status decode_stored_matrix_f32(const ftq_cuda_tensor &w, Buffer<float> &m) 
         w.view(), total_tr, tpr, m.p, probe_cpu_decode_uses_fma());
     return status(cudaGetLastError());
 }
+
+ftq_status alloc_scratch_async(ftq_cuda_ctx *ctx, void **ptr, size_t bytes, cudaStream_t stream) {
+    if (ctx && ctx->scratch_pool) {
+        return status(cudaMallocFromPoolAsync(ptr, bytes, ctx->scratch_pool, stream));
+    }
+    return status(cudaMallocAsync(ptr, bytes, stream));
+}
 } // namespace
 
 extern "C" {
@@ -2210,10 +2556,35 @@ ftq_status ftq_cuda_create(int device_id, ftq_cuda_ctx **out_ctx) {
     FTQ_CUDA_RETURN_IF_ERROR(cudaGetDeviceProperties(&ctx->prop, device_id));
     ctx->device = device_id;
     ctx->sm_count = (ctx->prop.multiProcessorCount > 0) ? unsigned(ctx->prop.multiProcessorCount) : 1u;
+    int mempool_supported = 0;
+    if (cudaDeviceGetAttribute(&mempool_supported, cudaDevAttrMemoryPoolsSupported, device_id) == cudaSuccess &&
+        mempool_supported) {
+        cudaMemPoolProps props{};
+        props.allocType = cudaMemAllocationTypePinned;
+        props.handleTypes = cudaMemHandleTypeNone;
+        props.location.type = cudaMemLocationTypeDevice;
+        props.location.id = device_id;
+        if (cudaMemPoolCreate(&ctx->scratch_pool, &props) == cudaSuccess && ctx->scratch_pool) {
+            uint64_t threshold = 256ULL << 20;
+            (void)cudaMemPoolSetAttribute(ctx->scratch_pool, cudaMemPoolAttrReleaseThreshold, &threshold);
+        } else {
+            ctx->scratch_pool = nullptr;
+            (void)cudaGetLastError();
+        }
+    }
     *out_ctx = ctx.release();
     return FTQ_OK;
 }
-void ftq_cuda_destroy(ftq_cuda_ctx *ctx) { delete ctx; }
+void ftq_cuda_destroy(ftq_cuda_ctx *ctx) {
+    if (ctx && ctx->scratch_pool) {
+        DeviceGuard guard;
+        if (guard.enter(ctx->device) == FTQ_OK) {
+            (void)cudaMemPoolDestroy(ctx->scratch_pool);
+        }
+        ctx->scratch_pool = nullptr;
+    }
+    delete ctx;
+}
 const char *ftq_cuda_device_name(const ftq_cuda_ctx *ctx) {
     return ctx ? ctx->prop.name : nullptr;
 }
@@ -2298,6 +2669,10 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], entries;
     ftq_internal::resolve_lut_half2_u32(t->fmt.lut_kind, t->lut, lut_h2, &entries);
     FTQ_RETURN_IF_ERROR(w->lut_h2.upload(lut_h2, entries));
+    uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
+    uint32_t i8_entries = 0u;
+    FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut, lut_i8, &i8_entries));
+    if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(w->lut_i8_u16.upload(lut_i8, i8_entries));
     w->lut_shift = precise.shift;
     w->lut_mask = precise.mask;
     if (t->fmt.flags & FTQ_F_ROT_IN_128) FTQ_RETURN_IF_ERROR(w->signs_in.upload(t->signs_in, w->pc / 8));
@@ -2468,6 +2843,10 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], entries;
     ftq_internal::resolve_lut_half2_u32(fmt->lut_kind, h_lut_ptr, lut_h2, &entries);
     FTQ_RETURN_IF_ERROR(w->lut_h2.upload(lut_h2, entries));
+    uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
+    uint32_t i8_entries = 0u;
+    FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(fmt->lut_kind, fmt->lut_id, fmt->lut_version, h_lut_ptr, lut_i8, &i8_entries));
+    if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(w->lut_i8_u16.upload(lut_i8, i8_entries));
     w->lut_shift = precise.shift;
     w->lut_mask = precise.mask;
     if (w->i8_grid_mode != i8_grid_none_eligible) {
@@ -2607,7 +2986,7 @@ ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     // 仅 signs_in（常见于 MLP down/o_proj 或仅输入旋转）且无重叠时，融合 2 次 launch 且无需中间 FP32 缓冲。
     if (w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
         uint16_t *packed = nullptr;
-        FTQ_CUDA_RETURN_IF_ERROR(cudaMallocAsync(reinterpret_cast<void **>(&packed), size_t(w->pc) * sizeof(uint16_t), stream));
+        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&packed), size_t(w->pc) * sizeof(uint16_t), stream));
         auto enqueue_in = [&]() -> ftq_status {
             size_t in_blocks = size_t(w->pc / 128u);
             fwht_f16_pad_copy_pre<<<grid((in_blocks + 3u) / 4u), threads, 0, stream>>>(
@@ -2624,7 +3003,7 @@ ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     void *tmp_raw = nullptr;
     size_t out_bytes = size_t(w->pr) * sizeof(float);
     size_t packed_bytes = w->signs_in_ptr ? size_t(w->pc) * sizeof(uint16_t) : 0u;
-    FTQ_CUDA_RETURN_IF_ERROR(cudaMallocAsync(&tmp_raw, out_bytes + packed_bytes, stream));
+    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, out_bytes + packed_bytes, stream));
     float *out = static_cast<float *>(tmp_raw);
     auto enqueue = [&]() -> ftq_status {
         const uint16_t *input = x;
@@ -2653,6 +3032,8 @@ ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     ftq_status cleanup = status(cudaFreeAsync(tmp_raw, stream));
     return result == FTQ_OK ? cleanup : result;
 }
+
+int ftq_cuda_tensor_is_w8a8_eligible(const ftq_cuda_tensor *w);
 
 ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                     uint32_t batch,
@@ -2698,7 +3079,7 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
 
     if (w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
         uint16_t *packed = nullptr;
-        FTQ_CUDA_RETURN_IF_ERROR(cudaMallocAsync(reinterpret_cast<void **>(&packed), packed_bytes, stream));
+        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&packed), packed_bytes, stream));
         auto enqueue_in = [&]() -> ftq_status {
             size_t in_bpr = size_t(w->pc / 128u);
             size_t total_blocks = size_t(batch) * in_bpr;
@@ -2721,7 +3102,7 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     }
 
     void *tmp_raw = nullptr;
-    FTQ_CUDA_RETURN_IF_ERROR(cudaMallocAsync(&tmp_raw, out_bytes + packed_bytes, stream));
+    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, out_bytes + packed_bytes, stream));
     float *out = static_cast<float *>(tmp_raw);
     auto enqueue = [&]() -> ftq_status {
         const uint16_t *input = x;
@@ -2740,6 +3121,132 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         }
         FTQ_RETURN_IF_ERROR(launch_gemm_f16(w->view(), w->pr, batch, input, in_ld, nx,
                                             out, ptrdiff_t(w->pr), w->pr, stream));
+        if (w->signs_out_ptr) {
+            size_t out_bpr = size_t(w->pr / 128u);
+            size_t total_blocks = size_t(batch) * out_bpr;
+            fwht_f32_to_f16_post_batch<<<grid((total_blocks + 3u) / 4u), threads, 0, stream>>>(
+                out, y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr);
+        } else {
+            size_t total_out = size_t(batch) * size_t(w->fmt.rows);
+            convert_2d_f32_to_f16<<<grid((total_out + threads - 1u) / threads), threads, 0, stream>>>(
+                out, w->pr, y, ld_y, batch, w->fmt.rows);
+        }
+        return status(cudaGetLastError());
+    };
+    ftq_status result = enqueue();
+    ftq_status cleanup = status(cudaFreeAsync(tmp_raw, stream));
+    return result == FTQ_OK ? cleanup : result;
+}
+
+int ftq_cuda_tensor_is_w8a8_eligible(const ftq_cuda_tensor *w) {
+    return (w && w->i8_grid_mode == i8_grid_all_eligible && w->lut_i8_u16.p != nullptr) ? 1 : 0;
+}
+
+ftq_status ftq_cuda_gemm_w8a8_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                          uint32_t batch,
+                                          const uint16_t *x, ptrdiff_t ld_x_elems,
+                                          uint16_t *y, ptrdiff_t ld_y_elems,
+                                          void *cuda_stream) {
+    DeviceGuard guard;
+    FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
+    if (batch == 0u) return FTQ_OK;
+    if (!x || !y) return FTQ_E_INVALID_ARG;
+    const ptrdiff_t ld_x = (ld_x_elems == 0) ? ptrdiff_t(w->fmt.cols) : ld_x_elems;
+    const ptrdiff_t ld_y = (ld_y_elems == 0) ? ptrdiff_t(w->fmt.rows) : ld_y_elems;
+    if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_E_INVALID_ARG;
+    if (batch == 1u || !ftq_cuda_tensor_is_w8a8_eligible(w)) {
+        return ftq_cuda_gemm_f16_device(ctx, w, batch, x, ld_x_elems, y, ld_y_elems, cuda_stream);
+    }
+
+    size_t span_x_elems = 0, span_y_elems = 0;
+    if (!ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_x), &span_x_elems) ||
+        span_x_elems > SIZE_MAX - size_t(w->fmt.cols) ||
+        !ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_y), &span_y_elems) ||
+        span_y_elems > SIZE_MAX - size_t(w->fmt.rows)) {
+        return FTQ_E_BAD_SHAPE;
+    }
+    span_x_elems += size_t(w->fmt.cols);
+    span_y_elems += size_t(w->fmt.rows);
+    if (span_x_elems > UINT64_MAX / sizeof(uint16_t) || span_y_elems > UINT64_MAX / sizeof(uint16_t)) {
+        return FTQ_E_BAD_SHAPE;
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    const bool overlap = ftq_internal::ranges_overlap(x, uint64_t(span_x_elems) * sizeof(uint16_t),
+                                                      y, uint64_t(span_y_elems) * sizeof(uint16_t));
+    const unsigned k_pad32 = (w->pc + 31u) & ~31u;
+    if (k_pad32 < w->pc) return FTQ_E_BAD_SHAPE;
+
+    auto align256 = [](size_t n, size_t *out) -> bool {
+        if (n > SIZE_MAX - 255u) return false;
+        *out = (n + 255u) & ~size_t(255u);
+        return true;
+    };
+
+    size_t qx_elems = 0, qx_aligned = 0;
+    size_t xsc_bytes = 0, xsc_aligned = 0;
+    size_t packed_elems = 0, packed_bytes = 0, packed_aligned = 0;
+    size_t out_elems = 0, out_bytes = 0, out_aligned = 0;
+    if (!ftq_internal::safe_mul_size(size_t(batch), size_t(k_pad32), &qx_elems) ||
+        !align256(qx_elems, &qx_aligned) ||
+        !ftq_internal::safe_mul_size(size_t(batch), sizeof(float), &xsc_bytes) ||
+        !align256(xsc_bytes, &xsc_aligned)) {
+        return FTQ_E_BAD_SHAPE;
+    }
+    if (w->signs_in_ptr) {
+        if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pc), &packed_elems) ||
+            !ftq_internal::safe_mul_size(packed_elems, sizeof(uint16_t), &packed_bytes) ||
+            !align256(packed_bytes, &packed_aligned)) {
+            return FTQ_E_BAD_SHAPE;
+        }
+    }
+    const bool need_f32_out = (w->signs_out_ptr != nullptr) || overlap;
+    if (need_f32_out) {
+        if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pr), &out_elems) ||
+            !ftq_internal::safe_mul_size(out_elems, sizeof(float), &out_bytes) ||
+            !align256(out_bytes, &out_aligned)) {
+            return FTQ_E_BAD_SHAPE;
+        }
+    }
+    size_t total_bytes = 0;
+    if (!ftq_internal::safe_add_size(qx_aligned, xsc_aligned, &total_bytes) ||
+        !ftq_internal::safe_add_size(total_bytes, packed_aligned, &total_bytes) ||
+        !ftq_internal::safe_add_size(total_bytes, out_aligned, &total_bytes)) {
+        return FTQ_E_BAD_SHAPE;
+    }
+
+    void *tmp_raw = nullptr;
+    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
+    uint8_t *cursor = static_cast<uint8_t *>(tmp_raw);
+    int8_t *q_x = reinterpret_cast<int8_t *>(cursor); cursor += qx_aligned;
+    float *x_scales = reinterpret_cast<float *>(cursor); cursor += xsc_aligned;
+    uint16_t *packed = packed_aligned ? reinterpret_cast<uint16_t *>(cursor) : nullptr; cursor += packed_aligned;
+    float *out = out_aligned ? reinterpret_cast<float *>(cursor) : nullptr;
+
+    auto enqueue = [&]() -> ftq_status {
+        const uint16_t *q_src = x;
+        ptrdiff_t q_ld = ld_x;
+        unsigned q_cols = w->fmt.cols;
+        if (w->signs_in_ptr) {
+            size_t in_bpr = size_t(w->pc / 128u);
+            size_t total_blocks = size_t(batch) * in_bpr;
+            fwht_f16_pad_copy_pre_batch<<<grid((total_blocks + 3u) / 4u), threads, 0, stream>>>(
+                x, ld_x, w->fmt.cols, packed, batch, in_bpr, w->signs_in_ptr);
+            FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+            q_src = packed;
+            q_ld = ptrdiff_t(w->pc);
+            q_cols = w->pc;
+        }
+        quantize_f16_to_i8_rows<<<dim3(batch), gemv_threads, 0, stream>>>(
+            q_src, q_ld, q_cols, k_pad32, batch, q_x, x_scales);
+        FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+
+        if (!need_f32_out) {
+            return launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
+                                    y, ld_y, w->fmt.rows, stream);
+        }
+        FTQ_RETURN_IF_ERROR(launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
+                                             out, ptrdiff_t(w->pr), w->pr, stream));
         if (w->signs_out_ptr) {
             size_t out_bpr = size_t(w->pr / 128u);
             size_t total_blocks = size_t(batch) * out_bpr;
@@ -2901,7 +3408,7 @@ ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
     if (!ftq_internal::safe_mul_size(size_t(w->pr), size_t(w->pc), &count) ||
         !ftq_internal::safe_mul_size(count, sizeof(float), &tmp_bytes))
         return FTQ_E_BAD_SHAPE;
-    FTQ_CUDA_RETURN_IF_ERROR(cudaMallocAsync(reinterpret_cast<void **>(&tmp), tmp_bytes, stream));
+    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp), tmp_bytes, stream));
     auto enqueue = [&]() -> ftq_status {
         decode_f32_stored<<<grid2d_tiles(tpr, total_tr), threads, 0, stream>>>(
             w->view(), total_tr, tpr, tmp, fused);

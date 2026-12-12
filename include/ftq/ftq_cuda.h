@@ -88,6 +88,21 @@ FTQ_CUDA_API ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cu
                                                  uint16_t *d_y, ptrdiff_t ld_y_elems,
                                                  void *cuda_stream);
 
+/* Returns 1 if `w` uses an INT8 LUT with INT8-grid-aligned tile rows (eligible for fused W8A8 INT8 MMA),
+ * or 0 otherwise (e.g., FP16 LUT, off-grid fine_delta, or mixed var-rate with off-grid rows). */
+FTQ_CUDA_API int ftq_cuda_tensor_is_w8a8_eligible(const ftq_cuda_tensor *w);
+
+/* Device-pointer batched W8A8 GEMM with online per-token symmetric INT8 activation quantization:
+ * d_y[m, rows] = d_x[m, cols] * W^T for m in [0, batch) (FP16 I/O, optional cudaStream_t).
+ * Uses fused in-register INT8 decode + mma.sync.m16n8k32.s8.s8.s32 for eligible INT8-LUT tensors
+ * (handling FWHT-128 rotations automatically); transparently falls back to ftq_cuda_gemm_f16_device()
+ * for non-eligible tensors (e.g., FP16 LUT) or batch == 1. */
+FTQ_CUDA_API ftq_status ftq_cuda_gemm_w8a8_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                                      uint32_t batch,
+                                                      const uint16_t *d_x, ptrdiff_t ld_x_elems,
+                                                      uint16_t *d_y, ptrdiff_t ld_y_elems,
+                                                      void *cuda_stream);
+
 /* Host-pointer convenience GEMV: y[rows] = W * x[cols] (FP32, handles FWHT-128 automatically). */
 FTQ_CUDA_API ftq_status ftq_cuda_gemv_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                           const float *x, float *y);
