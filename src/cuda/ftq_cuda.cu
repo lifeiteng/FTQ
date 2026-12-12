@@ -760,6 +760,168 @@ __global__ void __launch_bounds__(256) gemm_f16_fused(
     }
 }
 
+__device__ __forceinline__ void mma_m16n8k16_f16_f32(
+    float &d0, float &d1, float &d2, float &d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+template<int FB_STATIC>
+__device__ __forceinline__ uint32_t decode_mma_a_pair_h2(
+    const uint32_t *lut_sm, unsigned s, FineWarpWords fw, unsigned fb,
+    unsigned r, unsigned i, unsigned lut_shift, unsigned lut_mask,
+    float fine_delta, float half_range) {
+    if constexpr (FB_STATIC == 0) {
+        uint32_t h = s * 0x61C88647u;
+        return lut_sm[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+    } else {
+        if (fb == 0u) {
+            uint32_t h = s * 0x61C88647u;
+            return lut_sm[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+        }
+        float2 v = emit_smem_f32(lut_sm, s, lut_shift, lut_mask);
+        unsigned ca = 0u, cb = 0u;
+        unpack_fine_pair_warp_t<FB_STATIC>(fw, fb, r, i, ca, cb);
+        return pack_pair(fmaf(fine_delta, float(ca) - half_range, v.x),
+                         fmaf(fine_delta, float(cb) - half_range, v.y));
+    }
+}
+
+__device__ __forceinline__ uint32_t load_h2_guarded(const uint16_t *xm, unsigned col, unsigned nx) {
+    const uint16_t *p = xm + col;
+    if ((col + 1u < nx) && ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u)) {
+        return *reinterpret_cast<const uint32_t *>(p);
+    }
+    uint16_t a0 = (col < nx) ? p[0] : 0u;
+    uint16_t a1 = (col + 1u < nx) ? p[1] : 0u;
+    return uint32_t(a0) | (uint32_t(a1) << 16);
+}
+
+// Tensor Core (mma.sync.m16n8k16.f16.f32) 融合小 batch GEMM：每条 warp 一次解包 tile 权重 A 并向 N_CHUNKS 个 8-token B 片段复用。
+template<int NC_STATIC, int FB_STATIC, bool FullTile, int N_CHUNKS, class Y>
+__global__ void __launch_bounds__(256) gemm_f16_mma(
+    Weights w, uint32_t batch, const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
+    Y *y, ptrdiff_t ld_y, unsigned ny) {
+    static_assert(N_CHUNKS == 1 || N_CHUNKS == 2 || N_CHUNKS == 4, "N_CHUNKS must be 1, 2, or 4");
+    constexpr unsigned BM = unsigned(N_CHUNKS) * 8u;
+    constexpr unsigned PARTIAL_M = (BM < 16u) ? BM : 16u;
+    constexpr unsigned CH_STEP = (N_CHUNKS < 2) ? unsigned(N_CHUNKS) : 2u;
+    constexpr unsigned PASSES = unsigned(N_CHUNKS) / CH_STEP;
+    union SharedMma {
+        uint32_t lut_sm[FTQ_LUT_MAX_ENTRIES];
+        float partials[WARPS][16][PARTIAL_M];
+    };
+    __shared__ SharedMma sh;
+    load_lut_h2_smem<gemv_threads>(sh.lut_sm, w);
+
+    unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    unsigned gid = lane >> 2, t = lane & 3u;
+    TileRowRate rate{};
+    unsigned nc_dyn = 0u, fb_dyn = 0u, n_coarse = 0u;
+    size_t row_off = 0u;
+    unsigned tile_bytes = 0u;
+    float fine_delta = 0.0f;
+    if constexpr (NC_STATIC > 0 && FB_STATIC >= 0) {
+        row_off = size_t(blockIdx.x) * w.tile_row_pitch_bytes;
+        tile_bytes = unsigned((NC_STATIC / 2) + 8 * FB_STATIC) * 4u;
+        fine_delta = w.fixed.fine_delta;
+    } else {
+        rate = tile_row_rate(w, blockIdx.x);
+        nc_dyn = rate.nc;
+        fb_dyn = rate.fine_bits;
+        n_coarse = rate.nc >> 1;
+        row_off = rate.byte_offset;
+        tile_bytes = rate.tile_bytes;
+        fine_delta = rate.fine_delta;
+    }
+    const unsigned fb = (FB_STATIC >= 0) ? unsigned(FB_STATIC) : fb_dyn;
+    const float half_range = fb ? 0.5f * float((1u << fb) - 1u) : 0.0f;
+
+    unsigned m0 = blockIdx.y * BM;
+    unsigned tiles = w.pc / 16u;
+    float c[N_CHUNKS][4];
+    #pragma unroll
+    for (int ch = 0; ch < N_CHUNKS; ++ch) {
+        c[ch][0] = 0.0f; c[ch][1] = 0.0f; c[ch][2] = 0.0f; c[ch][3] = 0.0f;
+    }
+
+    for (unsigned tc = warp; tc < tiles; tc += WARPS) {
+        const uint32_t *words = reinterpret_cast<const uint32_t *>(w.payload + row_off + size_t(tc) * tile_bytes);
+        uint32_t w_lane = load_coarse_word_warp_t<NC_STATIC>(words, n_coarse, lane);
+        FineWarpWords fw{};
+        if constexpr (FB_STATIC != 0) {
+            if (fb) fw = load_fine_warp_t<FB_STATIC>(
+                words + ((NC_STATIC > 0) ? unsigned(NC_STATIC >> 1) : n_coarse), fb, lane);
+        }
+        unsigned s0 = extract_state_warp_t<NC_STATIC>(w_lane, nc_dyn, n_coarse, 8u * gid + t);
+        unsigned s1 = extract_state_warp_t<NC_STATIC>(w_lane, nc_dyn, n_coarse, 8u * (gid + 8u) + t);
+        unsigned s2 = extract_state_warp_t<NC_STATIC>(w_lane, nc_dyn, n_coarse, 8u * gid + (t + 4u));
+        unsigned s3 = extract_state_warp_t<NC_STATIC>(w_lane, nc_dyn, n_coarse, 8u * (gid + 8u) + (t + 4u));
+
+        uint32_t a0 = decode_mma_a_pair_h2<FB_STATIC>(sh.lut_sm, s0, fw, fb, gid,      t,      w.lut_shift, w.lut_mask, fine_delta, half_range);
+        uint32_t a1 = decode_mma_a_pair_h2<FB_STATIC>(sh.lut_sm, s1, fw, fb, gid + 8u, t,      w.lut_shift, w.lut_mask, fine_delta, half_range);
+        uint32_t a2 = decode_mma_a_pair_h2<FB_STATIC>(sh.lut_sm, s2, fw, fb, gid,      t + 4u, w.lut_shift, w.lut_mask, fine_delta, half_range);
+        uint32_t a3 = decode_mma_a_pair_h2<FB_STATIC>(sh.lut_sm, s3, fw, fb, gid + 8u, t + 4u, w.lut_shift, w.lut_mask, fine_delta, half_range);
+
+        #pragma unroll
+        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+            unsigned m_tok = m0 + unsigned(ch) * 8u + gid;
+            uint32_t b0 = 0u, b1 = 0u;
+            if (m_tok < batch) {
+                const uint16_t *xm = x + ptrdiff_t(m_tok) * ld_x;
+                if constexpr (FullTile) {
+                    b0 = *reinterpret_cast<const uint32_t *>(xm + tc * 16u + 2u * t);
+                    b1 = *reinterpret_cast<const uint32_t *>(xm + tc * 16u + 2u * t + 8u);
+                } else {
+                    b0 = load_h2_guarded(xm, tc * 16u + 2u * t, nx);
+                    b1 = load_h2_guarded(xm, tc * 16u + 2u * t + 8u, nx);
+                }
+            }
+            mma_m16n8k16_f16_f32(c[ch][0], c[ch][1], c[ch][2], c[ch][3], a0, a1, a2, a3, b0, b1);
+        }
+    }
+
+    #pragma unroll
+    for (unsigned pass = 0u; pass < PASSES; ++pass) {
+        __syncthreads();
+        #pragma unroll
+        for (unsigned sub = 0u; sub < CH_STEP; ++sub) {
+            unsigned ch = pass * CH_STEP + sub;
+            unsigned m_off = sub * 8u;
+            sh.partials[warp][gid][m_off + 2u * t]          = c[ch][0];
+            sh.partials[warp][gid][m_off + 2u * t + 1u]     = c[ch][1];
+            sh.partials[warp][gid + 8u][m_off + 2u * t]     = c[ch][2];
+            sh.partials[warp][gid + 8u][m_off + 2u * t + 1u]= c[ch][3];
+        }
+        __syncthreads();
+        if (tid < 16u * PARTIAL_M) {
+            unsigned r_loc = tid / PARTIAL_M;
+            unsigned m_loc = tid % PARTIAL_M;
+            unsigned row = blockIdx.x * 16u + r_loc;
+            unsigned m_glob = m0 + pass * 16u + m_loc;
+            if (m_glob < batch && row < ny) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (unsigned k = 0u; k < WARPS; ++k) sum += sh.partials[k][r_loc][m_loc];
+                write_value(y + ptrdiff_t(m_glob) * ld_y + row, sum * w.scales[row]);
+            }
+        }
+    }
+}
+
 // Explicit IEEE operations keep scalar decode independent of --use_fast_math
 // (including FTZ and implicit FMA contraction).
 __device__ __forceinline__ float mul_ieee(float a, float b) {
@@ -1947,19 +2109,53 @@ ftq_status launch_gemm_f16_bm(Weights v, unsigned pr, uint32_t batch,
     return status(cudaGetLastError());
 }
 
+template<int N_CHUNKS, class Y>
+ftq_status launch_gemm_f16_mma(Weights v, unsigned pr, uint32_t batch,
+                               const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
+                               Y *y, ptrdiff_t ld_y, unsigned ny, cudaStream_t stream) {
+    constexpr unsigned BM = unsigned(N_CHUNKS) * 8u;
+    const dim3 g(pr / 16u, (batch + BM - 1u) / BM);
+    const bool full_aligned = !v.rates && nx == v.pc &&
+                              ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) &&
+                              ((ld_x & 1) == 0);
+    if (!full_aligned) {
+        gemm_f16_mma<0, -1, false, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny);
+    } else if (v.fixed.nc == 32u) {
+        #define MMA_CASE_32(F) case F: gemm_f16_mma<32, F, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny); break
+        switch (v.fixed.fine_bits) {
+            MMA_CASE_32(0); MMA_CASE_32(1); MMA_CASE_32(2); MMA_CASE_32(3);
+            MMA_CASE_32(4); MMA_CASE_32(5); MMA_CASE_32(6);
+            default: return FTQ_E_UNSUPPORTED;
+        }
+        #undef MMA_CASE_32
+    } else if (v.fixed.nc == 40u) {
+        #define MMA_CASE_40(F) case F: gemm_f16_mma<40, F, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny); break
+        switch (v.fixed.fine_bits) {
+            MMA_CASE_40(0); MMA_CASE_40(1); MMA_CASE_40(2); MMA_CASE_40(3);
+            MMA_CASE_40(4); MMA_CASE_40(5);
+            default: gemm_f16_mma<0, -1, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny); break;
+        }
+        #undef MMA_CASE_40
+    } else if (v.fixed.nc == 44u && v.fixed.fine_bits == 0u) {
+        gemm_f16_mma<44, 0, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny);
+    } else if (v.fixed.fine_bits == 0u) {
+        gemm_f16_mma<0, 0, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny);
+    } else {
+        gemm_f16_mma<0, -1, true, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny);
+    }
+    return status(cudaGetLastError());
+}
+
 template<class Y>
 ftq_status launch_gemm_f16(Weights v, unsigned pr, uint32_t batch,
                            const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
                            Y *y, ptrdiff_t ld_y, unsigned ny, cudaStream_t stream) {
     if constexpr (std::is_same<Y, uint16_t>::value) {
         if (batch <= 2u) return launch_gemm_f16_bm<2>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
-        if (batch <= 4u) return launch_gemm_f16_bm<4>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
-        if (batch <= 8u) return launch_gemm_f16_bm<8>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
-        return launch_gemm_f16_bm<16>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
-    } else {
-        if (batch <= 4u) return launch_gemm_f16_bm<4>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
-        return launch_gemm_f16_bm<8>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
     }
+    if (batch <= 8u)  return launch_gemm_f16_mma<1>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
+    if (batch <= 16u) return launch_gemm_f16_mma<2>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
+    return launch_gemm_f16_mma<4>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream);
 }
 
 static bool probe_cpu_decode_uses_fma() {

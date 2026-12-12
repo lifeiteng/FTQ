@@ -800,12 +800,12 @@ int run_cuda_full_matrix_regressions() {
         };
 
         const uint16_t gemm_rates[] = {16u, 22u, 32u, 40u, 44u, 48u, 56u};
-        const uint32_t batches[] = {1u, 2u, 3u, 4u, 5u, 8u, 9u, 16u, 19u};
+        const uint32_t batches[] = {1u, 2u, 3u, 4u, 5u, 8u, 9u, 16u, 19u, 32u, 35u};
         for (uint16_t q3 : gemm_rates) {
             for (int lk_idx = 0; lk_idx < 4; lk_idx += 2) {
                 auto st = make_synth_tensor(256u, 256u, q3, lut_kinds[lk_idx], 0.0f, -1, 900u + q3 + lk_idx);
                 for (uint32_t bm : batches) {
-                    if (bm == 5u || bm == 16u || q3 == 32u) {
+                    if (bm == 5u || bm == 16u || bm == 32u || bm == 35u || q3 == 32u) {
                         if (verify_gemm_f16(st.view, bm, 0, 0, bm == 5u) != 0) return 1;
                     }
                 }
