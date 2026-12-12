@@ -99,10 +99,6 @@ FTQ_CUDA_API ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_
 FTQ_CUDA_API ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                                    uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
                                                    uint32_t decode_flags, void *cuda_stream);
-/* Backward-compatible alias for ftq_cuda_decode_f16_device. */
-FTQ_CUDA_API ftq_status ftq_cuda_dequant_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                                    uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
-                                                    uint32_t decode_flags, void *cuda_stream);
 
 /* Dequantize on GPU to host INT8 [rows, cols] + FP32 row scales [rows] (stored domain).
  * Eligible INT8-grid rows without [-127, 127] overflow keep stored_row_scale / 64; off-grid

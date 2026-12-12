@@ -9,7 +9,9 @@
 #include "ftq/ftq.hpp"
 #include "ftq/ftq_cuda.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -36,6 +38,8 @@ float f16_to_f32(uint16_t bits) {
     std::memcpy(&h, &bits, sizeof(bits));
     return __half2float(h);
 }
+
+int run_cuda_full_matrix_regressions();
 
 } // namespace
 
@@ -132,14 +136,14 @@ int ftq_test_cuda_interop(void) {
         cudaFree(d_vb);
     }
 
-    /* 4. Async stream execution: gemv_f16_device, dequant_i8_device(PADDED), dequant_f16_device(DEFAULT & PADDED), fwht128_batch */
+    /* 4. Async stream execution: gemv_f16_device, dequant_i8_device(PADDED), decode_f16_device(DEFAULT & PADDED), fwht128_batch */
     std::vector<float> X((size_t)B * C);
     for (size_t i = 0; i < X.size(); ++i) X[i] = 0.4f * std::cos((float)(i * 11 + 5));
     std::vector<uint16_t> h_x16(C);
     for (uint32_t c = 0; c < C; ++c) h_x16[c] = f32_to_f16(X[c]);
 
     uint16_t *d_x16 = nullptr, *d_y16 = nullptr, *d_f16_unrot = nullptr, *d_f16_pad = nullptr;
-    uint16_t *d_f16_unrot_compat = nullptr, *d_f16_pad_compat = nullptr, *d_xrot_f16 = nullptr;
+    uint16_t *d_xrot_f16 = nullptr;
     int8_t *d_q8_pad = nullptr;
     float *d_sc_pad = nullptr, *d_xrot_f32 = nullptr, *d_xnosign_f32 = nullptr, *d_yrot_f32 = nullptr;
 
@@ -149,8 +153,6 @@ int ftq_test_cuda_interop(void) {
     CCHECK(cudaMalloc(&d_sc_pad, (size_t)PR * sizeof(float)) == cudaSuccess, "alloc d_sc_pad");
     CCHECK(cudaMalloc(&d_f16_unrot, (size_t)R * C * sizeof(uint16_t)) == cudaSuccess, "alloc d_f16_unrot");
     CCHECK(cudaMalloc(&d_f16_pad, (size_t)PR * PC * sizeof(uint16_t)) == cudaSuccess, "alloc d_f16_pad");
-    CCHECK(cudaMalloc(&d_f16_unrot_compat, (size_t)R * C * sizeof(uint16_t)) == cudaSuccess, "alloc d_f16_unrot_compat");
-    CCHECK(cudaMalloc(&d_f16_pad_compat, (size_t)PR * PC * sizeof(uint16_t)) == cudaSuccess, "alloc d_f16_pad_compat");
     CCHECK(cudaMalloc(&d_xrot_f32, (size_t)B * PC * sizeof(float)) == cudaSuccess, "alloc d_xrot_f32");
     CCHECK(cudaMalloc(&d_xrot_f16, (size_t)B * PC * sizeof(uint16_t)) == cudaSuccess, "alloc d_xrot_f16");
     CCHECK(cudaMalloc(&d_xnosign_f32, (size_t)B * PC * sizeof(float)) == cudaSuccess, "alloc d_xnosign_f32");
@@ -182,12 +184,6 @@ int ftq_test_cuda_interop(void) {
     CCHECK(ftq_cuda_decode_f16_device(ctx, ct_blob, d_f16_pad, (ptrdiff_t)(PC * sizeof(uint16_t)),
                                       FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, stream) == FTQ_OK,
            "cuda decode_f16_device KEEP_ROTATED|PADDED");
-    CCHECK(ftq_cuda_dequant_f16_device(ctx, ct_blob, d_f16_unrot_compat, (ptrdiff_t)(C * sizeof(uint16_t)),
-                                       FTQ_DECODE_DEFAULT, stream) == FTQ_OK,
-           "cuda dequant_f16_device DEFAULT (compat)");
-    CCHECK(ftq_cuda_dequant_f16_device(ctx, ct_blob, d_f16_pad_compat, (ptrdiff_t)(PC * sizeof(uint16_t)),
-                                       FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, stream) == FTQ_OK,
-           "cuda dequant_f16_device KEEP_ROTATED|PADDED (compat)");
     CCHECK(ftq_cuda_fwht128_batch_f32_device(d_xrot_f32, B, PC, d_signs_in, 1, stream) == FTQ_OK,
            "cuda fwht128_batch_f32_device signed");
     CCHECK(ftq_cuda_fwht128_batch_f16_device(d_xrot_f16, B, PC, d_signs_in, 1, stream) == FTQ_OK,
@@ -196,7 +192,7 @@ int ftq_test_cuda_interop(void) {
            "cuda fwht128_batch_f32_device NULL signs");
 
     std::vector<uint16_t> h_y16(R), h_f16_unrot((size_t)R * C), h_f16_pad((size_t)PR * PC);
-    std::vector<uint16_t> h_f16_unrot_compat((size_t)R * C), h_f16_pad_compat((size_t)PR * PC), h_xrot16_out((size_t)B * PC);
+    std::vector<uint16_t> h_xrot16_out((size_t)B * PC);
     std::vector<int8_t> h_q8_pad((size_t)PR * PC);
     std::vector<float> h_sc_pad(PR), h_xrot32_out((size_t)B * PC), h_xnosign_out((size_t)B * PC);
 
@@ -205,8 +201,6 @@ int ftq_test_cuda_interop(void) {
     CCHECK(cudaMemcpyAsync(h_sc_pad.data(), d_sc_pad, PR * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h sc");
     CCHECK(cudaMemcpyAsync(h_f16_unrot.data(), d_f16_unrot, h_f16_unrot.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h f16_unrot");
     CCHECK(cudaMemcpyAsync(h_f16_pad.data(), d_f16_pad, h_f16_pad.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h f16_pad");
-    CCHECK(cudaMemcpyAsync(h_f16_unrot_compat.data(), d_f16_unrot_compat, h_f16_unrot_compat.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h f16_unrot_compat");
-    CCHECK(cudaMemcpyAsync(h_f16_pad_compat.data(), d_f16_pad_compat, h_f16_pad_compat.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h f16_pad_compat");
     CCHECK(cudaMemcpyAsync(h_xrot32_out.data(), d_xrot_f32, h_xrot32_out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h xrot32");
     CCHECK(cudaMemcpyAsync(h_xrot16_out.data(), d_xrot_f16, h_xrot16_out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h xrot16");
     CCHECK(cudaMemcpyAsync(h_xnosign_out.data(), d_xnosign_f32, h_xnosign_out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h xnosign");
@@ -234,7 +228,7 @@ int ftq_test_cuda_interop(void) {
         CCHECK(std::fabs(cpu_sc[r] - h_sc_pad[r]) <= 1e-6f * (1.0f + std::fabs(cpu_sc[r])),
                "CUDA dequant_i8_device PADDED scales match CPU");
 
-    /* Verify decode_f16_device + compat dequant_f16_device (DEFAULT + KEEP_ROTATED|PADDED) */
+    /* Verify decode_f16_device (DEFAULT + KEEP_ROTATED|PADDED) */
     std::vector<uint16_t> cpu_f16_unrot((size_t)R * C), cpu_f16_pad((size_t)PR * PC);
     CCHECK(ftq_decode_f16(&tv, 0, 0, cpu_f16_unrot.data(), (ptrdiff_t)(C * sizeof(uint16_t)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
            "cpu dec f16 default");
@@ -246,10 +240,6 @@ int ftq_test_cuda_interop(void) {
                "CUDA decode_f16_device DEFAULT matches CPU");
     CCHECK(std::memcmp(cpu_f16_pad.data(), h_f16_pad.data(), cpu_f16_pad.size() * sizeof(uint16_t)) == 0,
            "CUDA decode_f16_device KEEP_ROTATED|PADDED bit-identical to CPU");
-    CCHECK(std::memcmp(h_f16_unrot.data(), h_f16_unrot_compat.data(), h_f16_unrot.size() * sizeof(uint16_t)) == 0,
-           "CUDA compat dequant_f16_device DEFAULT bit-identical to decode_f16_device");
-    CCHECK(std::memcmp(h_f16_pad.data(), h_f16_pad_compat.data(), h_f16_pad.size() * sizeof(uint16_t)) == 0,
-           "CUDA compat dequant_f16_device KEEP_ROTATED|PADDED bit-identical to decode_f16_device");
 
     /* Verify batch FWHT-128 (f32, f16, unsigned) vs CPU */
     std::vector<float> cpu_xrot = h_xpad_f32, cpu_xnosign = h_xpad_f32;
@@ -297,8 +287,6 @@ int ftq_test_cuda_interop(void) {
     cudaFree(d_xnosign_f32);
     cudaFree(d_xrot_f16);
     cudaFree(d_xrot_f32);
-    cudaFree(d_f16_pad_compat);
-    cudaFree(d_f16_unrot_compat);
     cudaFree(d_f16_pad);
     cudaFree(d_f16_unrot);
     cudaFree(d_sc_pad);
@@ -309,6 +297,372 @@ int ftq_test_cuda_interop(void) {
     cudaFree(d_blob_base);
     cudaStreamDestroy(stream);
     ftq_cuda_destroy(ctx);
-    std::printf("[PASS] 7b. CUDA zero-copy interop (from_device_blob@+256, from_device_ptrs, async stream gemv/dq_i8/dq_f16/fwht128_batch, rotated prefill GEMM) verified\n");
+    std::printf("[PASS] 7b. CUDA zero-copy interop (from_device_blob@+256, from_device_ptrs, async stream gemv/dq_i8/dec_f16/fwht128_batch, rotated prefill GEMM) verified\n");
+    return run_cuda_full_matrix_regressions();
+}
+
+namespace {
+
+struct SynthTensor {
+    ftq_format fmt{};
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> scales;
+    std::vector<uint8_t> custom_lut;
+    std::vector<ftq_row_meta> row_meta;
+    const void *lut_ptr = nullptr;
+    ftq_tensor view{};
+};
+
+SynthTensor make_synth_tensor(uint32_t R, uint32_t C, uint16_t rate_q3, uint8_t lut_kind,
+                              float fine_delta_override, int custom_max_abs_i8, uint64_t seed) {
+    SynthTensor out;
+    ftq_format_init(&out.fmt, R, C, rate_q3);
+    out.fmt.lut_kind = lut_kind;
+    out.fmt.scale_kind = FTQ_SCALE_FP16;
+    if (fine_delta_override > 0.0f) out.fmt.fine_delta = fine_delta_override;
+    if (custom_max_abs_i8 >= 0) {
+        out.fmt.flags |= FTQ_F_CUSTOM_LUT;
+        out.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+        out.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+        out.fmt.lut_kind = FTQ_LUT_INT8_1024;
+    }
+    ftq_buffer_sizes sz{};
+    ftq_encode_sizes(&out.fmt, nullptr, &sz);
+    out.payload.resize(sz.payload_bytes);
+    uint64_t rng = 0x9E3779B97F4A7C15ULL ^ seed ^ (uint64_t(rate_q3) << 8) ^ lut_kind;
+    for (size_t i = 0; i + 4 <= out.payload.size(); i += 4) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        uint32_t w = uint32_t((rng * 0x2545F4914F6CDD1DULL) >> 32);
+        std::memcpy(out.payload.data() + i, &w, 4);
+    }
+    out.scales.resize(sz.scales_bytes);
+    for (size_t i = 0; i + 2 <= out.scales.size(); i += 2) {
+        float sc = 0.25f + 0.125f * float((i / 2u) % 7u);
+        uint16_t h = f32_to_f16(sc);
+        std::memcpy(out.scales.data() + i, &h, 2);
+    }
+    if (custom_max_abs_i8 >= 0) {
+        out.custom_lut.resize(sz.lut_bytes);
+        int8_t *lp = reinterpret_cast<int8_t *>(out.custom_lut.data());
+        for (size_t i = 0; i < sz.lut_bytes; ++i) {
+            lp[i] = int8_t((i * 19u + 3u) % uint32_t(custom_max_abs_i8 + 1));
+        }
+        out.lut_ptr = out.custom_lut.data();
+    } else {
+        out.lut_ptr = ftq_builtin_lut_resolve(out.fmt.lut_kind, out.fmt.lut_id, out.fmt.lut_version);
+    }
+    out.view.fmt = out.fmt;
+    out.view.payload = out.payload.data();
+    out.view.payload_bytes = out.payload.size();
+    out.view.scales = out.scales.data();
+    out.view.scales_bytes = out.scales.size();
+    out.view.lut = out.lut_ptr;
+    return out;
+}
+
+int verify_tensor_cuda_vs_cpu(ftq_cuda_ctx *ctx, const ftq_tensor &tv, cudaStream_t stream, bool check_padded_i8) {
+    const uint32_t R = tv.fmt.rows, C = tv.fmt.cols;
+    const uint32_t PR = ((R + 15u) / 16u) * 16u;
+    const uint32_t PC = ((C + 15u) / 16u) * 16u;
+    ftq_cuda_tensor *ct = nullptr;
+    CCHECK(ftq_cuda_tensor_create(ctx, &tv, &ct) == FTQ_OK, "reg cuda_tensor_create");
+
+    /* 1. decode_f32 (KEEP_ROTATED exact bitwise parity for unrotated/stored) */
+    std::vector<float> cpu_f32((size_t)R * C), gpu_f32((size_t)R * C);
+    CCHECK(ftq_decode_f32(&tv, 0, 0, cpu_f32.data(), (ptrdiff_t)(C * sizeof(float)), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu dec f32");
+    CCHECK(ftq_cuda_decode_f32(ctx, ct, gpu_f32.data(), FTQ_DECODE_KEEP_ROTATED) == FTQ_OK, "cuda dec f32");
+    CCHECK(std::memcmp(cpu_f32.data(), gpu_f32.data(), cpu_f32.size() * sizeof(float)) == 0, "57-rate decode_f32 bitwise parity");
+
+    /* 2. dequant_i8_device DEFAULT (odd stride = C) + optional PADDED */
+    const ptrdiff_t stride_i8 = (ptrdiff_t)C;
+    int8_t *d_q8 = nullptr;
+    float *d_sc = nullptr;
+    uint16_t *d_f16 = nullptr, *d_x16 = nullptr, *d_y16 = nullptr;
+    const uint32_t max_rows = std::max(R, PR), max_cols = std::max(C, PC);
+    CCHECK(cudaMalloc(&d_q8, (size_t)max_rows * max_cols) == cudaSuccess, "malloc d_q8");
+    CCHECK(cudaMalloc(&d_sc, (size_t)max_rows * sizeof(float)) == cudaSuccess, "malloc d_sc");
+    CCHECK(cudaMalloc(&d_f16, (size_t)R * C * sizeof(uint16_t)) == cudaSuccess, "malloc d_f16");
+    CCHECK(cudaMalloc(&d_x16, (size_t)PC * sizeof(uint16_t)) == cudaSuccess, "malloc d_x16");
+    CCHECK(cudaMalloc(&d_y16, (size_t)PR * sizeof(uint16_t)) == cudaSuccess, "malloc d_y16");
+
+    std::vector<int8_t> cpu_q8((size_t)R * C), gpu_q8((size_t)R * C);
+    std::vector<float> cpu_sc(R), gpu_sc(R);
+    CCHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8.data(), stride_i8, cpu_sc.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu dq_i8 def");
+    CCHECK(ftq_cuda_dequant_i8_device(ctx, ct, d_q8, stride_i8, d_sc, FTQ_DECODE_DEFAULT, stream) == FTQ_OK, "cuda dq_i8 def");
+    CCHECK(cudaMemcpyAsync(gpu_q8.data(), d_q8, gpu_q8.size(), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h q8");
+    CCHECK(cudaMemcpyAsync(gpu_sc.data(), d_sc, gpu_sc.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h sc");
+    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync dq_i8 def");
+    CCHECK(std::memcmp(cpu_q8.data(), gpu_q8.data(), cpu_q8.size()) == 0, "57-rate dequant_i8 DEFAULT q8 bitwise parity");
+    CCHECK(std::memcmp(cpu_sc.data(), gpu_sc.data(), cpu_sc.size() * sizeof(float)) == 0, "57-rate dequant_i8 DEFAULT scale bitwise parity");
+
+    if (check_padded_i8) {
+        std::vector<int8_t> cpq((size_t)PR * PC), gpq((size_t)PR * PC);
+        std::vector<float> cps(PR), gps(PR);
+        CCHECK(ftq_dequant_i8(&tv, 0, 0, cpq.data(), (ptrdiff_t)PC, cps.data(), FTQ_DECODE_PADDED, nullptr) == FTQ_OK, "cpu dq_i8 pad");
+        CCHECK(ftq_cuda_dequant_i8_device(ctx, ct, d_q8, (ptrdiff_t)PC, d_sc, FTQ_DECODE_PADDED, stream) == FTQ_OK, "cuda dq_i8 pad");
+        CCHECK(cudaMemcpyAsync(gpq.data(), d_q8, gpq.size(), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h pad q8");
+        CCHECK(cudaMemcpyAsync(gps.data(), d_sc, gps.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h pad sc");
+        CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync dq_i8 pad");
+        CCHECK(std::memcmp(cpq.data(), gpq.data(), cpq.size()) == 0, "dequant_i8 PADDED q8 bitwise parity");
+        CCHECK(std::memcmp(cps.data(), gps.data(), cps.size() * sizeof(float)) == 0, "dequant_i8 PADDED scale bitwise parity");
+    }
+
+    /* 3. decode_f16_device DEFAULT (odd stride = C * 2) */
+    std::vector<uint16_t> cpu_f16((size_t)R * C), gpu_f16((size_t)R * C);
+    CCHECK(ftq_decode_f16(&tv, 0, 0, cpu_f16.data(), (ptrdiff_t)(C * sizeof(uint16_t)), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu dec f16");
+    CCHECK(ftq_cuda_decode_f16_device(ctx, ct, d_f16, (ptrdiff_t)(C * sizeof(uint16_t)), FTQ_DECODE_KEEP_ROTATED, stream) == FTQ_OK, "cuda dec f16");
+    CCHECK(cudaMemcpyAsync(gpu_f16.data(), d_f16, gpu_f16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h f16");
+    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync f16");
+    CCHECK(std::memcmp(cpu_f16.data(), gpu_f16.data(), cpu_f16.size() * sizeof(uint16_t)) == 0, "57-rate decode_f16 bitwise parity");
+
+    /* 4. gemv_f16_device + gemv_f32 vs CPU */
+    std::vector<float> h_x(C), ref_y(R), gpu_y32(R);
+    std::vector<uint16_t> h_x16(C), h_y16(R);
+    for (uint32_t c = 0; c < C; ++c) {
+        float v = 0.25f * std::sin(float(c * 5 + 1));
+        h_x16[c] = f32_to_f16(v);
+        h_x[c] = f16_to_f32(h_x16[c]);
+    }
+    CCHECK(ftq_gemv_f32(&tv, h_x.data(), ref_y.data(), nullptr) == FTQ_OK, "cpu gemv_f32");
+    CCHECK(ftq_cuda_gemv_f32(ctx, ct, h_x.data(), gpu_y32.data()) == FTQ_OK, "cuda gemv_f32");
+    for (uint32_t r = 0; r < R; ++r) {
+        float tol = 2e-5f * (1.0f + std::fabs(ref_y[r]));
+        CCHECK(std::fabs(ref_y[r] - gpu_y32[r]) <= tol, "57-rate gemv_f32 accuracy");
+    }
+    CCHECK(cudaMemcpyAsync(d_x16, h_x16.data(), C * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "h2d x16");
+    CCHECK(ftq_cuda_gemv_f16_device(ctx, ct, d_x16, d_y16, stream) == FTQ_OK, "cuda gemv_f16_device");
+    CCHECK(cudaMemcpyAsync(h_y16.data(), d_y16, R * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h y16");
+    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync gemv_f16");
+    double err2 = 0.0, norm2 = 0.0;
+    for (uint32_t r = 0; r < R; ++r) {
+        double d = double(f16_to_f32(h_y16[r])) - double(ref_y[r]);
+        err2 += d * d;
+        norm2 += double(ref_y[r]) * double(ref_y[r]);
+    }
+    CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 3e-3, "57-rate gemv_f16_device relative L2 parity");
+
+    cudaFree(d_y16);
+    cudaFree(d_x16);
+    cudaFree(d_f16);
+    cudaFree(d_sc);
+    cudaFree(d_q8);
+    ftq_cuda_tensor_destroy(ct);
     return 0;
 }
+
+int run_cuda_full_matrix_regressions() {
+    ftq_cuda_ctx *ctx = nullptr;
+    CCHECK(ftq_cuda_create(0, &ctx) == FTQ_OK && ctx != nullptr, "reg cuda_create");
+    cudaStream_t stream = nullptr;
+    CCHECK(cudaStreamCreate(&stream) == cudaSuccess, "reg stream");
+
+    const uint8_t lut_kinds[4] = {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_FP16_1024, FTQ_LUT_FP16_512};
+
+    /* 1. All 57 rates x 4 LUT kinds on odd-tail unrotated shape 17x19 (plus aligned 32x64 on all 57 rates INT8_1024 + FP16_1024) */
+    for (uint16_t q3 = FTQ_RATE_Q3_MIN; q3 <= FTQ_RATE_Q3_MAX; ++q3) {
+        for (int lk_idx = 0; lk_idx < 4; ++lk_idx) {
+            auto st17 = make_synth_tensor(17u, 19u, q3, lut_kinds[lk_idx], 0.0f, -1, 100u + lk_idx);
+            if (verify_tensor_cuda_vs_cpu(ctx, st17.view, stream, true) != 0) return 1;
+        }
+        /* Aligned 32x64 (pc % 32 == 0) covers FullTile=true specializations: NC=32, NC=40 (FB=0..5), NC=0 FB=0, NC=0 FB>0 */
+        for (int lk_idx = 0; lk_idx < 4; lk_idx += 2) {
+            auto st32 = make_synth_tensor(32u, 64u, q3, lut_kinds[lk_idx], 0.0f, -1, 500u + lk_idx);
+            if (verify_tensor_cuda_vs_cpu(ctx, st32.view, stream, false) != 0) return 1;
+        }
+    }
+
+    /* 2. Odd shape 33x35 multi-tile-row & custom_safe_lut (grid_safe without overflow check) */
+    {
+        auto safe_custom = make_synth_tensor(33u, 35u, 48u, FTQ_LUT_INT8_1024, 0.0625f, 60, 777u);
+        if (verify_tensor_cuda_vs_cpu(ctx, safe_custom.view, stream, true) != 0) return 1;
+    }
+
+    /* 3. F32 GEMV elementwise rounding regression (0x33800000 boundary across FullTile=true NC=32, NC=40, and FullTile=false) */
+    {
+        const uint16_t f32_rates[3] = {24u, 28u, 32u}; /* (nc=32,fb=1), (nc=40,fb=1), (nc=32,fb=2) */
+        const uint32_t shapes[2][2] = {{16u, 32u}, {16u, 16u}};
+        uint32_t delta_bits = 0x33800000u; /* 2^-24 */
+        float tiny_delta = 0.0f;
+        std::memcpy(&tiny_delta, &delta_bits, 4);
+        for (int sh = 0; sh < 2; ++sh) {
+            const uint32_t R = shapes[sh][0], C = shapes[sh][1];
+            for (uint16_t q3 : f32_rates) {
+                ftq_format fmt{};
+                ftq_format_init(&fmt, R, C, q3);
+                fmt.flags = FTQ_F_CUSTOM_LUT;
+                fmt.lut_kind = FTQ_LUT_FP16_1024;
+                fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+                fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+                fmt.scale_kind = FTQ_SCALE_FP32;
+                fmt.fine_delta = tiny_delta;
+                ftq_buffer_sizes sz{};
+                ftq_encode_sizes(&fmt, nullptr, &sz);
+                std::vector<uint8_t> payload(sz.payload_bytes, 0u);
+                std::vector<float> scales(R, 1.0f);
+                std::vector<uint16_t> lut(FTQ_LUT_FIB1024 * 2u, f32_to_f16(1.0f));
+                ftq_tensor tv{};
+                tv.fmt = fmt;
+                tv.payload = payload.data();
+                tv.payload_bytes = payload.size();
+                tv.scales = scales.data();
+                tv.scales_bytes = scales.size() * sizeof(float);
+                tv.lut = lut.data();
+                std::vector<float> X(C, 0.0f), cpu_y(R), gpu_y(R);
+                X[0] = 2.0f;
+                CCHECK(ftq_gemv_f32(&tv, X.data(), cpu_y.data(), nullptr) == FTQ_OK, "0x33800000 cpu gemv");
+                ftq_cuda_tensor *ct = nullptr;
+                CCHECK(ftq_cuda_tensor_create(ctx, &tv, &ct) == FTQ_OK, "0x33800000 cuda create");
+                CCHECK(ftq_cuda_gemv_f32(ctx, ct, X.data(), gpu_y.data()) == FTQ_OK, "0x33800000 cuda gemv");
+                CCHECK(cpu_y[0] == gpu_y[0], "F32 GEMV 0x33800000 exact rounding parity (elementwise before fmaf)");
+                ftq_cuda_tensor_destroy(ct);
+            }
+        }
+    }
+
+    /* 4. Padding-only overflow must NOT trigger row absmax fallback when logical [rows, cols] stays in [-127, 127] */
+    {
+        const uint32_t R = 16u, C = 17u, PC = 32u;
+        ftq_format fmt{};
+        ftq_format_init(&fmt, R, C, 40u); /* nc=40, fb=1 (eligible grid_may_overflow) */
+        fmt.flags = FTQ_F_CUSTOM_LUT;
+        fmt.lut_kind = FTQ_LUT_INT8_1024;
+        fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+        fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+        fmt.scale_kind = FTQ_SCALE_FP32;
+        fmt.fine_delta = 1.0f; /* half_step = 32 */
+        ftq_buffer_sizes sz{};
+        ftq_encode_sizes(&fmt, nullptr, &sz);
+        std::vector<uint8_t> payload(sz.payload_bytes, 0u);
+        /* Fine plane for fb=1 starts at byte offset 80 (nc/2 * 4 = 20 * 4) inside each tile.
+         * Tile 1 covers columns 16..31: set fine bit c=2..15 (cols 18..31 in padding) for row 0 to 1,
+         * and custom LUT[idx(0)] = 127 so col 18..31 decodes to +127 + 32 = +159 (overflow in padding only!),
+         * while col 0..17 has bit 0 (+127 - 32 = +95, no overflow in logical [0..16]!). */
+        const ftq_rate_spec sp40 = [] { ftq_rate_spec s{}; ftq_rate_info(40u, &s); return s; }();
+        uint8_t *tile1_fine = payload.data() + sp40.tile_bytes + 80u;
+        uint16_t pad_bits = 0xFFFCu; /* cols 18..31 inside tile 1 */
+        std::memcpy(tile1_fine, &pad_bits, 2);
+        std::vector<int8_t> custom_lut(sz.lut_bytes, 127);
+        std::vector<float> scales(R, 2.0f);
+        ftq_tensor tv{};
+        tv.fmt = fmt;
+        tv.payload = payload.data();
+        tv.payload_bytes = payload.size();
+        tv.scales = scales.data();
+        tv.scales_bytes = scales.size() * sizeof(float);
+        tv.lut = custom_lut.data();
+
+        std::vector<int8_t> cpu_q8_def((size_t)R * C), gpu_q8_def((size_t)R * C);
+        std::vector<float> cpu_sc_def(R), gpu_sc_def(R);
+        CCHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8_def.data(), (ptrdiff_t)C, cpu_sc_def.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "pad-ovf cpu def");
+        CCHECK(std::fabs(cpu_sc_def[0] - (2.0f / 64.0f)) < 1e-7f, "pad-only overflow preserves stored/64 scale");
+
+        ftq_cuda_tensor *ct = nullptr;
+        CCHECK(ftq_cuda_tensor_create(ctx, &tv, &ct) == FTQ_OK, "pad-ovf cuda create");
+        int8_t *d_q8 = nullptr;
+        float *d_sc = nullptr;
+        CCHECK(cudaMalloc(&d_q8, (size_t)R * PC) == cudaSuccess, "pad-ovf malloc q8");
+        CCHECK(cudaMalloc(&d_sc, (size_t)R * sizeof(float)) == cudaSuccess, "pad-ovf malloc sc");
+        CCHECK(ftq_cuda_dequant_i8_device(ctx, ct, d_q8, (ptrdiff_t)C, d_sc, FTQ_DECODE_DEFAULT, stream) == FTQ_OK, "pad-ovf cuda def");
+        CCHECK(cudaMemcpyAsync(gpu_q8_def.data(), d_q8, gpu_q8_def.size(), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "pad-ovf d2h q8");
+        CCHECK(cudaMemcpyAsync(gpu_sc_def.data(), d_sc, R * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "pad-ovf d2h sc");
+        CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "pad-ovf sync");
+        CCHECK(std::memcmp(cpu_q8_def.data(), gpu_q8_def.data(), cpu_q8_def.size()) == 0, "pad-ovf DEFAULT q8 parity");
+        CCHECK(std::memcmp(cpu_sc_def.data(), gpu_sc_def.data(), R * sizeof(float)) == 0, "pad-ovf DEFAULT scale stays exact stored/64");
+
+        /* Under PADDED, padding cols are included so absmax fallback triggers equally on CPU and CUDA */
+        std::vector<int8_t> cpu_q8_pad((size_t)R * PC), gpu_q8_pad((size_t)R * PC);
+        std::vector<float> cpu_sc_pad(R), gpu_sc_pad(R);
+        CCHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8_pad.data(), (ptrdiff_t)PC, cpu_sc_pad.data(), FTQ_DECODE_PADDED, nullptr) == FTQ_OK, "pad-ovf cpu pad");
+        CCHECK(ftq_cuda_dequant_i8_device(ctx, ct, d_q8, (ptrdiff_t)PC, d_sc, FTQ_DECODE_PADDED, stream) == FTQ_OK, "pad-ovf cuda pad");
+        CCHECK(cudaMemcpyAsync(gpu_q8_pad.data(), d_q8, gpu_q8_pad.size(), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "pad-ovf d2h pad q8");
+        CCHECK(cudaMemcpyAsync(gpu_sc_pad.data(), d_sc, R * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "pad-ovf d2h pad sc");
+        CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "pad-ovf sync pad");
+        CCHECK(std::memcmp(cpu_q8_pad.data(), gpu_q8_pad.data(), cpu_q8_pad.size()) == 0, "pad-ovf PADDED q8 parity");
+        CCHECK(std::memcmp(cpu_sc_pad.data(), gpu_sc_pad.data(), R * sizeof(float)) == 0, "pad-ovf PADDED scale parity");
+
+        cudaFree(d_sc);
+        cudaFree(d_q8);
+        ftq_cuda_tensor_destroy(ct);
+    }
+
+    /* 5. Mixed var-rate (grid_safe + grid_may_overflow + off_grid) + multi-stream concurrent dequant_i8_device */
+    {
+        const uint32_t R = 48u, C = 49u, PC = 64u; /* PR=48, 3 tile rows, odd cols=49 */
+        const uint16_t rates_q3[3] = {16u, 40u, 32u};
+        ftq_format fmt{};
+        ftq_format_init(&fmt, R, C, 32u);
+        fmt.flags = FTQ_F_VAR_RATE;
+        fmt.lut_kind = FTQ_LUT_INT8_1024;
+        fmt.scale_kind = FTQ_SCALE_FP32;
+        std::vector<ftq_row_meta> rm(3);
+        uint64_t off = 0;
+        const uint32_t tpr = PC / 16u;
+        for (int tr = 0; tr < 3; ++tr) {
+            ftq_rate_spec sp{};
+            ftq_rate_info(rates_q3[tr], &sp);
+            rm[tr].rate_q3 = rates_q3[tr];
+            rm[tr].fine_delta = (tr == 0) ? 0.0f : ((tr == 1) ? 1.0f : 0.1f); /* safe / may_ovf / off_grid */
+            rm[tr].byte_offset = off;
+            off += uint64_t(tpr) * sp.tile_bytes;
+        }
+        std::vector<uint8_t> payload(off, 0u);
+        uint64_t rng = 0x123456789ABCDEF0ULL;
+        for (size_t i = 0; i + 4 <= payload.size(); i += 4) {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            uint32_t w = uint32_t((rng * 0x2545F4914F6CDD1DULL) >> 32);
+            std::memcpy(payload.data() + i, &w, 4);
+        }
+        std::vector<float> scales(R, 1.5f);
+        scales[35] = 0.0f; /* zero row in off_grid tile row */
+        ftq_tensor tv{};
+        tv.fmt = fmt;
+        tv.payload = payload.data();
+        tv.payload_bytes = payload.size();
+        tv.scales = scales.data();
+        tv.scales_bytes = scales.size() * sizeof(float);
+        tv.row_meta = rm.data();
+        tv.lut = ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version);
+
+        std::vector<int8_t> cpu_q8((size_t)R * C), gq0((size_t)R * C), gq1((size_t)R * C);
+        std::vector<float> cpu_sc(R), gs0(R), gs1(R);
+        CCHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)C, cpu_sc.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "mixed cpu dq_i8");
+
+        ftq_cuda_tensor *ct0 = nullptr, *ct1 = nullptr;
+        CCHECK(ftq_cuda_tensor_create(ctx, &tv, &ct0) == FTQ_OK, "mixed cuda create 0");
+        CCHECK(ftq_cuda_tensor_create(ctx, &tv, &ct1) == FTQ_OK, "mixed cuda create 1");
+        cudaStream_t s0 = nullptr, s1 = nullptr;
+        CCHECK(cudaStreamCreate(&s0) == cudaSuccess && cudaStreamCreate(&s1) == cudaSuccess, "create 2 streams");
+        int8_t *dq0 = nullptr, *dq1 = nullptr;
+        float *ds0 = nullptr, *ds1 = nullptr;
+        CCHECK(cudaMalloc(&dq0, (size_t)R * C) == cudaSuccess && cudaMalloc(&dq1, (size_t)R * C) == cudaSuccess, "malloc 2 q8");
+        CCHECK(cudaMalloc(&ds0, (size_t)R * sizeof(float)) == cudaSuccess && cudaMalloc(&ds1, (size_t)R * sizeof(float)) == cudaSuccess, "malloc 2 sc");
+
+        for (int it = 0; it < 4; ++it) {
+            CCHECK(ftq_cuda_dequant_i8_device(ctx, ct0, dq0, (ptrdiff_t)C, ds0, FTQ_DECODE_DEFAULT, s0) == FTQ_OK, "s0 dq_i8");
+            CCHECK(ftq_cuda_dequant_i8_device(ctx, ct1, dq1, (ptrdiff_t)C, ds1, FTQ_DECODE_DEFAULT, s1) == FTQ_OK, "s1 dq_i8");
+        }
+        CCHECK(cudaMemcpyAsync(gq0.data(), dq0, gq0.size(), cudaMemcpyDeviceToHost, s0) == cudaSuccess, "d2h s0 q8");
+        CCHECK(cudaMemcpyAsync(gs0.data(), ds0, R * sizeof(float), cudaMemcpyDeviceToHost, s0) == cudaSuccess, "d2h s0 sc");
+        CCHECK(cudaMemcpyAsync(gq1.data(), dq1, gq1.size(), cudaMemcpyDeviceToHost, s1) == cudaSuccess, "d2h s1 q8");
+        CCHECK(cudaMemcpyAsync(gs1.data(), ds1, R * sizeof(float), cudaMemcpyDeviceToHost, s1) == cudaSuccess, "d2h s1 sc");
+        CCHECK(cudaStreamSynchronize(s0) == cudaSuccess && cudaStreamSynchronize(s1) == cudaSuccess, "sync s0 s1");
+        CCHECK(std::memcmp(cpu_q8.data(), gq0.data(), cpu_q8.size()) == 0, "mixed var-rate s0 q8 parity");
+        CCHECK(std::memcmp(cpu_sc.data(), gs0.data(), R * sizeof(float)) == 0, "mixed var-rate s0 sc parity");
+        CCHECK(std::memcmp(cpu_q8.data(), gq1.data(), cpu_q8.size()) == 0, "mixed var-rate s1 q8 parity");
+        CCHECK(std::memcmp(cpu_sc.data(), gs1.data(), R * sizeof(float)) == 0, "mixed var-rate s1 sc parity");
+
+        cudaFree(ds1); cudaFree(ds0); cudaFree(dq1); cudaFree(dq0);
+        cudaStreamDestroy(s1); cudaStreamDestroy(s0);
+        ftq_cuda_tensor_destroy(ct1); ftq_cuda_tensor_destroy(ct0);
+    }
+
+    cudaStreamDestroy(stream);
+    ftq_cuda_destroy(ctx);
+    std::printf("[PASS] 7c. CUDA 57-rate x 4-LUT parity, 0x33800000 f32 GEMV, pad-only overflow, custom_safe_lut, mixed var-rate & multi-stream verified\n");
+    return 0;
+}
+
+} // namespace
+

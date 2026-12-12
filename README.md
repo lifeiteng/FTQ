@@ -27,7 +27,7 @@
 - **Self-Contained `.ftq` & Model-Level Safetensors I/O + Zero-Copy Engine Integration**:
   - Single-tensor `.ftq` blobs with explicit `(lut_id, lut_version)` provenance: `ftq_blob_read` verifies full-blob IEEE CRC32 on host, while `ftq_blob_parse_header` parses the 64-byte header only for zero-copy GPU loading.
   - HuggingFace **Safetensors v1** writer (`SafetensorsWriter`, strictly contiguous offsets verified with official `safetensors`) and unified zero-copy mmap reader (`ftq.open_reader`) bound via C11 `ftq_tensor_from_sections`.
-  - Zero-copy GPU external memory borrowing (`ftq_cuda_tensor_from_device_ptrs`, `ftq_cuda_tensor_from_device_blob`, `ftq_metal_tensor_from_blob_buffer`) and async device-side prefill materialization (`ftq_cuda_dequant_i8_device`, `ftq_cuda_decode_f16_device` / compat `ftq_cuda_dequant_f16_device`, `ftq_metal_encode_dequant_i8`, `ftq_metal_encode_decode_f16` / compat `ftq_metal_encode_dequant_f16`) designed for integrating FTQ into inference runtimes (vLLM, SGLang, TensorRT-LLM, MLX, Candle, llama.cpp).
+  - Zero-copy GPU external memory borrowing (`ftq_cuda_tensor_from_device_ptrs`, `ftq_cuda_tensor_from_device_blob`, `ftq_metal_tensor_from_blob_buffer`) and async device-side prefill materialization (`ftq_cuda_dequant_i8_device`, `ftq_cuda_decode_f16_device`, `ftq_metal_encode_dequant_i8`, `ftq_metal_encode_decode_f16`) designed for integrating FTQ into inference runtimes (vLLM, SGLang, TensorRT-LLM, MLX, Candle, llama.cpp).
 
 ---
 

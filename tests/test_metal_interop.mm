@@ -148,8 +148,6 @@ int ftq_test_metal_interop(void) {
         id<MTLBuffer> bsc_pad = [dev newBufferWithLength:(size_t)PR * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bf16_unrot = [dev newBufferWithLength:(size_t)R * C * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bf16_pad = [dev newBufferWithLength:(size_t)PR * PC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bf16_unrot_compat = [dev newBufferWithLength:(size_t)R * C * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bf16_pad_compat = [dev newBufferWithLength:(size_t)PR * PC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bx_rot_f32 = [dev newBufferWithLength:(size_t)B * PC * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bx_rot_f16 = [dev newBufferWithLength:(size_t)B * PC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bx_nosign_f32 = [dev newBufferWithLength:(size_t)B * PC * sizeof(float) options:MTLResourceStorageModeShared];
@@ -186,14 +184,6 @@ int ftq_test_metal_interop(void) {
                                            (__bridge void *)bf16_pad, 0u, (ptrdiff_t)(PC * sizeof(uint16_t)),
                                            FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED) == FTQ_OK,
                "encode_decode_f16 KEEP_ROTATED|PADDED");
-        MCHECK(ftq_metal_encode_dequant_f16(ctx, mt_blob, (__bridge void *)cmd,
-                                            (__bridge void *)bf16_unrot_compat, 0u, (ptrdiff_t)(C * sizeof(uint16_t)),
-                                            FTQ_DECODE_DEFAULT) == FTQ_OK,
-               "encode_dequant_f16 DEFAULT (compat)");
-        MCHECK(ftq_metal_encode_dequant_f16(ctx, mt_blob, (__bridge void *)cmd,
-                                            (__bridge void *)bf16_pad_compat, 0u, (ptrdiff_t)(PC * sizeof(uint16_t)),
-                                            FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED) == FTQ_OK,
-               "encode_dequant_f16 KEEP_ROTATED|PADDED (compat)");
         MCHECK(ftq_metal_encode_fwht128_batch_f32(ctx, (__bridge void *)cmd,
                                                   (__bridge void *)bx_rot_f32, 0u, B, PC,
                                                   (__bridge void *)shared_blob, kBlobOff + lay.signs_in_offset,
@@ -241,7 +231,7 @@ int ftq_test_metal_interop(void) {
             MCHECK(std::fabs(cpu_sc[r] - ((const float *)bsc_pad.contents)[r]) <= 1e-6f * (1.0f + std::fabs(cpu_sc[r])),
                    "Metal encode_dequant_i8 PADDED scales match CPU");
 
-        /* Verify 3: encode_decode_f16 + compat encode_dequant_f16 (DEFAULT + KEEP_ROTATED|PADDED) vs CPU ftq_decode_f16 */
+        /* Verify 3: encode_decode_f16 (DEFAULT + KEEP_ROTATED|PADDED) vs CPU ftq_decode_f16 */
         std::vector<uint16_t> cpu_f16_unrot((size_t)R * C), cpu_f16_pad((size_t)PR * PC);
         MCHECK(ftq_decode_f16(&tv, 0, 0, cpu_f16_unrot.data(), (ptrdiff_t)(C * sizeof(uint16_t)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
                "cpu dec f16 default");
@@ -253,10 +243,6 @@ int ftq_test_metal_interop(void) {
                    "Metal encode_decode_f16 DEFAULT matches CPU");
         MCHECK(std::memcmp(cpu_f16_pad.data(), bf16_pad.contents, cpu_f16_pad.size() * sizeof(uint16_t)) == 0,
                "Metal encode_decode_f16 KEEP_ROTATED|PADDED bit-identical to CPU");
-        MCHECK(std::memcmp(bf16_unrot.contents, bf16_unrot_compat.contents, cpu_f16_unrot.size() * sizeof(uint16_t)) == 0,
-               "Metal compat encode_dequant_f16 DEFAULT bit-identical to encode_decode_f16");
-        MCHECK(std::memcmp(bf16_pad.contents, bf16_pad_compat.contents, cpu_f16_pad.size() * sizeof(uint16_t)) == 0,
-               "Metal compat encode_dequant_f16 KEEP_ROTATED|PADDED bit-identical to encode_decode_f16");
 
         /* Verify 4: batch FWHT-128 (f32, f16, unsigned) vs CPU ftq_fwht128_f32 */
         std::vector<float> cpu_xrot((size_t)B * PC, 0.0f), cpu_xnosign((size_t)B * PC, 0.0f);

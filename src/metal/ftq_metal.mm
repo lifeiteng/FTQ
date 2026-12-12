@@ -335,10 +335,12 @@ kernel void quantize_f32_rows_absmax_i8(device const float *w [[buffer(0)]], dev
 kernel void decode_i8_grid_codes(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
                                  device const float2 *lut [[buffer(2)]], device char *out [[buffer(3)]],
                                  constant uint4 &cfg [[buffer(4)]], device const uchar *tile_row_i8_grid_eligible [[buffer(5)]],
-                                 constant uint &use_tile_row_i8_grid_mask [[buffer(6)]], device uchar *row_i8_grid_overflow [[buffer(7)]],
+                                 constant uint &i8_grid_flags [[buffer(6)]], device uchar *row_i8_grid_overflow [[buffer(7)]],
                                  uint2 group [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    // cfg = {tiles, out_rows, out_cols, dst_stride_bytes}
+    // cfg = {tiles, out_rows, out_cols, dst_stride_bytes}; i8_grid_flags: bit 0 = use_mask, bit 1 = check_overflow.
+    const bool use_tile_row_i8_grid_mask = (i8_grid_flags & 1u) != 0u;
+    const bool check_overflow = (i8_grid_flags & 2u) != 0u;
     if (use_tile_row_i8_grid_mask && !tile_row_i8_grid_eligible[group.y]) return;
     uint r = lane & 15, p = 2*sg + (lane >> 4);
     TileRowRate row = tile_row_rates[group.y];
@@ -359,12 +361,12 @@ kernel void decode_i8_grid_codes(device const uint *payload [[buffer(0)]], devic
     ulong base = ulong(outRow) * cfg.w;
     if (col0 < cfg.z) {
         float qx = rint(v.x * 64.0f);
-        if (qx < -127.0f || qx > 127.0f) row_i8_grid_overflow[outRow] = 1;
+        if (check_overflow && (qx < -127.0f || qx > 127.0f)) row_i8_grid_overflow[outRow] = 1;
         out[base + col0] = char(clamp(qx, -127.0f, 127.0f));
     }
     if (col0 + 1 < cfg.z) {
         float qy = rint(v.y * 64.0f);
-        if (qy < -127.0f || qy > 127.0f) row_i8_grid_overflow[outRow] = 1;
+        if (check_overflow && (qy < -127.0f || qy > 127.0f)) row_i8_grid_overflow[outRow] = 1;
         out[base + col0 + 1] = char(clamp(qy, -127.0f, 127.0f));
     }
 }
@@ -498,6 +500,7 @@ struct ftq_metal_tensor {
     size_t packed_payload_bytes;
     size_t payload_offset_bytes, inSignsOffset, outSignsOffset;
     uint8_t i8_grid_mode; /* i8_grid_none_eligible / i8_grid_all_eligible / i8_grid_mixed */
+    bool may_have_i8_grid_overflow;
     Buffer payload, tile_row_rates, tile_row_i8_grid_eligible, scales, lut32, lutHalf2, inSigns, outSigns;
     float maxLut;
     uint32_t lutEntries;
@@ -792,6 +795,9 @@ ftq_status ftq_metal_tensor_create(ftq_metal_ctx *c, const ftq_tensor *t, ftq_me
         if (!w->tile_row_rates || !w->tile_row_i8_grid_eligible || !w->scales)
             return FTQ_E_OUT_OF_MEMORY;
         bool var = (t->fmt.flags & FTQ_F_VAR_RATE) != 0;
+        const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
+            t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut);
+        w->may_have_i8_grid_overflow = false;
         uint32_t nr = pr / 16, num_eligible_tile_rows = 0;
         auto *tile_row_rates = static_cast<TileRowRate *>(w->tile_row_rates.contents);
         auto *host_tile_row_i8_grid_eligible = static_cast<uint8_t *>(w->tile_row_i8_grid_eligible.contents);
@@ -800,8 +806,10 @@ ftq_status ftq_metal_tensor_create(ftq_metal_ctx *c, const ftq_tensor *t, ftq_me
             ftq_rate_info(var ? t->row_meta[i].rate_q3 : t->fmt.rate_q3, &spec);
             float delta = var ? t->row_meta[i].fine_delta : t->fmt.fine_delta;
             float eff_delta = delta > 0 ? delta : spec.default_delta;
-            host_tile_row_i8_grid_eligible[i] =
-                ftq_internal::is_tile_row_i8_grid_eligible(t->fmt.lut_kind, spec.fine_bits, eff_delta) ? 1u : 0u;
+            auto cls = ftq_internal::classify_tile_row_i8_grid(
+                t->fmt.lut_kind, spec.fine_bits, eff_delta, max_lut_abs_i8);
+            host_tile_row_i8_grid_eligible[i] = (cls != ftq_internal::I8GridClass::off_grid) ? 1u : 0u;
+            if (cls == ftq_internal::I8GridClass::grid_may_overflow) w->may_have_i8_grid_overflow = true;
             num_eligible_tile_rows += host_tile_row_i8_grid_eligible[i];
             tile_row_rates[i] = {w->packed_payload_bytes / 4, eff_delta, spec.nc, spec.fine_bits};
             w->packed_payload_bytes += size_t(pc / 16) * spec.tile_bytes;
@@ -898,6 +906,9 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
         if (!w->tile_row_rates || !w->tile_row_i8_grid_eligible || !w->scales)
             return FTQ_E_OUT_OF_MEMORY;
         bool var = (tv.fmt.flags & FTQ_F_VAR_RATE) != 0;
+        const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
+            tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, tv.lut);
+        w->may_have_i8_grid_overflow = false;
         uint32_t nr = pr / 16, num_eligible_tile_rows = 0;
         auto *tile_row_rates = static_cast<TileRowRate *>(w->tile_row_rates.contents);
         auto *host_tile_row_i8_grid_eligible = static_cast<uint8_t *>(w->tile_row_i8_grid_eligible.contents);
@@ -906,8 +917,10 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
             ftq_rate_info(var ? tv.row_meta[i].rate_q3 : tv.fmt.rate_q3, &spec);
             float delta = var ? tv.row_meta[i].fine_delta : tv.fmt.fine_delta;
             float eff_delta = delta > 0 ? delta : spec.default_delta;
-            host_tile_row_i8_grid_eligible[i] =
-                ftq_internal::is_tile_row_i8_grid_eligible(tv.fmt.lut_kind, spec.fine_bits, eff_delta) ? 1u : 0u;
+            auto cls = ftq_internal::classify_tile_row_i8_grid(
+                tv.fmt.lut_kind, spec.fine_bits, eff_delta, max_lut_abs_i8);
+            host_tile_row_i8_grid_eligible[i] = (cls != ftq_internal::I8GridClass::off_grid) ? 1u : 0u;
+            if (cls == ftq_internal::I8GridClass::grid_may_overflow) w->may_have_i8_grid_overflow = true;
             num_eligible_tile_rows += host_tile_row_i8_grid_eligible[i];
             tile_row_rates[i] = {w->packed_payload_bytes / 4, eff_delta, spec.nc, spec.fine_bits};
             w->packed_payload_bytes += size_t(pc / 16) * spec.tile_bytes;
@@ -1131,12 +1144,13 @@ ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor 
                                                           (uint64_t)off_scales, (uint64_t)sc_span))
             return FTQ_E_INVALID_ARG;
         const uint32_t use_tile_row_i8_grid_mask = (w->i8_grid_mode == i8_grid_mixed) ? 1u : 0u;
+        const uint32_t i8_grid_flags = use_tile_row_i8_grid_mask | (w->may_have_i8_grid_overflow ? 2u : 0u);
         /* Allocate all required temporary buffers BEFORE encoding any pass so OOM never leaves a partial command buffer. */
         Buffer row_i8_grid_overflow = nil;
         if (w->i8_grid_mode == i8_grid_all_eligible || w->i8_grid_mode == i8_grid_mixed) {
-            row_i8_grid_overflow = allocate(c, size_t(out_rows));
+            row_i8_grid_overflow = allocate(c, w->may_have_i8_grid_overflow ? size_t(out_rows) : size_t(4));
             if (!row_i8_grid_overflow) return FTQ_E_OUT_OF_MEMORY;
-            memset(row_i8_grid_overflow.contents, 0, size_t(out_rows));
+            if (w->may_have_i8_grid_overflow) memset(row_i8_grid_overflow.contents, 0, size_t(out_rows));
         }
         Buffer a = nil;
         if (w->i8_grid_mode == i8_grid_none_eligible || w->i8_grid_mode == i8_grid_mixed) {
@@ -1156,7 +1170,7 @@ ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor 
                 [e setBuffer:bq offset:off_q8 atIndex:3];
                 [e setBytes:cfg length:sizeof(cfg) atIndex:4];
                 [e setBuffer:w->tile_row_i8_grid_eligible offset:0 atIndex:5];
-                [e setBytes:&use_tile_row_i8_grid_mask length:sizeof(use_tile_row_i8_grid_mask) atIndex:6];
+                [e setBytes:&i8_grid_flags length:sizeof(i8_grid_flags) atIndex:6];
                 [e setBuffer:row_i8_grid_overflow offset:0 atIndex:7];
                 dispatch(e, tiles, w->pr / 16, 128);
             }
@@ -1171,7 +1185,7 @@ ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor 
                 [e setBuffer:w->tile_row_i8_grid_eligible offset:0 atIndex:3];
                 dispatch(e, (out_rows + 255) / 256, 1, 256);
             }
-            {
+            if (w->may_have_i8_grid_overflow) {
                 Encoder e = [cmd computeCommandEncoder];
                 if (!e) return FTQ_E_BACKEND;
                 [e setComputePipelineState:w->requantize_i8_overflow_rows_absmax];
@@ -1266,15 +1280,6 @@ ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *c, const ftq_metal_tensor 
         [e endEncoding];
         return FTQ_OK;
     }
-}
-
-ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w,
-                                        void *mtl_cmd_buf,
-                                        void *mtl_buf_f16, size_t off_f16,
-                                        ptrdiff_t dst_row_stride_bytes,
-                                        uint32_t decode_flags) {
-    return ftq_metal_encode_decode_f16(c, w, mtl_cmd_buf, mtl_buf_f16, off_f16,
-                                       dst_row_stride_bytes, decode_flags);
 }
 
 static ftq_status encode_fwht128_batch_impl(ftq_metal_ctx *c, void *mtl_cmd_buf,

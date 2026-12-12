@@ -318,6 +318,45 @@ static inline uint32_t lut_entry_count(uint8_t lut_kind) {
     return 0u;
 }
 
+enum class I8GridClass : uint8_t {
+    off_grid = 0u,
+    grid_safe = 1u,
+    grid_may_overflow = 2u,
+};
+
+/* 返回 INT8 LUT 中绝对值最大的码字；非 INT8 LUT 或无法解析时保守返回 127。 */
+static inline uint32_t max_lut_abs_i8_from_raw(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
+                                               const void *custom_lut) {
+    if (!is_lut_int8(lut_kind)) return 127u;
+    const uint32_t M = lut_entry_count(lut_kind);
+    const void *src = custom_lut ? custom_lut : ftq_builtin_lut_resolve(lut_kind, lut_id, lut_version);
+    if (!src || M == 0u) return 127u;
+    const int8_t *p = static_cast<const int8_t *>(src);
+    uint32_t mx = 0u;
+    for (uint32_t i = 0; i < 2u * M; i++) {
+        int v = p[i];
+        if (v < 0) v = -v;
+        if (v > 127) v = 127;
+        if ((uint32_t)v > mx) mx = (uint32_t)v;
+    }
+    return mx;
+}
+
+/* 判定某 tile-row 在 INT8 网格路径下的溢出风险：仅当 max_lut_abs_i8 + max_fine <= 127 时可省去溢出检查。 */
+static inline I8GridClass classify_tile_row_i8_grid(uint8_t lut_kind, uint8_t fine_bits,
+                                                    float fine_delta, uint32_t max_lut_abs_i8) {
+    int half_step = 0;
+    if (!is_tile_row_i8_grid_eligible(lut_kind, fine_bits, fine_delta, &half_step)) {
+        return I8GridClass::off_grid;
+    }
+    if (fine_bits == 0u || half_step == 0) {
+        return (max_lut_abs_i8 <= 127u) ? I8GridClass::grid_safe : I8GridClass::grid_may_overflow;
+    }
+    uint64_t max_fine = ((uint64_t(1) << fine_bits) - 1ull) * uint64_t(half_step);
+    return (uint64_t(max_lut_abs_i8) + max_fine <= 127ull) ? I8GridClass::grid_safe
+                                                            : I8GridClass::grid_may_overflow;
+}
+
 /* Resolve PairLutF32 (CPU/SIMD/GPU), exact INT8 LUT (single-pass dequant_i8), or packed half2 (Metal/CUDA).
  * Implemented inline using public ftq_builtin_lut_resolve() so GPU backends link cleanly against libftq shared. */
 static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_ptr, PairLutF32 &out) {

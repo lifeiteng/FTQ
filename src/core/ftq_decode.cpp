@@ -706,12 +706,15 @@ FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *t, uint32_t tile_row_begin, 
     if (nrows == 0u) return FTQ_OK;
 
     const uint32_t tiles_per_row = pc / FTQ_TILE_DIM;
+    const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
+        t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut);
     bool need_row_absmax_scratch = false;
     for (uint32_t tr = tile_row_begin; tr < tile_row_end; tr++) {
         TileRowInfo ri = get_tile_row_info(t, tr, tiles_per_row);
-        /* Pre-allocate per-worker scratch whenever fine_bits > 0 or off-grid so any row needing
-         * per-row absmax requantization has scratch without worker allocation. */
-        if (ri.fine_bits > 0u || !ftq_internal::is_tile_row_i8_grid_eligible(t->fmt.lut_kind, ri.fine_bits, ri.fine_delta)) {
+        /* 仅当 tile-row 非 grid_safe（off_grid 或存在 [-127, 127] 溢出风险）时才预分配工作区 scratch。 */
+        if (ftq_internal::classify_tile_row_i8_grid(
+                t->fmt.lut_kind, ri.fine_bits, ri.fine_delta, max_lut_abs_i8) !=
+            ftq_internal::I8GridClass::grid_safe) {
             need_row_absmax_scratch = true;
             break;
         }

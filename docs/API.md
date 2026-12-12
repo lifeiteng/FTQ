@@ -37,7 +37,7 @@
 - `ftq_metal_tensor_create` / `ftq_metal_tensor_from_blob_buffer` (zero-copy `MTLBuffer` borrow) / `ftq_metal_tensor_destroy`
 - `ftq_metal_gemv_f32` — True FP32-accumulated GPU GEMV with on-GPU warp-shuffle FWHT-128.
 - `ftq_metal_gemv_f16` — Overflow-safe FP32-accumulated `S=16` (512 threads/TG, 32 K-streams) FP16 host GEMV.
-- `ftq_metal_encode_gemv_f16` / `ftq_metal_encode_dequant_i8` / `ftq_metal_encode_decode_f16` (compatibility alias `ftq_metal_encode_dequant_f16`) / `ftq_metal_encode_fwht128_batch_f32` / `ftq_metal_encode_fwht128_batch_f16` — Asynchronous encoding onto a caller-owned `MTLCommandBuffer` (no forced wait).
+- `ftq_metal_encode_gemv_f16` / `ftq_metal_encode_dequant_i8` / `ftq_metal_encode_decode_f16` / `ftq_metal_encode_fwht128_batch_f32` / `ftq_metal_encode_fwht128_batch_f16` — Asynchronous encoding onto a caller-owned `MTLCommandBuffer` (no forced wait).
 - `ftq_metal_decode_f32` / `ftq_metal_dequant_i8` (logical `[rows, cols]`) / `ftq_metal_bench_gemv`.
 
 ---
@@ -46,7 +46,7 @@
 - `ftq_cuda_create` / `ftq_cuda_destroy` / `ftq_cuda_device_name`
 - `ftq_cuda_tensor_create` / `ftq_cuda_tensor_from_device_ptrs` / `ftq_cuda_tensor_from_device_blob` (zero-copy external GPU memory borrow) / `ftq_cuda_tensor_destroy`
 - `ftq_cuda_gemv_f16_device` — Zero-copy device-pointer FP16 GEMV with FP32 accumulation on caller `cudaStream_t` (`WARPS=8`, `sm_80/86/89/120`).
-- `ftq_cuda_dequant_i8_device` / `ftq_cuda_decode_f16_device` (compatibility alias `ftq_cuda_dequant_f16_device`) — Async device-side FP16 decode (`FTQ_DECODE_DEFAULT` vs `FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED`) and W8A8 INT8 materialization on caller `cudaStream_t` with zero D2H copy.
+- `ftq_cuda_dequant_i8_device` / `ftq_cuda_decode_f16_device` — Async device-side FP16 decode (`FTQ_DECODE_DEFAULT` vs `FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED`) and W8A8 INT8 materialization on caller `cudaStream_t` with zero D2H copy.
 - `ftq_cuda_fwht128_batch_f32_device` / `ftq_cuda_fwht128_batch_f16_device` — Batched device FWHT-128 reusing feature signs across rows.
 - `ftq_cuda_gemv_f32` / `ftq_cuda_decode_f32` / `ftq_cuda_dequant_i8` / `ftq_cuda_bench_gemv`.
 

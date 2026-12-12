@@ -55,7 +55,7 @@ FTQ_API ftq_status ftq_metal_gemv_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor
  *   - ftq_metal_encode_gemv_f16: FP16 [cols] -> FP16 [rows] in caller MTLBuffers (validates bounds,
  *     alignment, device match, and overlap including offset 0; handles rotation automatically).
  *   - ftq_metal_encode_dequant_i8: INT8 [out_rows, out_cols] + FP32 scales [out_rows] into MTLBuffers.
- *   - ftq_metal_encode_decode_f16 (compat alias: ftq_metal_encode_dequant_f16): FP16 [out_rows, out_cols] into MTLBuffer. */
+ *   - ftq_metal_encode_decode_f16: FP16 [out_rows, out_cols] into MTLBuffer. */
 FTQ_API ftq_status ftq_metal_encode_gemv_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                              void *mtl_cmd_buf,
                                              void *mtl_buf_x, size_t off_x,
@@ -71,12 +71,6 @@ FTQ_API ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *ctx, const ftq_met
                                                void *mtl_buf_f16, size_t off_f16,
                                                ptrdiff_t dst_row_stride_bytes,
                                                uint32_t decode_flags);
-/* Backward-compatible alias for ftq_metal_encode_decode_f16. */
-FTQ_API ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
-                                                void *mtl_cmd_buf,
-                                                void *mtl_buf_f16, size_t off_f16,
-                                                ptrdiff_t dst_row_stride_bytes,
-                                                uint32_t decode_flags);
 
 /* Async batched in-place FWHT-128 over [batch, padded_width] in caller MTLBuffers (does NOT commit/wait).
  * padded_width must be a non-zero multiple of 128. mtl_buf_signs may be NULL (omits sign flip);

@@ -71,13 +71,6 @@ __device__ __forceinline__ TileRowRate tile_row_rate(Weights w, unsigned tr) {
     return r;
 }
 
-__device__ __forceinline__ unsigned state_at(const uint32_t *words, unsigned nc, unsigned j) {
-    unsigned end = ((j + 1) * nc) >> 3;
-    unsigned wi = (end - 1) >> 5;
-    unsigned prev = wi ? wi - 1 : (nc >> 1) - 1;
-    return __funnelshift_r(words[wi], words[prev], (32 - end) & 31) & 0xffffu;
-}
-
 // Each sub-plane contains the same word (or halfword) for all 16 rows.
 struct Planes {
     uint32_t lo, hi, two, one;
@@ -94,6 +87,74 @@ __device__ __forceinline__ unsigned fine_code(Planes v, unsigned fb, unsigned c)
     if (fb & 2) code |= ((v.two >> (2 * c)) & 3) << (fb & 4);
     if (fb & 1) code |= ((v.one >> c) & 1) << (fb & 6);
     return code;
+}
+
+// 1-warp-per-tile 合并访存与解包辅助函数（要求同 warp 全 32 通道均到达 shuffle）。
+__device__ __forceinline__ uint32_t load_coarse_word_warp(const uint32_t *words, unsigned n_coarse, unsigned lane) {
+    return (lane < n_coarse) ? words[lane] : 0u;
+}
+__device__ __forceinline__ unsigned extract_state_warp(uint32_t w_lane, unsigned nc, unsigned n_coarse, unsigned j) {
+    if (nc == 32u) {
+        unsigned r = j >> 3;
+        unsigned i = j & 7u;
+        uint32_t curr = __shfl_sync(0xFFFFFFFFu, w_lane, r);
+        uint32_t prev = __shfl_sync(0xFFFFFFFFu, w_lane, (r - 1u) & 15u);
+        return __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+    }
+    unsigned end = ((j + 1u) * nc) >> 3;
+    unsigned wi = (end - 1u) >> 5;
+    unsigned prev_wi = wi ? (wi - 1u) : (n_coarse - 1u);
+    uint32_t hi_w = __shfl_sync(0xFFFFFFFFu, w_lane, wi);
+    uint32_t lo_w = __shfl_sync(0xFFFFFFFFu, w_lane, prev_wi);
+    return __funnelshift_r(hi_w, lo_w, (32u - end) & 31u) & 0xffffu;
+}
+struct FineWarpWords {
+    uint32_t lh, two, one;
+};
+__device__ __forceinline__ FineWarpWords load_fine_warp(const uint32_t *p, unsigned fb, unsigned lane) {
+    FineWarpWords fw{};
+    if (fb & 4u) {
+        fw.lh = p[lane];
+        p += 32;
+    }
+    if (fb & 2u) {
+        fw.two = (lane < 16u) ? p[lane] : 0u;
+        p += 16;
+    }
+    if (fb & 1u) {
+        const uint16_t *p16 = reinterpret_cast<const uint16_t *>(p);
+        fw.one = (lane < 16u) ? uint32_t(p16[lane]) : 0u;
+    }
+    return fw;
+}
+__device__ __forceinline__ void unpack_fine_pair_warp(
+    FineWarpWords fw, unsigned fb, unsigned r, unsigned i, unsigned &ca, unsigned &cb) {
+    ca = 0u;
+    cb = 0u;
+    if (fb & 4u) {
+        uint32_t lh_r = __shfl_sync(0xFFFFFFFFu, fw.lh, (i < 4u) ? r : (16u + r));
+        unsigned sh = 8u * (i & 3u);
+        ca = (lh_r >> sh) & 15u;
+        cb = (lh_r >> (sh + 4u)) & 15u;
+    }
+    if (fb & 2u) {
+        uint32_t two_r = __shfl_sync(0xFFFFFFFFu, fw.two, r);
+        ca |= ((two_r >> (4u * i)) & 3u) << (fb & 4u);
+        cb |= ((two_r >> (4u * i + 2u)) & 3u) << (fb & 4u);
+    }
+    if (fb & 1u) {
+        uint32_t one_r = __shfl_sync(0xFFFFFFFFu, fw.one, r);
+        ca |= ((one_r >> (2u * i)) & 1u) << (fb & 6u);
+        cb |= ((one_r >> (2u * i + 1u)) & 1u) << (fb & 6u);
+    }
+}
+__device__ __forceinline__ void write_i8x2(int8_t *p, int8_t a, int8_t b) {
+    if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        *reinterpret_cast<uint16_t *>(p) = uint16_t(uint8_t(a)) | (uint16_t(uint8_t(b)) << 8);
+    } else {
+        p[0] = a;
+        p[1] = b;
+    }
 }
 __device__ __forceinline__ float2 emit(const float2 *lut, unsigned s, unsigned shift, unsigned mask) {
     uint32_t h = s * 0x61C88647u;
@@ -217,8 +278,79 @@ __device__ __forceinline__ void dot_tile(
     }
 }
 
+// 半 warp (16 线程) 合并加载并使用 4 字循环窗口 + __funnelshift_r 一次提取全部 8 个粗码状态；
+// 对奇数 tail tile，越界半 warp 加载 0 但仍全掩码参与 shuffle。
+template<int NC_STATIC, bool FullTile>
+__device__ __forceinline__ void load_states_halfwarp(
+    const uint32_t *base, unsigned tw, unsigned first, unsigned tiles,
+    unsigned r, unsigned nc_dyn, unsigned (&states)[8]) {
+    unsigned lane = threadIdx.x & 31u;
+    unsigned tc = first + (lane >> 4);
+    const bool valid_tc = FullTile || (tc < tiles);
+    unsigned nc = (NC_STATIC > 0) ? unsigned(NC_STATIC) : nc_dyn;
+    unsigned N = nc >> 1;
+    const uint32_t *tile = base + size_t(tc) * tw;
+    uint32_t w_lo = (valid_tc && r < N) ? tile[r] : 0u;
+    if constexpr (NC_STATIC == 0 || NC_STATIC == 32) {
+        if (nc == 32u) {
+            unsigned prev_lane = (lane & 16u) | ((r - 1u) & 15u);
+            uint32_t prev = __shfl_sync(0xFFFFFFFFu, w_lo, prev_lane);
+            #pragma unroll
+            for (unsigned i = 0; i < 8u; ++i) {
+                states[i] = __funnelshift_r(w_lo, prev, 28u - 4u * i) & 0xffffu;
+            }
+            return;
+        }
+    }
+    uint32_t w_hi = 0u;
+    if constexpr (NC_STATIC == 0 || NC_STATIC > 32) {
+        w_hi = (valid_tc && (r + 16u) < N) ? tile[r + 16u] : 0u;
+    }
+    unsigned half_base = lane & 16u;
+    unsigned end0 = ((8u * r + 1u) * nc) >> 3;
+    unsigned wi_min = (end0 - 1u) >> 5;
+    unsigned idx0 = wi_min ? (wi_min - 1u) : (N - 1u);
+    unsigned idx1 = wi_min;
+    unsigned idx2 = (wi_min + 1u < N) ? (wi_min + 1u) : 0u;
+    unsigned idx3 = (idx2 + 1u < N) ? (idx2 + 1u) : 0u;
+    auto fetch = [&](unsigned idx) -> uint32_t {
+        uint32_t lo = __shfl_sync(0xFFFFFFFFu, w_lo, half_base | (idx & 15u));
+        if constexpr (NC_STATIC == 0 || NC_STATIC > 32) {
+            uint32_t hi = __shfl_sync(0xFFFFFFFFu, w_hi, half_base | (idx & 15u));
+            return (idx < 16u) ? lo : hi;
+        }
+        return lo;
+    };
+    uint32_t w0 = fetch(idx0);
+    uint32_t w1 = fetch(idx1);
+    uint32_t w2 = fetch(idx2);
+    if constexpr (NC_STATIC == 40 || (NC_STATIC > 0 && NC_STATIC <= 36)) {
+        // 已证明 nc <= 36 与 nc == 40 时单行跨度 <= 1 个字跳变 (d 只可能为 0 或 1)，无需第 4 个窗口字 w3。
+        #pragma unroll
+        for (unsigned i = 0; i < 8u; ++i) {
+            unsigned end_i = ((8u * r + i + 1u) * nc) >> 3;
+            unsigned wi = (end_i - 1u) >> 5;
+            bool step = (wi != wi_min);
+            uint32_t curr = step ? w2 : w1;
+            uint32_t prev = step ? w1 : w0;
+            states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
+        }
+    } else {
+        uint32_t w3 = fetch(idx3);
+        #pragma unroll
+        for (unsigned i = 0; i < 8u; ++i) {
+            unsigned end_i = ((8u * r + i + 1u) * nc) >> 3;
+            unsigned wi = (end_i - 1u) >> 5;
+            unsigned d = wi - wi_min;
+            uint32_t curr = (d == 0u) ? w1 : ((d == 1u) ? w2 : w3);
+            uint32_t prev = (d == 0u) ? w0 : ((d == 1u) ? w1 : w2);
+            states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
+        }
+    }
+}
+
 // Each half-warp reads one K tile, with consecutive lanes handling consecutive rows.
-template<int FB, int LutBits, class X, class Y>
+template<int NC, int FB, int LutBits, bool FullTile, class X, class Y>
 __global__ void __launch_bounds__(256) gemv(Weights w, const X *x, unsigned nx, Y *y, unsigned ny) {
     constexpr bool half = std::is_same<X, uint16_t>::value;
     using Entry = typename std::conditional<half, uint32_t, float2>::type;
@@ -227,20 +359,20 @@ __global__ void __launch_bounds__(256) gemv(Weights w, const X *x, unsigned nx, 
     __shared__ FineTables ft;
     __shared__ float partials[WARPS][16];
     unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, r = lane & 15;
-    unsigned prev_lane = (lane & 16) | ((r - 1) & 15);
-    constexpr bool fullTile = FB >= 0;
     TileRowRate rate;
-    if constexpr (fullTile) {
+    if constexpr (FullTile) {
         rate = w.fixed;
         rate.byte_offset = size_t(blockIdx.x) * w.tile_row_pitch_bytes;
-        w.lut_shift = 31 - LutBits;
-        w.lut_mask = (1u << LutBits) - 1;
+        if constexpr (LutBits > 0) {
+            w.lut_shift = 31 - LutBits;
+            w.lut_mask = (1u << LutBits) - 1;
+        }
     } else {
         rate = tile_row_rate(w, blockIdx.x);
     }
-    unsigned fb = FB < 0 ? rate.fine_bits : unsigned(FB);
-    unsigned nc = FB < 0 ? rate.nc : 32;
-    unsigned tw = FB < 0 ? rate.tile_bytes / 4 : 16 + 8 * FB;
+    unsigned fb = (FB < 0) ? rate.fine_bits : unsigned(FB);
+    unsigned nc = (NC > 0) ? unsigned(NC) : rate.nc;
+    unsigned tw = (FB < 0 || NC == 0) ? (rate.tile_bytes / 4u) : unsigned(NC / 2 + 8 * FB);
     const uint4 *src = half ? reinterpret_cast<const uint4 *>(w.lut_h2)
                             : reinterpret_cast<const uint4 *>(w.precise);
     unsigned vectors = (w.lut_mask + 1) * sizeof(Entry) / sizeof(uint4);
@@ -263,39 +395,36 @@ __global__ void __launch_bounds__(256) gemv(Weights w, const X *x, unsigned nx, 
         // On an odd tail both half-warps participate in the full-mask shuffle.
         const uint32_t *tile = base + size_t(tc) * tw;
         unsigned states[8];
-        uint32_t curr = 0;
         Planes planes{};
 #if __CUDA_ARCH__ == 890
-        if constexpr (fullTile && half && FB == 4) {
+        if constexpr (NC == 32 && FullTile && half && FB == 4) {
             // Two adjacent 192-byte tiles span three aligned warp loads.
             // Layout in half-warps: coarse0, lo0, hi0, coarse1, lo1, hi1.
             const uint32_t *pair = base + size_t(first) * tw + lane;
             uint32_t a = pair[0], b = pair[32], c = pair[64];
-            curr = lane < 16 ? a : b;
-            planes.lo = __shfl_xor_sync(full, lane < 16 ? c : a, 16);
+            uint32_t curr = lane < 16 ? a : b;
+            planes.lo = __shfl_xor_sync(0xFFFFFFFFu, lane < 16 ? c : a, 16);
             planes.hi = lane < 16 ? b : c;
-        } else
-#endif
-        if (tc < tiles || fullTile) {
-            if (nc == 32) curr = tile[r];
-            planes = load_planes(tile + nc / 2, fb, r);
-        }
-        if (nc == 32) {
+            unsigned prev_lane = (lane & 16u) | ((r - 1u) & 15u);
             uint32_t prev = __shfl_sync(0xFFFFFFFFu, curr, prev_lane);
             #pragma unroll
             for (unsigned i = 0; i < 8; ++i)
                 states[i] = __funnelshift_r(curr, prev, 28 - 4*i) & 0xffff;
-        } else if (tc < tiles) {
-            #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) states[i] = state_at(tile, nc, 8*r+i);
+        } else
+#endif
+        {
+            if (tc < tiles || FullTile) {
+                planes = load_planes(tile + nc / 2, fb, r);
+            }
+            load_states_halfwarp<NC, FullTile>(base, tw, first, tiles, r, nc, states);
         }
-        if (fullTile || (tc < tiles && tc * 16 < nx)) {
-            dot_tile<fullTile>(x + tc * 16, fullTile ? 16 : nx - tc * 16, lut, ft, states, planes, fb, w,
+        if (FullTile || (tc < tiles && tc * 16 < nx)) {
+            dot_tile<FullTile>(x + tc * 16, FullTile ? 16 : nx - tc * 16, lut, ft, states, planes, fb, w,
                      coarse, low, high, rate.fine_delta);
         }
     }
     if (half && fb) coarse += rate.fine_delta * (low + (fb >= 4 ? 16.f : 4.f) * high);
-    coarse += __shfl_xor_sync(full, coarse, 16);
+    coarse += __shfl_xor_sync(0xFFFFFFFFu, coarse, 16);
     if (lane < 16) partials[warp][r] = coarse;
     __syncthreads();
     unsigned row = blockIdx.x * 16 + r;
@@ -326,38 +455,61 @@ __device__ __forceinline__ float apply_fine_delta(float coarse, float delta, flo
     return v;
 }
 
-__global__ void decode_f32_stored(Weights w, size_t tiles, float *dst, bool fused) {
-    unsigned r = threadIdx.x & 15, i = threadIdx.x >> 4;
-    for (size_t t = blockIdx.x; t < tiles; t += gridDim.x) {
-        unsigned tr = unsigned(t / (w.pc / 16)), tc = unsigned(t % (w.pc / 16));
+__device__ __forceinline__ void write_f16x2(uint16_t *p, float a, float b) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        *reinterpret_cast<uint32_t *>(p) = pack_pair(a, b);
+    } else {
+        write_value(p, a);
+        write_value(p + 1, b);
+    }
+}
+
+// 1-warp-per-tile 合并访存 + 2D (tc, tr) 无除法网格步进（保留全 padded w.pr*w.pc 输出供 FWHT 使用）。
+__global__ void decode_f32_stored(Weights w, unsigned total_tr, unsigned tpr, float *dst, bool fused) {
+    unsigned warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned r0 = lane >> 3, i = lane & 7u;
+    for (unsigned tr = blockIdx.y; tr < total_tr; tr += gridDim.y) {
         TileRowRate rate = tile_row_rate(w, tr);
-        const uint8_t *tile = w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes;
-        const uint32_t *words = reinterpret_cast<const uint32_t *>(tile);
-        unsigned s;
-        if (rate.nc == 32) {
-            uint32_t curr = words[r];
-            unsigned prev_lane = (threadIdx.x & 16) | ((r - 1) & 15);
-            uint32_t prev = __shfl_sync(0xFFFFFFFFu, curr, prev_lane);
-            s = __funnelshift_r(curr, prev, 28 - 4*i) & 0xffff;
-        } else {
-            s = state_at(words, rate.nc, 8*r+i);
+        unsigned n_coarse = rate.nc >> 1;
+        float half_range = rate.fine_bits ? 0.5f * ((1u << rate.fine_bits) - 1u) : 0.0f;
+        for (unsigned tc = blockIdx.x * 4u + warp_id; tc < tpr; tc += gridDim.x * 4u) {
+            const uint32_t *words = reinterpret_cast<const uint32_t *>(
+                w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes);
+            uint32_t w_lane = load_coarse_word_warp(words, n_coarse, lane);
+            FineWarpWords fw = rate.fine_bits ? load_fine_warp(words + n_coarse, rate.fine_bits, lane) : FineWarpWords{};
+            #pragma unroll
+            for (unsigned k = 0; k < 4u; ++k) {
+                unsigned r = r0 + 4u * k;
+                unsigned s = extract_state_warp(w_lane, rate.nc, n_coarse, 8u * r + i);
+                unsigned ca = 0u, cb = 0u;
+                if (rate.fine_bits) unpack_fine_pair_warp(fw, rate.fine_bits, r, i, ca, cb);
+                float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
+                float a = v.x, b = v.y;
+                if (rate.fine_bits) {
+                    a = apply_fine_delta(a, rate.fine_delta, float(ca) - half_range, fused);
+                    b = apply_fine_delta(b, rate.fine_delta, float(cb) - half_range, fused);
+                }
+                unsigned row = tr * 16u + r;
+                float sc = w.scales[row];
+                float va = mul_ieee(a, sc);
+                float vb = mul_ieee(b, sc);
+                float *dst_p = dst + size_t(row) * w.pc + tc * 16u + 2u * i;
+                if ((reinterpret_cast<uintptr_t>(dst_p) & 7u) == 0u) {
+                    *reinterpret_cast<float2 *>(dst_p) = make_float2(va, vb);
+                } else {
+                    dst_p[0] = va;
+                    dst_p[1] = vb;
+                }
+            }
         }
-        float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
-        float a = v.x, b = v.y;
-        if (rate.fine_bits) {
-            Planes planes = load_planes(words + rate.nc / 2, rate.fine_bits, r);
-            float half_range = 0.5f * ((1u << rate.fine_bits) - 1);
-            a = apply_fine_delta(a, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2*i)) - half_range, fused);
-            b = apply_fine_delta(b, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2*i+1)) - half_range, fused);
-        }
-        unsigned row = tr * 16 + r;
-        size_t k = size_t(row) * w.pc + tc * 16 + i * 2;
-        dst[k] = mul_ieee(a, w.scales[row]);
-        dst[k + 1] = mul_ieee(b, w.scales[row]);
     }
 }
 
 unsigned grid(size_t n) { return unsigned(std::min<size_t>(n, 65535)); }
+dim3 grid2d_tiles(unsigned tpr_or_valid, unsigned total_tr) {
+    return dim3(unsigned(std::min<unsigned>((tpr_or_valid + 3u) / 4u, 65535u)),
+                unsigned(std::min<unsigned>(total_tr, 65535u)));
+}
 
 __device__ __forceinline__ void butterfly(float &a, float &b) {
     float u = a;
@@ -418,199 +570,357 @@ __global__ void convert(const X *x, unsigned valid, Y *y, unsigned n) {
         write_value(y + i, i < valid ? read_value(x[i]) : 0.0f);
 }
 
-// One warp per output row. The second pass uses the same nearest-even
-// conversion and zero-scale convention as CPU ftq_dequant_i8.
-// When tile_row_i8_grid_eligible != nullptr (mixed var-rate), skips tile-rows handled by decode_i8_grid_codes.
-__global__ void quantize_f32_rows_absmax_i8(const float *matrix, unsigned pc, unsigned cols, unsigned rows,
-                                            int8_t *out, ptrdiff_t out_stride, float *dst_row_scales,
-                                            const uint8_t *tile_row_i8_grid_eligible) {
-    unsigned lane = threadIdx.x & 31;
-    for (size_t r = size_t(blockIdx.x) * 4 + threadIdx.x / 32; r < rows;
-         r += size_t(gridDim.x) * 4) {
-        if (tile_row_i8_grid_eligible && tile_row_i8_grid_eligible[r >> 4]) continue;
-        const float *row = matrix + r * pc;
-        float mx = 0;
-        for (size_t c = lane; c < cols; c += 32) mx = fmaxf(mx, fabsf(row[c]));
-        #pragma unroll
-        for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, d));
-        float scale = __fdiv_rn(mx, 127.0f);
-        float inv = scale > 0 ? __fdiv_rn(127.0f, mx) : 0;
-        if (!lane) dst_row_scales[r] = scale;
-        int8_t *dst_r = out + ptrdiff_t(r) * out_stride;
-        for (size_t c = lane; c < cols; c += 32) {
-            int q = __float2int_rn(mul_ieee(row[c], inv));
-            dst_r[c] = int8_t(max(-127, min(127, q)));
-        }
-    }
-}
+constexpr unsigned row_owned_threads = 256u;
 
-// Stored-domain INT8 grid decode path:
-// ALL 16 row lanes execute load + __shfl_sync (row 0 needs row 15 even on partial last tile!),
-// and only the final stores are guarded by (row < rows && col < cols).
-// When tile_row_i8_grid_eligible != nullptr (mixed var-rate), skips off-grid tile-rows uniformly per CTA.
-// When row_i8_grid_overflow != nullptr, flags any row whose unclipped coarse+fine code exceeded [-127, 127].
-__global__ void decode_i8_grid_codes(Weights w, size_t tiles, unsigned rows, unsigned cols,
-                                     int8_t *dst, ptrdiff_t dst_stride, bool fused,
-                                     const uint8_t *tile_row_i8_grid_eligible,
-                                     uint8_t *row_i8_grid_overflow) {
-    unsigned r = threadIdx.x & 15, i = threadIdx.x >> 4;
-    for (size_t t = blockIdx.x; t < tiles; t += gridDim.x) {
-        unsigned tr = unsigned(t / (w.pc / 16)), tc = unsigned(t % (w.pc / 16));
+// 零溢出风险 INT8 网格解码路径（grid_safe）：1 warp / tile 合并访存，2D 无除法网格，tc == 0 时写出 row scale。
+__global__ void decode_i8_grid_codes(Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows,
+                                     unsigned cols, int8_t *dst, ptrdiff_t dst_stride, float *dst_row_scales,
+                                     bool fused, const uint8_t *tile_row_i8_grid_eligible) {
+    unsigned warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned r0 = lane >> 3, i = lane & 7u;
+    for (unsigned tr = blockIdx.y; tr < total_tr; tr += gridDim.y) {
         if (tile_row_i8_grid_eligible && !tile_row_i8_grid_eligible[tr]) continue;
-        unsigned row = tr * 16 + r;
         TileRowRate rate = tile_row_rate(w, tr);
-        const uint8_t *tile = w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes;
-        const uint32_t *words = reinterpret_cast<const uint32_t *>(tile);
-        unsigned s;
-        if (rate.nc == 32) {
-            uint32_t curr = words[r];
-            unsigned prev_lane = (threadIdx.x & 16) | ((r - 1) & 15);
-            uint32_t prev = __shfl_sync(0xFFFFFFFFu, curr, prev_lane);
-            s = __funnelshift_r(curr, prev, 28 - 4*i) & 0xffff;
-        } else {
-            s = state_at(words, rate.nc, 8*r+i);
+        unsigned n_coarse = rate.nc >> 1;
+        float half_range = rate.fine_bits ? 0.5f * ((1u << rate.fine_bits) - 1u) : 0.0f;
+        for (unsigned tc = blockIdx.x * 4u + warp_id; tc < tpr_valid; tc += gridDim.x * 4u) {
+            if (tc == 0u && i == 0u) {
+                #pragma unroll
+                for (unsigned k = 0; k < 4u; ++k) {
+                    unsigned row = tr * 16u + r0 + 4u * k;
+                    if (row < rows) {
+                        dst_row_scales[row] = mul_ieee(w.scales[row], ftq_internal::FTQ_INT8_DYADIC_SCALE);
+                    }
+                }
+            }
+            const uint32_t *words = reinterpret_cast<const uint32_t *>(
+                w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes);
+            uint32_t w_lane = load_coarse_word_warp(words, n_coarse, lane);
+            FineWarpWords fw = rate.fine_bits ? load_fine_warp(words + n_coarse, rate.fine_bits, lane) : FineWarpWords{};
+            #pragma unroll
+            for (unsigned k = 0; k < 4u; ++k) {
+                unsigned r = r0 + 4u * k;
+                unsigned s = extract_state_warp(w_lane, rate.nc, n_coarse, 8u * r + i);
+                unsigned ca = 0u, cb = 0u;
+                if (rate.fine_bits) unpack_fine_pair_warp(fw, rate.fine_bits, r, i, ca, cb);
+                unsigned row = tr * 16u + r;
+                if (row < rows) {
+                    float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
+                    float a = v.x, b = v.y;
+                    if (rate.fine_bits) {
+                        a = apply_fine_delta(a, rate.fine_delta, float(ca) - half_range, fused);
+                        b = apply_fine_delta(b, rate.fine_delta, float(cb) - half_range, fused);
+                    }
+                    int8_t ca8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(a, 64.0f)))));
+                    int8_t cb8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(b, 64.0f)))));
+                    int8_t *dst_r = dst + ptrdiff_t(row) * dst_stride;
+                    unsigned col0 = tc * 16u + 2u * i;
+                    if (col0 + 1u < cols) {
+                        write_i8x2(dst_r + col0, ca8, cb8);
+                    } else if (col0 < cols) {
+                        dst_r[col0] = ca8;
+                    }
+                }
+            }
         }
-        if (row >= rows) continue;
-        float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
-        float a = v.x, b = v.y;
-        if (rate.fine_bits) {
-            Planes planes = load_planes(words + rate.nc / 2, rate.fine_bits, r);
-            float half_range = 0.5f * ((1u << rate.fine_bits) - 1);
-            a = apply_fine_delta(a, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2*i)) - half_range, fused);
-            b = apply_fine_delta(b, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2*i+1)) - half_range, fused);
-        }
-        unsigned col0 = tc * 16 + i * 2;
-        int8_t *dst_r = dst + ptrdiff_t(row) * dst_stride;
-        if (col0 < cols) {
-            int qa = __float2int_rn(mul_ieee(a, 64.0f));
-            if (row_i8_grid_overflow && (qa < -127 || qa > 127)) row_i8_grid_overflow[row] = 1u;
-            dst_r[col0] = int8_t(max(-127, min(127, qa)));
-        }
-        if (col0 + 1 < cols) {
-            int qb = __float2int_rn(mul_ieee(b, 64.0f));
-            if (row_i8_grid_overflow && (qb < -127 || qb > 127)) row_i8_grid_overflow[row] = 1u;
-            dst_r[col0 + 1] = int8_t(max(-127, min(127, qb)));
-        }
-    }
-}
-__global__ void write_i8_grid_row_scales(const float *stored_row_scales, unsigned rows, float *dst_row_scales,
-                                         const uint8_t *tile_row_i8_grid_eligible) {
-    for (size_t r = size_t(blockIdx.x) * threads + threadIdx.x; r < rows;
-         r += size_t(gridDim.x) * threads) {
-        if (tile_row_i8_grid_eligible && !tile_row_i8_grid_eligible[r >> 4]) continue;
-        dst_row_scales[r] = mul_ieee(stored_row_scales[r], ftq_internal::FTQ_INT8_DYADIC_SCALE);
     }
 }
 
-// Conditional per-row absmax requantization ONLY for rows flagged by decode_i8_grid_codes
-// as exceeding [-127, 127] (re-decodes FTQ payload directly without allocating FP32 scratch).
-__global__ void requantize_i8_overflow_rows_absmax(Weights w, unsigned rows, unsigned cols,
-                                                   int8_t *dst, ptrdiff_t dst_stride, float *dst_row_scales,
-                                                   const uint8_t *row_i8_grid_overflow, bool fused) {
-    unsigned lane = threadIdx.x & 31;
-    unsigned tpr = w.pc / 16;
-    for (size_t r = size_t(blockIdx.x) * 4 + threadIdx.x / 32; r < rows;
-         r += size_t(gridDim.x) * 4) {
-        if (!row_i8_grid_overflow[r]) continue;
-        unsigned tr = unsigned(r >> 4), rr = unsigned(r & 15);
+// 单次启动、零临时分配的行属主 INT8 网格解码内核（8 warps = 256 线程 / CTA）：
+// 第一遍同步记录 16 位溢出掩码及寄存器内 local_mx[4]；无溢出零重读退出，有溢出直接归约 local_mx 并走第二遍重写。
+__global__ void __launch_bounds__(256) decode_i8_grid_row_owned(
+    Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows, unsigned cols,
+    int8_t *dst, ptrdiff_t dst_stride, float *dst_row_scales, bool fused,
+    const uint8_t *tile_row_i8_grid_eligible) {
+    __shared__ unsigned smem_ovf_mask;
+    __shared__ unsigned smem_row_mx_bits[16];
+    __shared__ float smem_row_rscale[16];
+    __shared__ float smem_row_inv[16];
+    unsigned warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned r0 = lane >> 3, i = lane & 7u;
+    for (unsigned tr = blockIdx.x; tr < total_tr; tr += gridDim.x) {
+        if (tile_row_i8_grid_eligible && !tile_row_i8_grid_eligible[tr]) continue;
+        // 避免网格步进到下一个 tile-row 时覆盖上一轮仍在读取的 shared memory。
+        __syncthreads();
         TileRowRate rate = tile_row_rate(w, tr);
-        float rscale = w.scales[r];
-        float half_range = rate.fine_bits ? 0.5f * ((1u << rate.fine_bits) - 1) : 0.0f;
-        float mx = 0.0f;
-        for (unsigned tc = lane; tc < tpr; tc += 32) {
-            unsigned col_base = tc * 16;
-            if (col_base >= cols) break;
-            const uint8_t *tile = w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes;
-            const uint32_t *words = reinterpret_cast<const uint32_t *>(tile);
-            uint32_t curr = (rate.nc == 32) ? words[rr] : 0u;
-            uint32_t prev = (rate.nc == 32) ? words[(rr - 1u) & 15u] : 0u;
-            Planes planes = rate.fine_bits ? load_planes(words + rate.nc / 2, rate.fine_bits, rr) : Planes{};
-            for (unsigned i = 0; i < 8; ++i) {
-                unsigned s = (rate.nc == 32)
-                    ? (__funnelshift_r(curr, prev, 28 - 4 * i) & 0xffffu)
-                    : state_at(words, rate.nc, 8 * rr + i);
-                float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
-                float a = v.x, b = v.y;
-                if (rate.fine_bits) {
-                    a = apply_fine_delta(a, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2 * i)) - half_range, fused);
-                    b = apply_fine_delta(b, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2 * i + 1)) - half_range, fused);
+        unsigned n_coarse = rate.nc >> 1;
+        float half_range = rate.fine_bits ? 0.5f * ((1u << rate.fine_bits) - 1u) : 0.0f;
+        if (threadIdx.x == 0u) smem_ovf_mask = 0u;
+        if (threadIdx.x < 16u) {
+            smem_row_mx_bits[threadIdx.x] = 0u;
+            unsigned row = tr * 16u + threadIdx.x;
+            float rsc = (row < rows) ? w.scales[row] : 0.0f;
+            smem_row_rscale[threadIdx.x] = rsc;
+            if (row < rows) dst_row_scales[row] = mul_ieee(rsc, ftq_internal::FTQ_INT8_DYADIC_SCALE);
+        }
+        __syncthreads();
+
+        unsigned local_ovf = 0u;
+        float local_mx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (unsigned tc = warp_id; tc < tpr_valid; tc += 8u) {
+            const uint32_t *words = reinterpret_cast<const uint32_t *>(
+                w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes);
+            uint32_t w_lane = load_coarse_word_warp(words, n_coarse, lane);
+            FineWarpWords fw = rate.fine_bits ? load_fine_warp(words + n_coarse, rate.fine_bits, lane) : FineWarpWords{};
+            #pragma unroll
+            for (unsigned k = 0; k < 4u; ++k) {
+                unsigned r = r0 + 4u * k;
+                unsigned s = extract_state_warp(w_lane, rate.nc, n_coarse, 8u * r + i);
+                unsigned ca = 0u, cb = 0u;
+                if (rate.fine_bits) unpack_fine_pair_warp(fw, rate.fine_bits, r, i, ca, cb);
+                unsigned row = tr * 16u + r;
+                if (row < rows) {
+                    float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
+                    float a = v.x, b = v.y;
+                    if (rate.fine_bits) {
+                        a = apply_fine_delta(a, rate.fine_delta, float(ca) - half_range, fused);
+                        b = apply_fine_delta(b, rate.fine_delta, float(cb) - half_range, fused);
+                    }
+                    float rscale = smem_row_rscale[r];
+                    int qa = __float2int_rn(mul_ieee(a, 64.0f));
+                    int qb = __float2int_rn(mul_ieee(b, 64.0f));
+                    unsigned col0 = tc * 16u + 2u * i;
+                    if (col0 < cols) {
+                        if (qa < -127 || qa > 127) local_ovf |= (1u << r);
+                        local_mx[k] = fmaxf(local_mx[k], fabsf(mul_ieee(a, rscale)));
+                    }
+                    if (col0 + 1u < cols) {
+                        if (qb < -127 || qb > 127) local_ovf |= (1u << r);
+                        local_mx[k] = fmaxf(local_mx[k], fabsf(mul_ieee(b, rscale)));
+                    }
+                    int8_t ca8 = int8_t(max(-127, min(127, qa)));
+                    int8_t cb8 = int8_t(max(-127, min(127, qb)));
+                    int8_t *dst_r = dst + ptrdiff_t(row) * dst_stride;
+                    if (col0 + 1u < cols) {
+                        write_i8x2(dst_r + col0, ca8, cb8);
+                    } else if (col0 < cols) {
+                        dst_r[col0] = ca8;
+                    }
                 }
-                unsigned col0 = col_base + 2 * i;
-                if (col0 < cols) mx = fmaxf(mx, fabsf(mul_ieee(a, rscale)));
-                if (col0 + 1 < cols) mx = fmaxf(mx, fabsf(mul_ieee(b, rscale)));
             }
         }
         #pragma unroll
-        for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, d));
-        float scale = __fdiv_rn(mx, 127.0f);
-        float inv = scale > 0.0f ? __fdiv_rn(127.0f, mx) : 0.0f;
-        if (!lane) dst_row_scales[r] = scale;
-        int8_t *dst_r = dst + ptrdiff_t(r) * dst_stride;
-        for (unsigned tc = lane; tc < tpr; tc += 32) {
-            unsigned col_base = tc * 16;
-            if (col_base >= cols) break;
-            const uint8_t *tile = w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes;
-            const uint32_t *words = reinterpret_cast<const uint32_t *>(tile);
-            uint32_t curr = (rate.nc == 32) ? words[rr] : 0u;
-            uint32_t prev = (rate.nc == 32) ? words[(rr - 1u) & 15u] : 0u;
-            Planes planes = rate.fine_bits ? load_planes(words + rate.nc / 2, rate.fine_bits, rr) : Planes{};
-            for (unsigned i = 0; i < 8; ++i) {
-                unsigned s = (rate.nc == 32)
-                    ? (__funnelshift_r(curr, prev, 28 - 4 * i) & 0xffffu)
-                    : state_at(words, rate.nc, 8 * rr + i);
-                float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
-                float a = v.x, b = v.y;
-                if (rate.fine_bits) {
-                    a = apply_fine_delta(a, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2 * i)) - half_range, fused);
-                    b = apply_fine_delta(b, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2 * i + 1)) - half_range, fused);
-                }
-                unsigned col0 = col_base + 2 * i;
-                if (col0 < cols) {
+        for (int d = 16; d; d >>= 1) local_ovf |= __shfl_xor_sync(full, local_ovf, d);
+        if (lane == 0u && local_ovf) atomicOr(&smem_ovf_mask, local_ovf);
+        __syncthreads();
+
+        unsigned ovf_mask = smem_ovf_mask;
+        if (ovf_mask == 0u) continue;
+
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float mx = local_mx[k];
+            #pragma unroll
+            for (int d = 4; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, d));
+            unsigned r = r0 + 4u * k;
+            if (i == 0u && ((ovf_mask >> r) & 1u)) atomicMax(&smem_row_mx_bits[r], __float_as_uint(mx));
+        }
+        __syncthreads();
+
+        if (threadIdx.x < 16u) {
+            unsigned r = threadIdx.x;
+            if ((ovf_mask >> r) & 1u) {
+                unsigned row = tr * 16u + r;
+                float mx = __uint_as_float(smem_row_mx_bits[r]);
+                float scale = __fdiv_rn(mx, 127.0f);
+                float inv = (scale > 0.0f) ? __fdiv_rn(127.0f, mx) : 0.0f;
+                smem_row_inv[r] = inv;
+                if (row < rows) dst_row_scales[row] = scale;
+            }
+        }
+        __syncthreads();
+
+        for (unsigned tc = warp_id; tc < tpr_valid; tc += 8u) {
+            const uint32_t *words = reinterpret_cast<const uint32_t *>(
+                w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes);
+            uint32_t w_lane = load_coarse_word_warp(words, n_coarse, lane);
+            FineWarpWords fw = rate.fine_bits ? load_fine_warp(words + n_coarse, rate.fine_bits, lane) : FineWarpWords{};
+            #pragma unroll
+            for (unsigned k = 0; k < 4u; ++k) {
+                unsigned r = r0 + 4u * k;
+                unsigned s = extract_state_warp(w_lane, rate.nc, n_coarse, 8u * r + i);
+                unsigned ca = 0u, cb = 0u;
+                if (rate.fine_bits) unpack_fine_pair_warp(fw, rate.fine_bits, r, i, ca, cb);
+                unsigned row = tr * 16u + r;
+                if (((ovf_mask >> r) & 1u) && row < rows) {
+                    float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
+                    float a = v.x, b = v.y;
+                    if (rate.fine_bits) {
+                        a = apply_fine_delta(a, rate.fine_delta, float(ca) - half_range, fused);
+                        b = apply_fine_delta(b, rate.fine_delta, float(cb) - half_range, fused);
+                    }
+                    float rscale = smem_row_rscale[r];
+                    float inv = smem_row_inv[r];
                     int qa = __float2int_rn(mul_ieee(mul_ieee(a, rscale), inv));
-                    dst_r[col0] = int8_t(max(-127, min(127, qa)));
-                }
-                if (col0 + 1 < cols) {
                     int qb = __float2int_rn(mul_ieee(mul_ieee(b, rscale), inv));
-                    dst_r[col0 + 1] = int8_t(max(-127, min(127, qb)));
+                    int8_t ca8 = int8_t(max(-127, min(127, qa)));
+                    int8_t cb8 = int8_t(max(-127, min(127, qb)));
+                    int8_t *dst_r = dst + ptrdiff_t(row) * dst_stride;
+                    unsigned col0 = tc * 16u + 2u * i;
+                    if (col0 + 1u < cols) {
+                        write_i8x2(dst_r + col0, ca8, cb8);
+                    } else if (col0 < cols) {
+                        dst_r[col0] = ca8;
+                    }
                 }
             }
         }
     }
 }
 
-// Direct stored-domain decode to FP16 [rows, cols] with caller row stride.
-__global__ void decode_f16_stored(Weights w, size_t tiles, unsigned rows, unsigned cols,
-                                  uint16_t *dst, ptrdiff_t dst_stride_elems, bool fused) {
-    unsigned r = threadIdx.x & 15, i = threadIdx.x >> 4;
-    for (size_t t = blockIdx.x; t < tiles; t += gridDim.x) {
-        unsigned tr = unsigned(t / (w.pc / 16)), tc = unsigned(t % (w.pc / 16));
-        unsigned row = tr * 16 + r;
+// 零分配、单次启动的行属主 off-grid/absmax INT8 反量化内核（用于 i8_grid_none_eligible 与混合模式非网格行）：
+// 省去整矩阵 FP32 tmp 临时缓冲与 cudaMallocAsync/cudaFreeAsync，保证逐位等价的 IEEE absmax 归约。
+__global__ void __launch_bounds__(256) decode_i8_absmax_row_owned(
+    Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows, unsigned cols,
+    int8_t *dst, ptrdiff_t dst_stride, float *dst_row_scales, bool fused,
+    const uint8_t *skip_tile_rows) {
+    __shared__ unsigned smem_row_mx_bits[16];
+    __shared__ float smem_row_rscale[16];
+    __shared__ float smem_row_inv[16];
+    unsigned warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned r0 = lane >> 3, i = lane & 7u;
+    for (unsigned tr = blockIdx.x; tr < total_tr; tr += gridDim.x) {
+        if (skip_tile_rows && skip_tile_rows[tr]) continue;
+        __syncthreads();
         TileRowRate rate = tile_row_rate(w, tr);
-        const uint8_t *tile = w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes;
-        const uint32_t *words = reinterpret_cast<const uint32_t *>(tile);
-        unsigned s;
-        if (rate.nc == 32) {
-            uint32_t curr = words[r];
-            unsigned prev_lane = (threadIdx.x & 16) | ((r - 1) & 15);
-            uint32_t prev = __shfl_sync(0xFFFFFFFFu, curr, prev_lane);
-            s = __funnelshift_r(curr, prev, 28 - 4*i) & 0xffff;
-        } else {
-            s = state_at(words, rate.nc, 8*r+i);
+        unsigned n_coarse = rate.nc >> 1;
+        float half_range = rate.fine_bits ? 0.5f * ((1u << rate.fine_bits) - 1u) : 0.0f;
+        if (threadIdx.x < 16u) {
+            smem_row_mx_bits[threadIdx.x] = 0u;
+            unsigned row = tr * 16u + threadIdx.x;
+            smem_row_rscale[threadIdx.x] = (row < rows) ? w.scales[row] : 0.0f;
         }
-        if (row >= rows) continue;
-        float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
-        float a = v.x, b = v.y;
-        if (rate.fine_bits) {
-            Planes planes = load_planes(words + rate.nc / 2, rate.fine_bits, r);
-            float half_range = 0.5f * ((1u << rate.fine_bits) - 1);
-            a = apply_fine_delta(a, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2*i)) - half_range, fused);
-            b = apply_fine_delta(b, rate.fine_delta, float(fine_code(planes, rate.fine_bits, 2*i+1)) - half_range, fused);
+        __syncthreads();
+
+        float local_mx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (unsigned tc = warp_id; tc < tpr_valid; tc += 8u) {
+            const uint32_t *words = reinterpret_cast<const uint32_t *>(
+                w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes);
+            uint32_t w_lane = load_coarse_word_warp(words, n_coarse, lane);
+            FineWarpWords fw = rate.fine_bits ? load_fine_warp(words + n_coarse, rate.fine_bits, lane) : FineWarpWords{};
+            #pragma unroll
+            for (unsigned k = 0; k < 4u; ++k) {
+                unsigned r = r0 + 4u * k;
+                unsigned s = extract_state_warp(w_lane, rate.nc, n_coarse, 8u * r + i);
+                unsigned ca = 0u, cb = 0u;
+                if (rate.fine_bits) unpack_fine_pair_warp(fw, rate.fine_bits, r, i, ca, cb);
+                unsigned row = tr * 16u + r;
+                if (row < rows) {
+                    float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
+                    float a = v.x, b = v.y;
+                    if (rate.fine_bits) {
+                        a = apply_fine_delta(a, rate.fine_delta, float(ca) - half_range, fused);
+                        b = apply_fine_delta(b, rate.fine_delta, float(cb) - half_range, fused);
+                    }
+                    float rscale = smem_row_rscale[r];
+                    unsigned col0 = tc * 16u + 2u * i;
+                    if (col0 < cols) local_mx[k] = fmaxf(local_mx[k], fabsf(mul_ieee(a, rscale)));
+                    if (col0 + 1u < cols) local_mx[k] = fmaxf(local_mx[k], fabsf(mul_ieee(b, rscale)));
+                }
+            }
         }
-        float sc = w.scales[row];
-        unsigned col0 = tc * 16 + i * 2;
-        uint16_t *dst_r = dst + ptrdiff_t(row) * dst_stride_elems;
-        if (col0 < cols)     write_value(dst_r + col0,     mul_ieee(a, sc));
-        if (col0 + 1 < cols) write_value(dst_r + col0 + 1, mul_ieee(b, sc));
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float mx = local_mx[k];
+            #pragma unroll
+            for (int d = 4; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, d));
+            unsigned r = r0 + 4u * k;
+            if (i == 0u && (tr * 16u + r) < rows) atomicMax(&smem_row_mx_bits[r], __float_as_uint(mx));
+        }
+        __syncthreads();
+
+        if (threadIdx.x < 16u) {
+            unsigned r = threadIdx.x;
+            unsigned row = tr * 16u + r;
+            if (row < rows) {
+                float mx = __uint_as_float(smem_row_mx_bits[r]);
+                float scale = __fdiv_rn(mx, 127.0f);
+                float inv = (scale > 0.0f) ? __fdiv_rn(127.0f, mx) : 0.0f;
+                smem_row_inv[r] = inv;
+                dst_row_scales[row] = scale;
+            }
+        }
+        __syncthreads();
+
+        for (unsigned tc = warp_id; tc < tpr_valid; tc += 8u) {
+            const uint32_t *words = reinterpret_cast<const uint32_t *>(
+                w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes);
+            uint32_t w_lane = load_coarse_word_warp(words, n_coarse, lane);
+            FineWarpWords fw = rate.fine_bits ? load_fine_warp(words + n_coarse, rate.fine_bits, lane) : FineWarpWords{};
+            #pragma unroll
+            for (unsigned k = 0; k < 4u; ++k) {
+                unsigned r = r0 + 4u * k;
+                unsigned s = extract_state_warp(w_lane, rate.nc, n_coarse, 8u * r + i);
+                unsigned ca = 0u, cb = 0u;
+                if (rate.fine_bits) unpack_fine_pair_warp(fw, rate.fine_bits, r, i, ca, cb);
+                unsigned row = tr * 16u + r;
+                if (row < rows) {
+                    float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
+                    float a = v.x, b = v.y;
+                    if (rate.fine_bits) {
+                        a = apply_fine_delta(a, rate.fine_delta, float(ca) - half_range, fused);
+                        b = apply_fine_delta(b, rate.fine_delta, float(cb) - half_range, fused);
+                    }
+                    float rscale = smem_row_rscale[r];
+                    float inv = smem_row_inv[r];
+                    int qa = __float2int_rn(mul_ieee(mul_ieee(a, rscale), inv));
+                    int qb = __float2int_rn(mul_ieee(mul_ieee(b, rscale), inv));
+                    int8_t ca8 = int8_t(max(-127, min(127, qa)));
+                    int8_t cb8 = int8_t(max(-127, min(127, qb)));
+                    int8_t *dst_r = dst + ptrdiff_t(row) * dst_stride;
+                    unsigned col0 = tc * 16u + 2u * i;
+                    if (col0 + 1u < cols) {
+                        write_i8x2(dst_r + col0, ca8, cb8);
+                    } else if (col0 < cols) {
+                        dst_r[col0] = ca8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 直接存储域解码至 FP16 [rows, cols]：1 warp / tile 合并访存 + 2D 无除法网格 + write_f16x2 向量写回。
+__global__ void decode_f16_stored(Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows,
+                                  unsigned cols, uint16_t *dst, ptrdiff_t dst_stride_elems, bool fused) {
+    unsigned warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned r0 = lane >> 3, i = lane & 7u;
+    for (unsigned tr = blockIdx.y; tr < total_tr; tr += gridDim.y) {
+        TileRowRate rate = tile_row_rate(w, tr);
+        unsigned n_coarse = rate.nc >> 1;
+        float half_range = rate.fine_bits ? 0.5f * ((1u << rate.fine_bits) - 1u) : 0.0f;
+        for (unsigned tc = blockIdx.x * 4u + warp_id; tc < tpr_valid; tc += gridDim.x * 4u) {
+            const uint32_t *words = reinterpret_cast<const uint32_t *>(
+                w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes);
+            uint32_t w_lane = load_coarse_word_warp(words, n_coarse, lane);
+            FineWarpWords fw = rate.fine_bits ? load_fine_warp(words + n_coarse, rate.fine_bits, lane) : FineWarpWords{};
+            #pragma unroll
+            for (unsigned k = 0; k < 4u; ++k) {
+                unsigned r = r0 + 4u * k;
+                unsigned s = extract_state_warp(w_lane, rate.nc, n_coarse, 8u * r + i);
+                unsigned ca = 0u, cb = 0u;
+                if (rate.fine_bits) unpack_fine_pair_warp(fw, rate.fine_bits, r, i, ca, cb);
+                unsigned row = tr * 16u + r;
+                if (row < rows) {
+                    float2 v = emit(w.precise, s, w.lut_shift, w.lut_mask);
+                    float a = v.x, b = v.y;
+                    if (rate.fine_bits) {
+                        a = apply_fine_delta(a, rate.fine_delta, float(ca) - half_range, fused);
+                        b = apply_fine_delta(b, rate.fine_delta, float(cb) - half_range, fused);
+                    }
+                    float sc = w.scales[row];
+                    float va = mul_ieee(a, sc);
+                    float vb = mul_ieee(b, sc);
+                    unsigned col0 = tc * 16u + 2u * i;
+                    uint16_t *dst_r = dst + ptrdiff_t(row) * dst_stride_elems;
+                    if (col0 + 1u < cols) {
+                        write_f16x2(dst_r + col0, va, vb);
+                    } else if (col0 < cols) {
+                        write_value(dst_r + col0, va);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -677,6 +987,7 @@ struct ftq_cuda_tensor {
     size_t packed_payload_bytes, readable_payload_bytes, payload_storage_bytes;
     size_t tile_row_pitch_bytes, tile_row_width_bytes;
     uint8_t i8_grid_mode; /* i8_grid_none_eligible / i8_grid_all_eligible / i8_grid_mixed */
+    bool may_have_i8_grid_overflow;
     TileRowRate fixed{};
     Buffer<TileRowRate> rates;
     Buffer<uint8_t> tile_row_i8_grid_eligible;
@@ -732,20 +1043,35 @@ ftq_status launch_gemv(Weights v, unsigned pr, const X *x, unsigned nx,
                        Y *y, unsigned ny, cudaStream_t stream) {
     // Two half-warps share a full-mask shuffle. Odd tile counts, partial
     // activations and unaligned device pointers use the guarded kernel.
-    if (v.rates || v.fixed.nc != 32 || nx != v.pc || v.pc % 32 ||
-        (reinterpret_cast<uintptr_t>(x) & 15)) {
-        gemv<-1, 0><<<pr / 16, gemv_threads, 0, stream>>>(v, x, nx, y, ny);
-    } else {
-        #define GEMV_CASE(F) case F: \
-            if (v.lut_mask == 511) gemv<F, 9><<<pr / 16, gemv_threads, 0, stream>>>(v,x,nx,y,ny); \
-            else gemv<F, 10><<<pr / 16, gemv_threads, 0, stream>>>(v,x,nx,y,ny); \
+    const bool full_aligned = !v.rates && nx == v.pc && (v.pc % 32 == 0) &&
+                              ((reinterpret_cast<uintptr_t>(x) & 15) == 0);
+    if (!full_aligned) {
+        gemv<0, -1, 0, false><<<pr / 16, gemv_threads, 0, stream>>>(v, x, nx, y, ny);
+    } else if (v.fixed.nc == 32) {
+        #define GEMV_CASE_32(F) case F: \
+            if (v.lut_mask == 511) gemv<32, F, 9, true><<<pr / 16, gemv_threads, 0, stream>>>(v, x, nx, y, ny); \
+            else gemv<32, F, 10, true><<<pr / 16, gemv_threads, 0, stream>>>(v, x, nx, y, ny); \
             break
         switch (v.fixed.fine_bits) {
-            GEMV_CASE(0); GEMV_CASE(1); GEMV_CASE(2); GEMV_CASE(3);
-            GEMV_CASE(4); GEMV_CASE(5); GEMV_CASE(6);
+            GEMV_CASE_32(0); GEMV_CASE_32(1); GEMV_CASE_32(2); GEMV_CASE_32(3);
+            GEMV_CASE_32(4); GEMV_CASE_32(5); GEMV_CASE_32(6);
             default: return FTQ_E_UNSUPPORTED;
         }
-        #undef GEMV_CASE
+        #undef GEMV_CASE_32
+    } else if (v.fixed.nc == 40) {
+        #define GEMV_CASE_40(F) case F: \
+            gemv<40, F, 0, true><<<pr / 16, gemv_threads, 0, stream>>>(v, x, nx, y, ny); \
+            break
+        switch (v.fixed.fine_bits) {
+            GEMV_CASE_40(0); GEMV_CASE_40(1); GEMV_CASE_40(2);
+            GEMV_CASE_40(3); GEMV_CASE_40(4); GEMV_CASE_40(5);
+            default: gemv<0, -1, 0, true><<<pr / 16, gemv_threads, 0, stream>>>(v, x, nx, y, ny); break;
+        }
+        #undef GEMV_CASE_40
+    } else if (v.fixed.fine_bits == 0) {
+        gemv<0, 0, 0, true><<<pr / 16, gemv_threads, 0, stream>>>(v, x, nx, y, ny);
+    } else {
+        gemv<0, -1, 0, true><<<pr / 16, gemv_threads, 0, stream>>>(v, x, nx, y, ny);
     }
     return status(cudaGetLastError());
 }
@@ -783,7 +1109,9 @@ static bool probe_cpu_decode_uses_fma() {
 ftq_status decode_stored_matrix_f32(const ftq_cuda_tensor &w, Buffer<float> &m) {
     size_t count = size_t(w.pr) * w.pc;
     FTQ_RETURN_IF_ERROR(m.alloc(count));
-    decode_f32_stored<<<grid(count / 256), threads>>>(w.view(), count / 256, m.p, probe_cpu_decode_uses_fma());
+    unsigned total_tr = w.pr / 16u, tpr = w.pc / 16u;
+    decode_f32_stored<<<grid2d_tiles(tpr, total_tr), threads>>>(
+        w.view(), total_tr, tpr, m.p, probe_cpu_decode_uses_fma());
     return status(cudaGetLastError());
 }
 } // namespace
@@ -821,6 +1149,9 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     w->pc = ftq_internal::padded_cols_for(t->fmt);
     if (!w->pr || !w->pc) return FTQ_E_BAD_SHAPE;
     unsigned nr = w->pr / 16;
+    const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
+        t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut);
+    w->may_have_i8_grid_overflow = false;
     if (t->fmt.flags & FTQ_F_VAR_RATE) {
         std::unique_ptr<TileRowRate[]> rows(new(std::nothrow) TileRowRate[nr]);
         std::unique_ptr<uint8_t[]> host_tile_row_i8_grid_eligible(new(std::nothrow) uint8_t[nr]);
@@ -829,8 +1160,10 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
         for (unsigned r = 0; r < nr; ++r) {
             const auto &m = t->row_meta[r];
             FTQ_RETURN_IF_ERROR(make_tile_row_rate(m.rate_q3, m.fine_delta, m.byte_offset, rows[r]));
-            host_tile_row_i8_grid_eligible[r] = ftq_internal::is_tile_row_i8_grid_eligible(
-                t->fmt.lut_kind, (uint8_t)rows[r].fine_bits, rows[r].fine_delta) ? 1u : 0u;
+            auto cls = ftq_internal::classify_tile_row_i8_grid(
+                t->fmt.lut_kind, (uint8_t)rows[r].fine_bits, rows[r].fine_delta, max_lut_abs_i8);
+            host_tile_row_i8_grid_eligible[r] = (cls != ftq_internal::I8GridClass::off_grid) ? 1u : 0u;
+            if (cls == ftq_internal::I8GridClass::grid_may_overflow) w->may_have_i8_grid_overflow = true;
             num_eligible_tile_rows += host_tile_row_i8_grid_eligible[r];
         }
         w->i8_grid_mode = (num_eligible_tile_rows == nr) ? i8_grid_all_eligible
@@ -842,9 +1175,10 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
         FTQ_RETURN_IF_ERROR(w->rates.upload(rows.get(), nr));
     } else {
         FTQ_RETURN_IF_ERROR(make_tile_row_rate(t->fmt.rate_q3, t->fmt.fine_delta, 0, w->fixed));
-        w->i8_grid_mode = ftq_internal::is_tile_row_i8_grid_eligible(
-            t->fmt.lut_kind, (uint8_t)w->fixed.fine_bits, w->fixed.fine_delta)
-            ? i8_grid_all_eligible : i8_grid_none_eligible;
+        auto cls = ftq_internal::classify_tile_row_i8_grid(
+            t->fmt.lut_kind, (uint8_t)w->fixed.fine_bits, w->fixed.fine_delta, max_lut_abs_i8);
+        w->i8_grid_mode = (cls != ftq_internal::I8GridClass::off_grid) ? i8_grid_all_eligible : i8_grid_none_eligible;
+        w->may_have_i8_grid_overflow = (cls == ftq_internal::I8GridClass::grid_may_overflow);
         w->packed_payload_bytes = size_t(nr) * (w->pc / 16) * w->fixed.tile_bytes;
     }
     w->readable_payload_bytes = w->packed_payload_bytes;
@@ -920,14 +1254,16 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     const uint64_t need_scales = uint64_t(w->pr) * (fmt->scale_kind == FTQ_SCALE_FP32 ? 4u : 2u);
     if (sp->scales_bytes != need_scales) return FTQ_E_CORRUPT;
 
+    std::unique_ptr<TileRowRate[]> h_var_rows;
+    w->may_have_i8_grid_overflow = false;
     if (fmt->flags & FTQ_F_VAR_RATE) {
         if (sp->tile_row_pitch_bytes != 0u) return FTQ_E_INVALID_ARG;
         uint64_t need_rm = uint64_t(nr) * sizeof(ftq_row_meta);
         if (!sp->d_row_meta || sp->row_meta_bytes != need_rm) return FTQ_E_CORRUPT;
         std::unique_ptr<ftq_row_meta[]> h_rm(new(std::nothrow) ftq_row_meta[nr]);
-        std::unique_ptr<TileRowRate[]> rows(new(std::nothrow) TileRowRate[nr]);
+        h_var_rows.reset(new(std::nothrow) TileRowRate[nr]);
         std::unique_ptr<uint8_t[]> host_tile_row_i8_grid_eligible(new(std::nothrow) uint8_t[nr]);
-        if (!h_rm || !rows || !host_tile_row_i8_grid_eligible) return FTQ_E_OUT_OF_MEMORY;
+        if (!h_rm || !h_var_rows || !host_tile_row_i8_grid_eligible) return FTQ_E_OUT_OF_MEMORY;
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_rm.get(), sp->d_row_meta, size_t(need_rm), cudaMemcpyDeviceToHost));
         uint64_t expect_off = 0;
         unsigned num_eligible_tile_rows = 0;
@@ -936,11 +1272,11 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
             if (m.reserved[0] || m.reserved[1] || !std::isfinite(m.fine_delta) || m.fine_delta < 0.0f)
                 return FTQ_E_CORRUPT;
             if (m.byte_offset != expect_off) return FTQ_E_CORRUPT;
-            FTQ_RETURN_IF_ERROR(make_tile_row_rate(m.rate_q3, m.fine_delta, m.byte_offset, rows[r]));
+            FTQ_RETURN_IF_ERROR(make_tile_row_rate(m.rate_q3, m.fine_delta, m.byte_offset, h_var_rows[r]));
             host_tile_row_i8_grid_eligible[r] = ftq_internal::is_tile_row_i8_grid_eligible(
-                fmt->lut_kind, (uint8_t)rows[r].fine_bits, rows[r].fine_delta) ? 1u : 0u;
+                fmt->lut_kind, (uint8_t)h_var_rows[r].fine_bits, h_var_rows[r].fine_delta) ? 1u : 0u;
             num_eligible_tile_rows += host_tile_row_i8_grid_eligible[r];
-            uint64_t row_b = uint64_t(w->pc / 16) * rows[r].tile_bytes;
+            uint64_t row_b = uint64_t(w->pc / 16) * h_var_rows[r].tile_bytes;
             if (row_b > UINT64_MAX - expect_off) return FTQ_E_BAD_SHAPE;
             expect_off += row_b;
         }
@@ -953,7 +1289,7 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
         w->packed_payload_bytes = size_t(expect_off);
         w->readable_payload_bytes = w->packed_payload_bytes;
         w->payload_storage_bytes = w->packed_payload_bytes;
-        FTQ_RETURN_IF_ERROR(w->rates.upload(rows.get(), nr));
+        FTQ_RETURN_IF_ERROR(w->rates.upload(h_var_rows.get(), nr));
     } else {
         FTQ_RETURN_IF_ERROR(make_tile_row_rate(fmt->rate_q3, fmt->fine_delta, 0, w->fixed));
         w->i8_grid_mode = ftq_internal::is_tile_row_i8_grid_eligible(
@@ -1030,6 +1366,24 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     FTQ_RETURN_IF_ERROR(w->lut_h2.upload(lut_h2, entries));
     w->lut_shift = precise.shift;
     w->lut_mask = precise.mask;
+    if (w->i8_grid_mode != i8_grid_none_eligible) {
+        const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
+            fmt->lut_kind, fmt->lut_id, fmt->lut_version, h_lut_ptr);
+        if (h_var_rows) {
+            for (unsigned r = 0; r < nr; ++r) {
+                if (ftq_internal::classify_tile_row_i8_grid(
+                        fmt->lut_kind, (uint8_t)h_var_rows[r].fine_bits, h_var_rows[r].fine_delta, max_lut_abs_i8) ==
+                    ftq_internal::I8GridClass::grid_may_overflow) {
+                    w->may_have_i8_grid_overflow = true;
+                    break;
+                }
+            }
+        } else {
+            w->may_have_i8_grid_overflow = (ftq_internal::classify_tile_row_i8_grid(
+                fmt->lut_kind, (uint8_t)w->fixed.fine_bits, w->fixed.fine_delta, max_lut_abs_i8) ==
+                ftq_internal::I8GridClass::grid_may_overflow);
+        }
+    }
 
     /* Borrow signs_in / signs_out directly on device (zero copy). */
     if (fmt->flags & FTQ_F_ROT_IN_128) {
@@ -1220,56 +1574,26 @@ ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
 
     const uint8_t *tile_row_i8_grid_eligible =
         (w->i8_grid_mode == i8_grid_mixed) ? w->tile_row_i8_grid_eligible.p : nullptr;
+    const unsigned tpr_valid = (cols + 15u) / 16u;
+    const unsigned total_tr = w->pr / 16u;
+    const bool fused = probe_cpu_decode_uses_fma();
     if (w->i8_grid_mode == i8_grid_all_eligible || w->i8_grid_mode == i8_grid_mixed) {
-        const bool may_have_i8_grid_overflow = (w->rates.p != nullptr) || (w->fixed.fine_bits > 0u);
-        uint8_t *d_row_i8_grid_overflow = nullptr;
-        if (may_have_i8_grid_overflow) {
-            FTQ_CUDA_RETURN_IF_ERROR(cudaMallocAsync(
-                reinterpret_cast<void **>(&d_row_i8_grid_overflow), size_t(rows), stream));
+        if (w->may_have_i8_grid_overflow) {
+            decode_i8_grid_row_owned<<<grid(total_tr), row_owned_threads, 0, stream>>>(
+                w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
+                d_row_scales, fused, tile_row_i8_grid_eligible);
+        } else {
+            decode_i8_grid_codes<<<grid2d_tiles(tpr_valid, total_tr), threads, 0, stream>>>(
+                w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
+                d_row_scales, fused, tile_row_i8_grid_eligible);
         }
-        auto enqueue_i8_grid_path = [&]() -> ftq_status {
-            if (d_row_i8_grid_overflow) {
-                FTQ_CUDA_RETURN_IF_ERROR(cudaMemsetAsync(d_row_i8_grid_overflow, 0, size_t(rows), stream));
-            }
-            size_t tiles = size_t(w->pr / 16) * (w->pc / 16);
-            decode_i8_grid_codes<<<grid(tiles), threads, 0, stream>>>(
-                w->view(), tiles, rows, cols, d_q8, dst_row_stride_bytes,
-                probe_cpu_decode_uses_fma(), tile_row_i8_grid_eligible, d_row_i8_grid_overflow);
-            FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-            write_i8_grid_row_scales<<<grid((size_t(rows) + threads - 1) / threads), threads, 0, stream>>>(
-                w->scales_ptr, rows, d_row_scales, tile_row_i8_grid_eligible);
-            FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-            if (d_row_i8_grid_overflow) {
-                requantize_i8_overflow_rows_absmax<<<grid((size_t(rows) + 3) / 4), threads, 0, stream>>>(
-                    w->view(), rows, cols, d_q8, dst_row_stride_bytes, d_row_scales,
-                    d_row_i8_grid_overflow, probe_cpu_decode_uses_fma());
-                FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-            }
-            return FTQ_OK;
-        };
-        ftq_status ex_res = enqueue_i8_grid_path();
-        ftq_status ex_cl = d_row_i8_grid_overflow ? status(cudaFreeAsync(d_row_i8_grid_overflow, stream)) : FTQ_OK;
-        if (ex_res != FTQ_OK) return ex_res;
-        if (ex_cl != FTQ_OK) return ex_cl;
+        FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         if (w->i8_grid_mode == i8_grid_all_eligible) return FTQ_OK;
     }
-    float *tmp = nullptr;
-    size_t count = 0, tmp_bytes = 0;
-    if (!ftq_internal::safe_mul_size(size_t(w->pr), size_t(w->pc), &count) ||
-        !ftq_internal::safe_mul_size(count, sizeof(float), &tmp_bytes))
-        return FTQ_E_BAD_SHAPE;
-    FTQ_CUDA_RETURN_IF_ERROR(cudaMallocAsync(reinterpret_cast<void **>(&tmp), tmp_bytes, stream));
-    auto enqueue = [&]() -> ftq_status {
-        decode_f32_stored<<<grid(count / 256), threads, 0, stream>>>(
-            w->view(), count / 256, tmp, probe_cpu_decode_uses_fma());
-        FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-        quantize_f32_rows_absmax_i8<<<grid((size_t(rows) + 3) / 4), threads, 0, stream>>>(
-            tmp, w->pc, cols, rows, d_q8, dst_row_stride_bytes, d_row_scales, tile_row_i8_grid_eligible);
-        return status(cudaGetLastError());
-    };
-    ftq_status res = enqueue();
-    ftq_status cl = status(cudaFreeAsync(tmp, stream));
-    return res == FTQ_OK ? cl : res;
+    decode_i8_absmax_row_owned<<<grid(total_tr), row_owned_threads, 0, stream>>>(
+        w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
+        d_row_scales, fused, tile_row_i8_grid_eligible);
+    return status(cudaGetLastError());
 }
 
 ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
@@ -1287,11 +1611,14 @@ ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
     FTQ_RETURN_IF_ERROR(ftq_internal::validate_row_stride_bytes(dst_row_stride_bytes, sizeof(uint16_t), cols, rows));
     const ptrdiff_t stride_elems = dst_row_stride_bytes / (ptrdiff_t)sizeof(uint16_t);
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    const unsigned total_tr = w->pr / 16u;
+    const unsigned tpr = w->pc / 16u;
+    const bool fused = probe_cpu_decode_uses_fma();
 
     if (keep_rot || (!w->signs_in_ptr && !w->signs_out_ptr)) {
-        size_t tiles = size_t(w->pr / 16) * (w->pc / 16);
-        decode_f16_stored<<<grid(tiles), threads, 0, stream>>>(
-            w->view(), tiles, rows, cols, d_f16, stride_elems, probe_cpu_decode_uses_fma());
+        const unsigned tpr_valid = (cols + 15u) / 16u;
+        decode_f16_stored<<<grid2d_tiles(tpr_valid, total_tr), threads, 0, stream>>>(
+            w->view(), total_tr, tpr_valid, rows, cols, d_f16, stride_elems, fused);
         return status(cudaGetLastError());
     }
     float *tmp = nullptr;
@@ -1301,8 +1628,8 @@ ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
         return FTQ_E_BAD_SHAPE;
     FTQ_CUDA_RETURN_IF_ERROR(cudaMallocAsync(reinterpret_cast<void **>(&tmp), tmp_bytes, stream));
     auto enqueue = [&]() -> ftq_status {
-        decode_f32_stored<<<grid(count / 256), threads, 0, stream>>>(
-            w->view(), count / 256, tmp, probe_cpu_decode_uses_fma());
+        decode_f32_stored<<<grid2d_tiles(tpr, total_tr), threads, 0, stream>>>(
+            w->view(), total_tr, tpr, tmp, fused);
         FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         size_t blocks = count / 128;
         if (w->signs_in_ptr)
@@ -1316,12 +1643,6 @@ ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
     ftq_status res = enqueue();
     ftq_status cl = status(cudaFreeAsync(tmp, stream));
     return res == FTQ_OK ? cl : res;
-}
-
-ftq_status ftq_cuda_dequant_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                       uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
-                                       uint32_t decode_flags, void *cuda_stream) {
-    return ftq_cuda_decode_f16_device(ctx, w, d_f16, dst_row_stride_bytes, decode_flags, cuda_stream);
 }
 
 ftq_status ftq_cuda_dequant_i8(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
