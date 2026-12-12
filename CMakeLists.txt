@@ -186,15 +186,26 @@ if(FTQ_ENABLE_METAL AND APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/
 endif()
 
 # Optional NVIDIA CUDA Backend
-if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda.cu")
+set(FTQ_CUDA_SOURCES
+    src/cuda/ftq_cuda_context.cu
+    src/cuda/ftq_cuda_fwht.cu
+    src/cuda/ftq_cuda_gemm.cu
+    src/cuda/ftq_cuda_decode.cu
+    src/cuda/ftq_cuda_moe_table.cu
+    src/cuda/ftq_cuda_moe_gemm.cu
+)
+if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_context.cu")
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES "80;86;89;120")
     endif()
     enable_language(CUDA)
-    add_library(ftq_cuda SHARED src/cuda/ftq_cuda.cu)
+    add_library(ftq_cuda SHARED ${FTQ_CUDA_SOURCES})
     set_target_properties(ftq_cuda PROPERTIES
         VERSION 2.0.0
         SOVERSION 2
+        CUDA_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
         INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH}"
     )
     target_include_directories(ftq_cuda PUBLIC
