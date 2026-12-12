@@ -77,6 +77,17 @@ FTQ_CUDA_API void       ftq_cuda_tensor_destroy(ftq_cuda_tensor *tensor);
 FTQ_CUDA_API ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                                  const uint16_t *d_x, uint16_t *d_y, void *cuda_stream);
 
+/* Device-pointer batched FP16 GEMM: d_y[m, rows] = d_x[m, cols] * W^T for m in [0, batch)
+ * (row-major FP16 activations/outputs with element strides ld_x_elems >= cols and ld_y_elems >= rows;
+ * pass 0 for tightly packed cols / rows).
+ * Uses fused on-the-fly weight decode (amortizing weight reads and LUT lookups across tokens, ideal
+ * for M = 2..16 speculative decoding / MTP); handles FWHT-128 rotations and arbitrary batch sizes. */
+FTQ_CUDA_API ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                                 uint32_t batch,
+                                                 const uint16_t *d_x, ptrdiff_t ld_x_elems,
+                                                 uint16_t *d_y, ptrdiff_t ld_y_elems,
+                                                 void *cuda_stream);
+
 /* Host-pointer convenience GEMV: y[rows] = W * x[cols] (FP32, handles FWHT-128 automatically). */
 FTQ_CUDA_API ftq_status ftq_cuda_gemv_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                           const float *x, float *y);

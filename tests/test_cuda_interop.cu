@@ -729,9 +729,150 @@ int run_cuda_full_matrix_regressions() {
         }
     }
 
+    /* 7. Phase-3 ftq_cuda_gemm_f16_device parity (batches, rates, strides, rotations, overlap, var-rate) */
+    {
+        auto verify_gemm_f16 = [&](const ftq_tensor &tv, uint32_t batch, ptrdiff_t ld_x_arg,
+                                   ptrdiff_t ld_y_arg, bool check_overlap) -> int {
+            const uint32_t R = tv.fmt.rows, C = tv.fmt.cols;
+            const ptrdiff_t ld_x = ld_x_arg ? ld_x_arg : ptrdiff_t(C);
+            const ptrdiff_t ld_y = ld_y_arg ? ld_y_arg : ptrdiff_t(R);
+            ftq_cuda_tensor *ct = nullptr;
+            CCHECK(ftq_cuda_tensor_create(ctx, &tv, &ct) == FTQ_OK, "gemm_f16 cuda create");
+            CCHECK(ftq_cuda_gemm_f16_device(ctx, ct, 0u, nullptr, 0, nullptr, 0, stream) == FTQ_OK, "gemm_f16 batch=0");
+
+            const size_t x_elems = (batch ? (size_t(batch - 1u) * size_t(ld_x) + C) : 1u);
+            const size_t y_elems = (batch ? (size_t(batch - 1u) * size_t(ld_y) + R) : 1u);
+            std::vector<uint16_t> hx(x_elems, 0x7E00u), hy(y_elems, 0u);
+            std::vector<float> ref_y((size_t)batch * R);
+            for (uint32_t m = 0; m < batch; ++m) {
+                std::vector<float> xm32(C);
+                for (uint32_t c = 0; c < C; ++c) {
+                    float v = 0.25f * std::sin(float(c * 5u + m * 11u + 1u)) +
+                              0.05f * std::cos(float(c * 3u + m * 7u));
+                    hx[size_t(m) * size_t(ld_x) + c] = f32_to_f16(v);
+                    xm32[c] = f16_to_f32(hx[size_t(m) * size_t(ld_x) + c]);
+                }
+                CCHECK(ftq_gemv_f32(&tv, xm32.data(), ref_y.data() + size_t(m) * R, nullptr) == FTQ_OK, "gemm_f16 cpu row");
+            }
+
+            uint16_t *dx = nullptr, *dy = nullptr;
+            const size_t max_elems = std::max(x_elems, y_elems);
+            CCHECK(cudaMalloc(&dx, max_elems * sizeof(uint16_t)) == cudaSuccess, "gemm_f16 malloc dx");
+            CCHECK(cudaMalloc(&dy, max_elems * sizeof(uint16_t)) == cudaSuccess, "gemm_f16 malloc dy");
+            CCHECK(cudaMemcpyAsync(dx, hx.data(), x_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "gemm_f16 h2d");
+            CCHECK(cudaMemsetAsync(dy, 0, y_elems * sizeof(uint16_t), stream) == cudaSuccess, "gemm_f16 zero dy");
+            CCHECK(ftq_cuda_gemm_f16_device(ctx, ct, batch, dx, ld_x_arg, dy, ld_y_arg, stream) == FTQ_OK, "gemm_f16 oop");
+            CCHECK(cudaMemcpyAsync(hy.data(), dy, y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "gemm_f16 d2h");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "gemm_f16 sync");
+
+            for (uint32_t m = 0; m < batch; ++m) {
+                double err2 = 0.0, norm2 = 0.0;
+                for (uint32_t r = 0; r < R; ++r) {
+                    double d = double(f16_to_f32(hy[size_t(m) * size_t(ld_y) + r])) - double(ref_y[size_t(m) * R + r]);
+                    err2 += d * d;
+                    double rv = double(ref_y[size_t(m) * R + r]);
+                    norm2 += rv * rv;
+                }
+                CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 3e-3, "gemm_f16 oop per-row L2 parity");
+            }
+
+            if (check_overlap && ld_x == ld_y && C == R) {
+                CCHECK(cudaMemcpyAsync(dx, hx.data(), x_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "gemm_f16 h2d ip");
+                CCHECK(ftq_cuda_gemm_f16_device(ctx, ct, batch, dx, ld_x_arg, dx, ld_y_arg, stream) == FTQ_OK, "gemm_f16 inplace");
+                CCHECK(cudaMemcpyAsync(hy.data(), dx, y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "gemm_f16 d2h ip");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "gemm_f16 sync ip");
+                for (uint32_t m = 0; m < batch; ++m) {
+                    double err2 = 0.0, norm2 = 0.0;
+                    for (uint32_t r = 0; r < R; ++r) {
+                        double d = double(f16_to_f32(hy[size_t(m) * size_t(ld_y) + r])) - double(ref_y[size_t(m) * R + r]);
+                        err2 += d * d;
+                        double rv = double(ref_y[size_t(m) * R + r]);
+                        norm2 += rv * rv;
+                    }
+                    CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 3e-3, "gemm_f16 inplace per-row L2 parity");
+                }
+            }
+
+            cudaFree(dy);
+            cudaFree(dx);
+            ftq_cuda_tensor_destroy(ct);
+            return 0;
+        };
+
+        const uint16_t gemm_rates[] = {16u, 22u, 32u, 40u, 44u, 48u, 56u};
+        const uint32_t batches[] = {1u, 2u, 3u, 4u, 5u, 8u, 9u, 16u, 19u};
+        for (uint16_t q3 : gemm_rates) {
+            for (int lk_idx = 0; lk_idx < 4; lk_idx += 2) {
+                auto st = make_synth_tensor(256u, 256u, q3, lut_kinds[lk_idx], 0.0f, -1, 900u + q3 + lk_idx);
+                for (uint32_t bm : batches) {
+                    if (bm == 5u || bm == 16u || q3 == 32u) {
+                        if (verify_gemm_f16(st.view, bm, 0, 0, bm == 5u) != 0) return 1;
+                    }
+                }
+                if (q3 == 32u || q3 == 44u) {
+                    if (verify_gemm_f16(st.view, 5u, 256 + 7, 256 + 5, false) != 0) return 1;
+                    if (verify_gemm_f16(st.view, 16u, 256 + 8, 256 + 8, false) != 0) return 1;
+                }
+            }
+        }
+
+        /* Rotations on aligned 256x256 and odd 17x19 */
+        ftq::ThreadPool pool(2);
+        ftq_encode_opts eo{};
+        ftq_encode_opts_init(&eo);
+        eo.quality = FTQ_QUALITY_FAST;
+        const uint32_t rot_flags[] = {FTQ_F_ROT_IN_128, FTQ_F_ROT_OUT_128, FTQ_F_ROT_BOTH_128};
+        for (uint32_t fl : rot_flags) {
+            for (auto shp : std::vector<std::pair<uint32_t, uint32_t>>{{256u, 256u}, {17u, 19u}}) {
+                std::vector<float> W((size_t)shp.first * shp.second);
+                for (size_t i = 0; i < W.size(); ++i)
+                    W[i] = 0.35f * std::sin(float(i * 7 + 3)) + 0.15f * std::cos(float(i * 13 + 1));
+                auto enc = ftq::encode_f32(W.data(), shp.first, shp.second, 32u, fl, FTQ_QUALITY_FAST,
+                                           &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+                if (verify_gemm_f16(enc.view(), 5u, 0, 0, shp.first == 256u) != 0) return 1;
+                if (shp.first == 256u) {
+                    if (verify_gemm_f16(enc.view(), 16u, 0, 0, false) != 0) return 1;
+                    if (verify_gemm_f16(enc.view(), 5u, 256 + 7, 256 + 5, false) != 0) return 1;
+                }
+            }
+        }
+
+        /* Mixed var-rate 48x49 with batch=5 */
+        {
+            const uint32_t R = 48u, C = 49u, PC = 64u;
+            const uint16_t rates_q3[3] = {16u, 40u, 32u};
+            ftq_format fmt{};
+            ftq_format_init(&fmt, R, C, 32u);
+            fmt.flags = FTQ_F_VAR_RATE;
+            fmt.lut_kind = FTQ_LUT_INT8_1024;
+            fmt.scale_kind = FTQ_SCALE_FP16;
+            std::vector<ftq_row_meta> rm(3);
+            uint64_t off = 0;
+            for (int tr = 0; tr < 3; ++tr) {
+                ftq_rate_spec sp{};
+                ftq_rate_info(rates_q3[tr], &sp);
+                rm[tr].rate_q3 = rates_q3[tr];
+                rm[tr].fine_delta = sp.default_delta;
+                rm[tr].byte_offset = off;
+                off += uint64_t(PC / 16u) * sp.tile_bytes;
+            }
+            std::vector<uint8_t> payload(off, 0x3Au);
+            std::vector<uint16_t> scales(R, f32_to_f16(1.25f));
+            ftq_tensor tv{};
+            tv.fmt = fmt;
+            tv.payload = payload.data();
+            tv.payload_bytes = payload.size();
+            tv.scales = scales.data();
+            tv.scales_bytes = scales.size() * sizeof(uint16_t);
+            tv.row_meta = rm.data();
+            tv.lut = ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version);
+            if (verify_gemm_f16(tv, 5u, 0, 0, false) != 0) return 1;
+        }
+    }
+
     cudaStreamDestroy(stream);
     ftq_cuda_destroy(ctx);
-    std::printf("[PASS] 7c. CUDA 57-rate x 4-LUT parity, 0x33800000 f32 GEMV, pad-only overflow, custom_safe_lut, mixed var-rate, multi-stream & fused rotated GEMV verified\n");
+    std::printf("[PASS] 7c. CUDA 57-rate x 4-LUT parity, 0x33800000 f32 GEMV, pad-only overflow, custom_safe_lut, mixed var-rate, multi-stream, fused rotated GEMV & Phase-3 gemm_f16 verified\n");
     return 0;
 }
 
