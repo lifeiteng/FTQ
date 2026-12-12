@@ -106,19 +106,19 @@ int ftq_test_metal_interop(void) {
                                                  kBlobOff, blob_bytes, &mt_blob) == FTQ_OK,
                "ftq_metal_tensor_from_blob_buffer");
 
-        /* Also test variable-rate zero-copy wrap (mixed exact q3=16 + off-grid q3=32) */
+        /* Also test variable-rate zero-copy wrap (tile-row 0 q3=16 on-grid; tile-row 1 q3=32 off-grid due to fine_delta=0.1f, not rate_q3=32) */
         {
             std::vector<float> Wv(32u * 32u);
             for (size_t i = 0; i < Wv.size(); ++i) Wv[i] = 0.25f * std::sin((float)(i * 5 + 2));
-            uint16_t vrates[2] = {16u, 32u};
+            uint16_t tile_row_rates_q3[2] = {16u, 32u};
             ftq_encode_opts vo{};
             ftq_encode_opts_init(&vo);
             vo.quality = FTQ_QUALITY_FAST;
-            vo.row_rates_q3 = vrates;
+            vo.row_rates_q3 = tile_row_rates_q3;
             auto enc_v = ftq::encode_f32(Wv.data(), 32u, 32u, 32u, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST,
                                          &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
-            enc_v.row_meta[0].fine_delta = 0.0f;
-            enc_v.row_meta[1].fine_delta = 0.1f;
+            enc_v.row_meta[0].fine_delta = 0.0f; /* q3=16: exact INT8 grid */
+            enc_v.row_meta[1].fine_delta = 0.1f; /* off-grid because fine_delta=0.1f (not rate_q3=32) */
             auto tvv = enc_v.view();
             uint64_t vb_sz = 0;
             MCHECK(ftq_blob_size(&tvv, &vb_sz) == FTQ_OK, "var blob_size");
@@ -148,6 +148,8 @@ int ftq_test_metal_interop(void) {
         id<MTLBuffer> bsc_pad = [dev newBufferWithLength:(size_t)PR * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bf16_unrot = [dev newBufferWithLength:(size_t)R * C * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bf16_pad = [dev newBufferWithLength:(size_t)PR * PC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bf16_unrot_compat = [dev newBufferWithLength:(size_t)R * C * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bf16_pad_compat = [dev newBufferWithLength:(size_t)PR * PC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bx_rot_f32 = [dev newBufferWithLength:(size_t)B * PC * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bx_rot_f16 = [dev newBufferWithLength:(size_t)B * PC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bx_nosign_f32 = [dev newBufferWithLength:(size_t)B * PC * sizeof(float) options:MTLResourceStorageModeShared];
@@ -176,14 +178,22 @@ int ftq_test_metal_interop(void) {
                                            (__bridge void *)bq8_pad, 0u, (ptrdiff_t)PC,
                                            (__bridge void *)bsc_pad, 0u, FTQ_DECODE_PADDED) == FTQ_OK,
                "encode_dequant_i8 PADDED");
+        MCHECK(ftq_metal_encode_decode_f16(ctx, mt_blob, (__bridge void *)cmd,
+                                           (__bridge void *)bf16_unrot, 0u, (ptrdiff_t)(C * sizeof(uint16_t)),
+                                           FTQ_DECODE_DEFAULT) == FTQ_OK,
+               "encode_decode_f16 DEFAULT");
+        MCHECK(ftq_metal_encode_decode_f16(ctx, mt_blob, (__bridge void *)cmd,
+                                           (__bridge void *)bf16_pad, 0u, (ptrdiff_t)(PC * sizeof(uint16_t)),
+                                           FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED) == FTQ_OK,
+               "encode_decode_f16 KEEP_ROTATED|PADDED");
         MCHECK(ftq_metal_encode_dequant_f16(ctx, mt_blob, (__bridge void *)cmd,
-                                            (__bridge void *)bf16_unrot, 0u, (ptrdiff_t)(C * sizeof(uint16_t)),
+                                            (__bridge void *)bf16_unrot_compat, 0u, (ptrdiff_t)(C * sizeof(uint16_t)),
                                             FTQ_DECODE_DEFAULT) == FTQ_OK,
-               "encode_dequant_f16 DEFAULT");
+               "encode_dequant_f16 DEFAULT (compat)");
         MCHECK(ftq_metal_encode_dequant_f16(ctx, mt_blob, (__bridge void *)cmd,
-                                            (__bridge void *)bf16_pad, 0u, (ptrdiff_t)(PC * sizeof(uint16_t)),
+                                            (__bridge void *)bf16_pad_compat, 0u, (ptrdiff_t)(PC * sizeof(uint16_t)),
                                             FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED) == FTQ_OK,
-               "encode_dequant_f16 KEEP_ROTATED|PADDED");
+               "encode_dequant_f16 KEEP_ROTATED|PADDED (compat)");
         MCHECK(ftq_metal_encode_fwht128_batch_f32(ctx, (__bridge void *)cmd,
                                                   (__bridge void *)bx_rot_f32, 0u, B, PC,
                                                   (__bridge void *)shared_blob, kBlobOff + lay.signs_in_offset,
@@ -231,7 +241,7 @@ int ftq_test_metal_interop(void) {
             MCHECK(std::fabs(cpu_sc[r] - ((const float *)bsc_pad.contents)[r]) <= 1e-6f * (1.0f + std::fabs(cpu_sc[r])),
                    "Metal encode_dequant_i8 PADDED scales match CPU");
 
-        /* Verify 3: encode_dequant_f16 (DEFAULT + KEEP_ROTATED|PADDED) vs CPU ftq_decode_f16 */
+        /* Verify 3: encode_decode_f16 + compat encode_dequant_f16 (DEFAULT + KEEP_ROTATED|PADDED) vs CPU ftq_decode_f16 */
         std::vector<uint16_t> cpu_f16_unrot((size_t)R * C), cpu_f16_pad((size_t)PR * PC);
         MCHECK(ftq_decode_f16(&tv, 0, 0, cpu_f16_unrot.data(), (ptrdiff_t)(C * sizeof(uint16_t)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
                "cpu dec f16 default");
@@ -240,9 +250,13 @@ int ftq_test_metal_interop(void) {
                "cpu dec f16 padded");
         for (size_t i = 0; i < cpu_f16_unrot.size(); ++i)
             MCHECK(std::fabs(f16_to_f32(cpu_f16_unrot[i]) - f16_to_f32(((const uint16_t *)bf16_unrot.contents)[i])) <= 2e-3f,
-                   "Metal encode_dequant_f16 DEFAULT matches CPU");
+                   "Metal encode_decode_f16 DEFAULT matches CPU");
         MCHECK(std::memcmp(cpu_f16_pad.data(), bf16_pad.contents, cpu_f16_pad.size() * sizeof(uint16_t)) == 0,
-               "Metal encode_dequant_f16 KEEP_ROTATED|PADDED bit-identical to CPU");
+               "Metal encode_decode_f16 KEEP_ROTATED|PADDED bit-identical to CPU");
+        MCHECK(std::memcmp(bf16_unrot.contents, bf16_unrot_compat.contents, cpu_f16_unrot.size() * sizeof(uint16_t)) == 0,
+               "Metal compat encode_dequant_f16 DEFAULT bit-identical to encode_decode_f16");
+        MCHECK(std::memcmp(bf16_pad.contents, bf16_pad_compat.contents, cpu_f16_pad.size() * sizeof(uint16_t)) == 0,
+               "Metal compat encode_dequant_f16 KEEP_ROTATED|PADDED bit-identical to encode_decode_f16");
 
         /* Verify 4: batch FWHT-128 (f32, f16, unsigned) vs CPU ftq_fwht128_f32 */
         std::vector<float> cpu_xrot((size_t)B * PC, 0.0f), cpu_xnosign((size_t)B * PC, 0.0f);

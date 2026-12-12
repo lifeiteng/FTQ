@@ -19,12 +19,12 @@ Why not pure Rust for the core? Both **CUDA** (`nvcc`) and **Apple Metal** (`Obj
 ## 2. Core Algorithmic & Hardware Co-Design
 
 1. **Unified Split-Trellis (1.000 – 8.000 bpw @ 0.125 step)**:
-   - Low bitrates (`1.000–2.875 bpw`) use a pure 16-state-bit tail-biting trellis.
+   - Low bitrates (`1.000–2.875 bpw`) use a pure 16-bit state (65,536 states) tail-biting trellis.
    - Mid-to-high bitrates (`3.000–8.000 bpw`) pair a fixed fast coarse trellis (`nc = 32` for all integer rates `3..8 bpw`) with `1..6` plane-major fine bits.
    - Exact predecessor-group-min $O(2^{16})$ 2-pass tail-biting Viterbi encoder with alternating closed-form `(scale, fine_delta)` refinement, plus optional diagonal importance / block-LDLQ curvature weighting and beam-2048 / beam-512 fast presets.
 2. **Single-Load Folded `half2` Emitter & Four Symmetric Versioned Codebooks**:
    - One 32-bit multiply (`0x61C88647u`), one 32-bit `half2` LUT read (from shared/threadgroup memory), and one sign XOR (`^ (h & 0x80008000u)`) decode two weights simultaneously.
-   - Four symmetric built-in Gaussian pair tables explicitly versioned by `(lut_id, lut_version)`: `FTQ_LUT_INT8_1024` (default, 2 KB) & `FTQ_LUT_INT8_512` (1 KB) on an exact dyadic $2^{-6}$ INT8 grid for single-pass lossless W8A8 prefill + zero-overhead `half2` decode; `FTQ_LUT_FP16_1024` (4 KB) & `FTQ_LUT_FP16_512` (2 KB) for high-precision 6–8 bpw or FP16/BF16 prefill.
+   - Four symmetric built-in Gaussian pair tables explicitly versioned by `(lut_id, lut_version)`: `FTQ_LUT_INT8_1024` (default, 2 KB) & `FTQ_LUT_INT8_512` (1 KB) with exact dyadic $2^{-6}$ integer magnitudes for exact INT8 grid `dequant_i8` (with per-row `absmax / 127` fallback on overflow or off-grid `fine_delta`) + zero-overhead `half2` decode; `FTQ_LUT_FP16_1024` (4 KB) & `FTQ_LUT_FP16_512` (2 KB) for high-precision 6–8 bpw or FP16/BF16 prefill.
    - Supports per-tensor custom empirical or externally learned LUTs (`FTQ_F_CUSTOM_LUT`, `lut_id = 0`) for unrotated heavy-tail weight distributions.
 3. **Zero-I2F High-Occupancy GPU Kernels**:
    - **Coalesced 16-lane row-per-lane mapping**: 16 consecutive lanes decode the 16 rows of one tile in lockstep; row `r` obtains row `(r - 1) & 15`'s coarse word via 1-cycle warp shuffle (`simd_shuffle` / `__shfl_sync`) with zero redundant global memory reads.

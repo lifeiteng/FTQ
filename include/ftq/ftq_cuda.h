@@ -94,14 +94,19 @@ FTQ_CUDA_API ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_
                                                    float *d_row_scales, uint32_t decode_flags,
                                                    void *cuda_stream);
 
-/* Async device-side FP16 dequantization on caller cudaStream_t (zero D2H copy, for FP16 prefill GEMM).
+/* Async device-side FP16 decode on caller cudaStream_t (zero D2H copy, for FP16 prefill GEMM).
  * decode_flags: FTQ_DECODE_DEFAULT, FTQ_DECODE_KEEP_ROTATED, and/or FTQ_DECODE_PADDED (with KEEP_ROTATED). */
+FTQ_CUDA_API ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                                   uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
+                                                   uint32_t decode_flags, void *cuda_stream);
+/* Backward-compatible alias for ftq_cuda_decode_f16_device. */
 FTQ_CUDA_API ftq_status ftq_cuda_dequant_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                                     uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
                                                     uint32_t decode_flags, void *cuda_stream);
 
-/* Dequantize on GPU to host INT8 [rows, cols] + FP32 row scales [rows] (rotated domain).
- * Single-pass exact lossless per exact-grid tile-row; two-pass absmax fallback per off-grid tile-row. */
+/* Dequantize on GPU to host INT8 [rows, cols] + FP32 row scales [rows] (stored domain).
+ * Eligible INT8-grid rows without [-127, 127] overflow keep stored_row_scale / 64; off-grid
+ * tile-rows and overflowing rows fall back to per-row absmax requantization. */
 FTQ_CUDA_API ftq_status ftq_cuda_dequant_i8(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                             int8_t *dst_q8, float *dst_row_scales);
 
@@ -114,9 +119,11 @@ FTQ_CUDA_API ftq_status ftq_cuda_fwht128_batch_f16_device(uint16_t *d_data, uint
                                                           const uint8_t *d_packed_signs, int pre_sign,
                                                           void *cuda_stream);
 
-/* Cold-weight CUDA GEMV benchmark (rotates across L2-evicting buffer copies). */
+/* Cold-weight CUDA GEMV benchmark (rotates across L2-evicting buffer copies).
+ * Reports minimum kernel time (us) and decimal payload read bandwidth (payload_bytes / (best_us * 1000) GB/s). */
 FTQ_CUDA_API ftq_status ftq_cuda_bench_gemv(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                            uint32_t iters, double *out_best_us, double *out_gbps);
+                                            uint32_t iters, double *out_best_us,
+                                            double *out_payload_gbytes_per_sec);
 
 #ifdef __cplusplus
 }

@@ -116,7 +116,7 @@ int main() {
         CHECK(snr > prev_snr, "SNR strictly monotonic");
         prev_snr = snr;
 
-        /* Verify single-pass lossless dequant_i8 matches decode_f32(KEEP_ROTATED) bit-identically! */
+        /* Verify exact INT8 grid dequant_i8 reconstruction matches decode_f32(KEEP_ROTATED) within tolerance */
         std::vector<float> Wrot((size_t)R * C, 0.0f);
         CHECK(ftq_decode_f32(&parsed, 0, 0, Wrot.data(), (ptrdiff_t)C * sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "decode_f32 rot");
         std::vector<int8_t> q8((size_t)R * C);
@@ -129,7 +129,7 @@ int main() {
                 max_i8_diff = std::max(max_i8_diff, std::fabs((double)Wrot[(size_t)r * C + c] - w_from_i8));
             }
         }
-        CHECK(max_i8_diff < 1e-6, "single-pass INT8 dequant_i8 matches decode_f32(KEEP_ROTATED) losslessly");
+        CHECK(max_i8_diff < 1e-6, "INT8 dequant_i8 reconstruction matches decode_f32(KEEP_ROTATED) within tolerance");
 
         /* Fused GEMV matches decoded matrix matvec to < 1e-4 relative error */
         std::vector<float> y_gemv(R, 0.0f), y_dec(R, 0.0f);
@@ -316,14 +316,14 @@ int main() {
             for (int r = 0; r < 16; r++) CHECK(std::fabs(yc[r] - ym[r]) < 1e-5f, "metal gemv_f32 no half4 cancellation");
             ftq_metal_tensor_destroy(mt);
         }
-        /* Mixed different-rate var-rate (q3=16 exact + q3=32 off-grid), fine_delta=4.0f clip fallback, and padded decode_f32 parity on Metal */
+        /* Mixed var-rate (tile-row 0 q3=16 eligible; tile-row 1 q3=32 off-grid via fine_delta=0.1f), fine_delta=4.0f grid overflow row absmax fallback, and padded decode_f32 parity on Metal */
         {
-            uint16_t vrates[2] = { 16u, 32u };
+            uint16_t tile_row_rates_q3[2] = { 16u, 32u };
             ftq_encode_opts vo{}; ftq_encode_opts_init(&vo);
-            vo.quality = FTQ_QUALITY_FAST; vo.row_rates_q3 = vrates;
+            vo.quality = FTQ_QUALITY_FAST; vo.row_rates_q3 = tile_row_rates_q3;
             auto enc = ftq::encode_f32(W.data(), 32, 32, 32, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST, &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             enc.row_meta[0].fine_delta = 0.0f; /* q3=16 exact INT8 grid */
-            enc.row_meta[1].fine_delta = 0.1f; /* q3=32 off-grid -> absmax fallback on tile-row 1 only */
+            enc.row_meta[1].fine_delta = 0.1f; /* off-grid due to fine_delta=0.1f -> row absmax fallback on tile-row 1 */
             auto tv = enc.view();
             ftq_metal_tensor *mt = nullptr;
             CHECK(ftq_metal_tensor_create(mctx, &tv, &mt) == FTQ_OK, "metal mixed var-rate tensor");
@@ -336,23 +336,23 @@ int main() {
                 CHECK(std::fabs(cs[r] - gs[r]) <= 1e-5f * (1.0f + std::fabs(cs[r])), "Metal mixed var-rate scales match CPU");
             ftq_metal_tensor_destroy(mt);
 
-            /* fine_delta=4.0f exact-grid overflow clipping fallback parity (CPU vs Metal) */
-            auto enc_clip = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, nullptr, FTQ_LUT_INT8_1024);
-            enc_clip.fmt.fine_delta = 4.0f;
-            auto tvc = enc_clip.view();
-            CHECK(ftq_metal_tensor_create(mctx, &tvc, &mt) == FTQ_OK, "metal clip tensor");
+            /* fine_delta=4.0f exact-grid overflow row absmax fallback parity (CPU vs Metal) */
+            auto enc_grid_overflow = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, nullptr, FTQ_LUT_INT8_1024);
+            enc_grid_overflow.fmt.fine_delta = 4.0f;
+            auto overflow_view = enc_grid_overflow.view();
+            CHECK(ftq_metal_tensor_create(mctx, &overflow_view, &mt) == FTQ_OK, "metal grid overflow tensor");
             std::vector<int8_t> ccq(17 * 19), gcq(17 * 19);
             std::vector<float> ccs(17), gcs(17), cref(17 * 19);
-            CHECK(ftq_decode_f32(&tvc, 0, 0, cref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu clip ref");
-            CHECK(ftq_dequant_i8(&tvc, 0, 0, ccq.data(), 19, ccs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu clip dq_i8");
-            CHECK(ftq_metal_dequant_i8(mctx, mt, gcq.data(), gcs.data()) == FTQ_OK, "metal clip dq_i8");
-            CHECK(std::memcmp(ccq.data(), gcq.data(), ccq.size()) == 0, "Metal fine_delta=4.0f clipped dequant_i8 matches CPU bit-for-bit");
+            CHECK(ftq_decode_f32(&overflow_view, 0, 0, cref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu grid overflow ref");
+            CHECK(ftq_dequant_i8(&overflow_view, 0, 0, ccq.data(), 19, ccs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu grid overflow dq_i8");
+            CHECK(ftq_metal_dequant_i8(mctx, mt, gcq.data(), gcs.data()) == FTQ_OK, "metal grid overflow dq_i8");
+            CHECK(std::memcmp(ccq.data(), gcq.data(), ccq.size()) == 0, "Metal fine_delta=4.0f grid overflow dequant_i8 matches CPU bit-for-bit");
             for (int r = 0; r < 17; r++) {
                 CHECK(std::fabs(ccs[r] - gcs[r]) <= 1e-5f * (1.0f + std::fabs(ccs[r])), "Metal fine_delta=4.0f scales match CPU");
                 for (int c = 0; c < 19; c++) {
                     float approx = (float)gcq[r * 19 + c] * gcs[r];
                     CHECK(std::fabs(approx - cref[r * 19 + c]) <= gcs[r] * 0.55f + 1e-5f,
-                          "fine_delta=4.0f clipped row preserves full dynamic range (no saturation error)");
+                          "fine_delta=4.0f row absmax fallback preserves full dynamic range (no saturation error)");
                 }
             }
             ftq_metal_tensor_destroy(mt);
@@ -437,14 +437,14 @@ int main() {
             for (int r = 0; r < 17; r++) CHECK(std::fabs(cs[r] - gs[r]) <= 1e-5f * (1.0f + std::fabs(cs[r])), "CUDA off-grid INT8 fallback scales match CPU");
             ftq_cuda_tensor_destroy(ct);
         }
-        /* Mixed different-rate var-rate (q3=16 exact + q3=32 off-grid), fine_delta=4.0f clip fallback, stale-error isolation & padded decode_f32 on CUDA */
+        /* Mixed var-rate (tile-row 0 q3=16 eligible; tile-row 1 q3=32 off-grid via fine_delta=0.1f), fine_delta=4.0f grid overflow row absmax fallback, stale-error isolation & padded decode_f32 on CUDA */
         {
-            uint16_t vrates[2] = { 16u, 32u };
+            uint16_t tile_row_rates_q3[2] = { 16u, 32u };
             ftq_encode_opts vo{}; ftq_encode_opts_init(&vo);
-            vo.quality = FTQ_QUALITY_FAST; vo.row_rates_q3 = vrates;
+            vo.quality = FTQ_QUALITY_FAST; vo.row_rates_q3 = tile_row_rates_q3;
             auto enc = ftq::encode_f32(W.data(), 32, 32, 32, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST, &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             enc.row_meta[0].fine_delta = 0.0f; /* q3=16 exact INT8 grid */
-            enc.row_meta[1].fine_delta = 0.1f; /* q3=32 off-grid -> absmax fallback on tile-row 1 only */
+            enc.row_meta[1].fine_delta = 0.1f; /* off-grid due to fine_delta=0.1f -> row absmax fallback on tile-row 1 */
             auto tv = enc.view();
             ftq_cuda_tensor *ct = nullptr;
             CHECK(ftq_cuda_tensor_create(cctx, &tv, &ct) == FTQ_OK, "cuda mixed var-rate tensor");
@@ -457,23 +457,23 @@ int main() {
                 CHECK(std::fabs(cs[r] - gs[r]) <= 1e-5f * (1.0f + std::fabs(cs[r])), "CUDA mixed var-rate scales match CPU");
             ftq_cuda_tensor_destroy(ct);
 
-            /* fine_delta=4.0f exact-grid overflow clipping fallback parity (CPU vs CUDA) */
-            auto enc_clip = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, nullptr, FTQ_LUT_INT8_1024);
-            enc_clip.fmt.fine_delta = 4.0f;
-            auto tvc = enc_clip.view();
-            CHECK(ftq_cuda_tensor_create(cctx, &tvc, &ct) == FTQ_OK, "cuda clip tensor");
+            /* fine_delta=4.0f exact-grid overflow row absmax fallback parity (CPU vs CUDA) */
+            auto enc_grid_overflow = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, nullptr, FTQ_LUT_INT8_1024);
+            enc_grid_overflow.fmt.fine_delta = 4.0f;
+            auto overflow_view = enc_grid_overflow.view();
+            CHECK(ftq_cuda_tensor_create(cctx, &overflow_view, &ct) == FTQ_OK, "cuda grid overflow tensor");
             std::vector<int8_t> ccq(17 * 19), gcq(17 * 19);
             std::vector<float> ccs(17), gcs(17), cref(17 * 19);
-            CHECK(ftq_decode_f32(&tvc, 0, 0, cref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu clip ref");
-            CHECK(ftq_dequant_i8(&tvc, 0, 0, ccq.data(), 19, ccs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu clip dq_i8");
-            CHECK(ftq_cuda_dequant_i8(cctx, ct, gcq.data(), gcs.data()) == FTQ_OK, "cuda clip dq_i8");
-            CHECK(std::memcmp(ccq.data(), gcq.data(), ccq.size()) == 0, "CUDA fine_delta=4.0f clipped dequant_i8 matches CPU bit-for-bit");
+            CHECK(ftq_decode_f32(&overflow_view, 0, 0, cref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu grid overflow ref");
+            CHECK(ftq_dequant_i8(&overflow_view, 0, 0, ccq.data(), 19, ccs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu grid overflow dq_i8");
+            CHECK(ftq_cuda_dequant_i8(cctx, ct, gcq.data(), gcs.data()) == FTQ_OK, "cuda grid overflow dq_i8");
+            CHECK(std::memcmp(ccq.data(), gcq.data(), ccq.size()) == 0, "CUDA fine_delta=4.0f grid overflow dequant_i8 matches CPU bit-for-bit");
             for (int r = 0; r < 17; r++) {
                 CHECK(std::fabs(ccs[r] - gcs[r]) <= 1e-5f * (1.0f + std::fabs(ccs[r])), "CUDA fine_delta=4.0f scales match CPU");
                 for (int c = 0; c < 19; c++) {
                     float approx = (float)gcq[r * 19 + c] * gcs[r];
                     CHECK(std::fabs(approx - cref[r * 19 + c]) <= gcs[r] * 0.55f + 1e-5f,
-                          "CUDA fine_delta=4.0f clipped row preserves full dynamic range");
+                          "CUDA fine_delta=4.0f row absmax fallback preserves full dynamic range");
                 }
             }
             /* Stale host-thread CUDA error isolation: invalid device create must not poison subsequent valid ops */
@@ -783,16 +783,134 @@ int main() {
             CHECK(ftq_dequant_i8(&tv_big, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
                   "extreme fine_delta=1e30f safe fallback");
 
-            /* CPU exact-grid fine_delta=4.0f clipping fallback preserves full dynamic range */
+            /* CPU exact-grid fine_delta=4.0f overflow row absmax fallback preserves full dynamic range */
             enc_nr.fmt.fine_delta = 4.0f;
-            auto tv_clip = enc_nr.view();
+            auto overflow_view = enc_nr.view();
             std::vector<float> fref(17u * 19u);
-            CHECK(ftq_decode_f32(&tv_clip, 0, 0, fref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu clip decode");
-            CHECK(ftq_dequant_i8(&tv_clip, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu clip dq_i8");
+            CHECK(ftq_decode_f32(&overflow_view, 0, 0, fref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu grid overflow decode");
+            CHECK(ftq_dequant_i8(&overflow_view, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu grid overflow dq_i8");
             for (uint32_t r = 0; r < 17u; r++)
                 for (uint32_t c = 0; c < 19u; c++)
                     CHECK(std::fabs((float)qbig[r * 19u + c] * sbig[r] - fref[r * 19u + c]) <= sbig[r] * 0.55f + 1e-5f,
-                          "CPU fine_delta=4.0f clipped row falls back to absmax");
+                          "CPU fine_delta=4.0f overflowing row falls back to absmax");
+
+            /* Mixed overflow vs non-overflow rows within a SINGLE eligible tile row (16x32, rate_q3=24, fine_delta=1.0f) */
+            {
+                std::vector<float> Wmix(16u * 32u, 0.0f);
+                for (uint32_t c = 0; c < 32u; c++) Wmix[0u * 32u + c] = (c & 1u) ? -0.25f : 0.25f;
+                for (uint32_t c = 0; c < 31u; c++) Wmix[1u * 32u + c] = 0.05f;
+                Wmix[1u * 32u + 31u] = 10.0f;
+                /* Row 2 stays all zeros; other rows moderate */
+                for (uint32_t r = 3u; r < 16u; r++)
+                    for (uint32_t c = 0; c < 32u; c++) Wmix[r * 32u + c] = ((r + c) & 1u) ? 0.3f : -0.3f;
+
+                ftq_encode_opts mix_opts{};
+                ftq_encode_opts_init(&mix_opts);
+                mix_opts.quality = FTQ_QUALITY_FAST;
+                mix_opts.refine_iters = 1u;
+                auto enc_mix = ftq::encode_f32(Wmix.data(), 16u, 32u, 24u, 0u, FTQ_QUALITY_FAST, &pool,
+                                               &mix_opts, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
+                enc_mix.fmt.fine_delta = 1.5f; /* fine_delta * 64 = 96 (even integer -> tile-row 0 eligible) */
+                auto tv_mix = enc_mix.view();
+                std::vector<float> dec_mix(16u * 32u, 0.0f);
+                CHECK(ftq_decode_f32(&tv_mix, 0, 0, dec_mix.data(), 32 * (ptrdiff_t)sizeof(float),
+                                     FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "mix decode_f32");
+                const float *stored_sc = static_cast<const float *>(tv_mix.scales);
+                float r0_max_q = 0.0f, r1_max_q = 0.0f, r1_absmax = 0.0f;
+                for (uint32_t c = 0; c < 32u; c++) {
+                    r0_max_q = std::max(r0_max_q, std::fabs(dec_mix[0u * 32u + c] / stored_sc[0]) * 64.0f);
+                    r1_max_q = std::max(r1_max_q, std::fabs(dec_mix[1u * 32u + c] / stored_sc[1]) * 64.0f);
+                    r1_absmax = std::max(r1_absmax, std::fabs(dec_mix[1u * 32u + c]));
+                }
+                CHECK(r0_max_q <= 127.0f, "single eligible tile-row: row 0 strictly within [-127, 127]");
+                CHECK(r1_max_q > 127.0f, "single eligible tile-row: row 1 overflows [-127, 127]");
+
+                const ptrdiff_t stride_bytes = 40; /* non-tight stride with 8 sentinel bytes/row */
+                std::vector<int8_t> q_mix((size_t)16u * stride_bytes, (int8_t)0x5A);
+                std::vector<float> s_mix(16u, -1.0f);
+                CHECK(ftq_dequant_i8(&tv_mix, 0, 0, q_mix.data(), stride_bytes, s_mix.data(),
+                                     FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "mix cpu dequant_i8");
+                /* Row 0: no overflow -> keeps stored_row_scale / 64 and exact grid codes */
+                CHECK(std::fabs(s_mix[0] - stored_sc[0] / 64.0f) <= 1e-6f * (1.0f + std::fabs(stored_sc[0] / 64.0f)),
+                      "single eligible tile-row: non-overflow row 0 keeps stored_row_scale / 64");
+                for (uint32_t c = 0; c < 32u; c++) {
+                    long expected_q = std::llrint(dec_mix[0u * 32u + c] / s_mix[0]);
+                    CHECK(q_mix[(size_t)0u * stride_bytes + c] == (int8_t)expected_q,
+                          "single eligible tile-row: non-overflow row 0 preserves grid code");
+                }
+                /* Row 1: overflow -> per-row absmax / 127 scale and full-row requantization (including in-range cols) */
+                float expected_r1_sc = r1_absmax / 127.0f;
+                CHECK(std::fabs(s_mix[1] - stored_sc[1] / 64.0f) > 1e-4f,
+                      "single eligible tile-row: overflow row 1 diverges from stored_row_scale / 64");
+                CHECK(std::fabs(s_mix[1] - expected_r1_sc) <= 1e-6f * (1.0f + std::fabs(expected_r1_sc)),
+                      "single eligible tile-row: overflow row 1 uses absmax / 127");
+                for (uint32_t c = 0; c < 32u; c++) {
+                    long rq = std::llrint(dec_mix[1u * 32u + c] / s_mix[1]);
+                    if (rq < -127) rq = -127; else if (rq > 127) rq = 127;
+                    CHECK(q_mix[(size_t)1u * stride_bytes + c] == (int8_t)rq,
+                          "single eligible tile-row: overflow row 1 requantizes all columns");
+                }
+                /* Row 2: zero stored_row_scale -> output scale == 0 (product is 0); off-grid absmax fallback also zeroes codes */
+                CHECK(s_mix[2] == 0.0f, "single eligible tile-row: zero row 2 scale == 0");
+                for (uint32_t c = 0; c < 32u; c++)
+                    CHECK((float)q_mix[(size_t)2u * stride_bytes + c] * s_mix[2] == 0.0f,
+                          "zero row 2 dequantized weight == 0");
+                /* Sentinel bytes untouched across non-tight stride padding */
+                for (uint32_t r = 0; r < 16u; r++)
+                    for (uint32_t c = 32u; c < (uint32_t)stride_bytes; c++)
+                        CHECK(q_mix[(size_t)r * stride_bytes + c] == (int8_t)0x5A, "sentinel padding untouched");
+#if defined(FTQ_WITH_CUDA)
+                {
+                    ftq_cuda_ctx *mix_cctx = nullptr;
+                    ftq_cuda_tensor *mix_ct = nullptr;
+                    CHECK(ftq_cuda_create(0, &mix_cctx) == FTQ_OK, "mix cuda_create");
+                    CHECK(ftq_cuda_tensor_create(mix_cctx, &tv_mix, &mix_ct) == FTQ_OK, "mix cuda_tensor_create");
+                    std::vector<int8_t> gq_mix(16u * 32u, (int8_t)0x5A);
+                    std::vector<float> gs_mix(16u, -1.0f);
+                    CHECK(ftq_cuda_dequant_i8(mix_cctx, mix_ct, gq_mix.data(), gs_mix.data()) == FTQ_OK, "mix cuda dq_i8");
+                    for (uint32_t r = 0; r < 16u; r++) {
+                        CHECK(std::fabs(s_mix[r] - gs_mix[r]) <= 1e-6f * (1.0f + std::fabs(s_mix[r])),
+                              "CUDA single eligible tile-row mixed-overflow scales match CPU");
+                        CHECK(std::memcmp(q_mix.data() + (size_t)r * stride_bytes, gq_mix.data() + (size_t)r * 32u, 32u) == 0,
+                              "CUDA single eligible tile-row mixed-overflow codes match CPU bit-for-bit");
+                    }
+                    ftq_cuda_tensor_destroy(mix_ct);
+
+                    /* Same fixture switched off-grid (fine_delta=0.1f): zero row 2 absmax fallback writes 0 codes & 0 scale */
+                    enc_mix.fmt.fine_delta = 0.1f;
+                    auto tv_off = enc_mix.view();
+                    std::vector<int8_t> cq_off((size_t)16u * stride_bytes, (int8_t)0x5A);
+                    std::vector<float> cs_off(16u, -1.0f);
+                    CHECK(ftq_dequant_i8(&tv_off, 0, 0, cq_off.data(), stride_bytes, cs_off.data(),
+                                         FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "off-grid zero row cpu dq_i8");
+                    CHECK(cs_off[2] == 0.0f, "off-grid zero row 2 scale == 0");
+                    for (uint32_t c = 0; c < 32u; c++)
+                        CHECK(cq_off[(size_t)2u * stride_bytes + c] == 0, "off-grid zero row 2 codes == 0");
+                    ftq_cuda_tensor *off_ct = nullptr;
+                    CHECK(ftq_cuda_tensor_create(mix_cctx, &tv_off, &off_ct) == FTQ_OK, "off cuda_tensor_create");
+                    std::vector<int8_t> gq_off(16u * 32u, (int8_t)0x5A);
+                    std::vector<float> gs_off(16u, -1.0f);
+                    CHECK(ftq_cuda_dequant_i8(mix_cctx, off_ct, gq_off.data(), gs_off.data()) == FTQ_OK, "off cuda dq_i8");
+                    CHECK(gs_off[2] == 0.0f, "CUDA off-grid zero row 2 scale == 0");
+                    for (uint32_t c = 0; c < 32u; c++)
+                        CHECK(gq_off[(size_t)2u * 32u + c] == 0, "CUDA off-grid zero row 2 codes == 0");
+                    ftq_cuda_tensor_destroy(off_ct);
+                    ftq_cuda_destroy(mix_cctx);
+                }
+#else
+                {
+                    enc_mix.fmt.fine_delta = 0.1f;
+                    auto tv_off = enc_mix.view();
+                    std::vector<int8_t> cq_off((size_t)16u * stride_bytes, (int8_t)0x5A);
+                    std::vector<float> cs_off(16u, -1.0f);
+                    CHECK(ftq_dequant_i8(&tv_off, 0, 0, cq_off.data(), stride_bytes, cs_off.data(),
+                                         FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "off-grid zero row cpu dq_i8");
+                    CHECK(cs_off[2] == 0.0f, "off-grid zero row 2 scale == 0");
+                    for (uint32_t c = 0; c < 32u; c++)
+                        CHECK(cq_off[(size_t)2u * stride_bytes + c] == 0, "off-grid zero row 2 codes == 0");
+                }
+#endif
+            }
 
             /* Unrotated non-16-multiple (16x40) LDLQ must not be shadowed by column padding */
             {

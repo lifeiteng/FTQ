@@ -461,7 +461,7 @@ class ThreadPool:
         self.close()
 
 
-def _builtin_lut_view(lut_kind: int, lut_id: int, lut_version: int) -> np.ndarray:
+def _builtin_lut_snapshot(lut_kind: int, lut_id: int, lut_version: int) -> np.ndarray:
     """Return an owned read-only snapshot of libftq's static built-in LUT.
 
     Copying avoids exposing process-global C static storage through mutable ctypes buffers.
@@ -518,7 +518,7 @@ class Tensor:
         self.payload = payload
         self.scales = scales
         if lut is None and not (fmt.flags & FTQ_F_CUSTOM_LUT):
-            lut = _builtin_lut_view(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
+            lut = _builtin_lut_snapshot(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
         self.lut = lut
         self.signs_in = signs_in
         self.signs_out = signs_out
@@ -678,9 +678,13 @@ class Tensor:
         *,
         padded: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Dequantize in the stored (rotated) domain to int8 + float32 scales.
+        """Decode into stored-domain INT8 codes and FP32 dst_row_scales.
 
-        By default returns logical [rows, cols] + scales [rows].
+        For tile rows eligible for the exact INT8 grid path without per-row overflow ([-127, 127]),
+        outputs stored_row_scale / 64; off-grid tile rows and any row with an overflowing element
+        fall back to per-row absmax INT8 quantization (absmax / 127).
+
+        By default returns logical [rows, cols] + dst_row_scales [rows].
         Pass `padded=True` for rotated prefill GEMM to get full stored [padded_rows, padded_cols].
         """
         tv, pinned = self._snapshot_and_validate()
@@ -768,7 +772,7 @@ class Tensor:
         lut_arr = (
             _slice(tv.lut, sz.lut_bytes)
             if (tv.fmt.flags & FTQ_F_CUSTOM_LUT)
-            else _builtin_lut_view(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version)
+            else _builtin_lut_snapshot(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version)
         )
         return cls(
             fmt=tv.fmt,
@@ -783,7 +787,7 @@ class Tensor:
 
 
 def from_bytes(data: Union[bytes, bytearray, memoryview, np.ndarray]) -> Tensor:
-    """Zero-copy deserialize a `.ftq` blob into a `Tensor`."""
+    """Deserialize a `.ftq` blob into a `Tensor` (zero-copy when 8-byte aligned; copies unaligned input)."""
     return Tensor.from_buffer(data)
 
 

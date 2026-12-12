@@ -6,8 +6,9 @@ FTQ — Thin Reference PyTorch `FTQLinear` Inference Module
 Demonstrates the Decode (m = 1) and Rotated Prefill (m > 1) execution contracts:
   - Stored padded INT8 weights (`dequant_i8(padded=True)`) + per-row FP32 scales + optional
     input/output FWHT-128 signs are cached on the target PyTorch device once at load time.
-    For exact-grid INT8 LUT tensors this dequantization is lossless; for FP16 LUT or off-grid
-    `fine_delta` tensors it uses per-row absmax INT8 quantization.
+    For tile rows eligible for the exact INT8 grid path without per-row overflow (`[-127, 127]`),
+    weights use `stored_row_scale / 64`; off-grid tile rows and overflowing rows fall back to
+    per-row absmax INT8 quantization (`absmax / 127`).
   - Decode (`batch == 1` on CPU): executes directly via native `ftq.Tensor.gemv`.
   - Prefill (`batch > 1`, or GPU): pads activations `X[M, K]` -> `[M, padded_K]`, applies input
     FWHT-128 (if `FTQ_F_ROT_IN_128`), executes stored-domain GEMM against the FULL padded stored
@@ -49,7 +50,7 @@ class FTQLinear(nn.Module):
         self.rot_in = bool(flags & FTQ_F_ROT_IN_128)
         self.rot_out = bool(flags & FTQ_F_ROT_OUT_128)
 
-        # Dequantize FULL stored padded INT8 matrix once (exact lossless for FTQ_LUT_INT8_*).
+        # Dequantize FULL stored padded INT8 matrix into stored-domain INT8 codes + dst_row_scales (`w_scales_padded`).
         q8_pad, sc_pad = ftq_tensor.dequant_i8(padded=True)
         self.padded_out, self.padded_in = int(q8_pad.shape[0]), int(q8_pad.shape[1])
 

@@ -31,22 +31,22 @@ static void generate_packed_signs(uint64_t seed, uint32_t count, uint8_t *out_by
 struct StateTable {
     float    v0[65536];
     float    v1[65536];
-    uint16_t idx4k[65536];
+    uint16_t signed_pair_index[65536];
     float    lut_a[FTQ_LUT_MAX_ENTRIES];
     float    lut_b[FTQ_LUT_MAX_ENTRIES];
     int8_t   lut_a_i8[FTQ_LUT_MAX_ENTRIES];
     int8_t   lut_b_i8[FTQ_LUT_MAX_ENTRIES];
     uint32_t lut_entries;
-    bool     int8_grid;
+    bool     use_i8_lut;
     float    rms;
     float    max_abs;
 };
 
-static void build_state_table(const ftq_internal::PairLutF32 &lut, bool int8_grid, StateTable &st) {
+static void build_state_table(const ftq_internal::PairLutF32 &lut, bool use_i8_lut, StateTable &st) {
     double ss = 0.0;
     float mx = 0.0f;
     st.lut_entries = lut.entries;
-    st.int8_grid = int8_grid;
+    st.use_i8_lut = use_i8_lut;
     for (uint32_t i = 0; i < lut.entries; i++) {
         st.lut_a[i] = lut.a[i];
         st.lut_b[i] = lut.b[i];
@@ -68,15 +68,14 @@ static void build_state_table(const ftq_internal::PairLutF32 &lut, bool int8_gri
         float b = s1 ? -lut.b[m] : lut.b[m];
         st.v0[s] = a;
         st.v1[s] = b;
-        st.idx4k[s] = (uint16_t)((m << 2) | (s0 << 1) | s1);
+        st.signed_pair_index[s] = (uint16_t)((m << 2) | (s0 << 1) | s1);
         ss += (double)a * a + (double)b * b;
     }
     st.rms = (float)std::sqrt(ss / 131072.0);
-    st.max_abs = mx > 0.0f ? mx : (int8_grid ? (127.0f * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 3.2f);
+    st.max_abs = mx > 0.0f ? mx : (use_i8_lut ? (127.0f * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 3.2f);
 }
 
-/* Snap fine_delta to an exact even integer multiple of 1/64 in INT8 grid mode so
- * q_i8 = q_coarse + (2*u - (Lf - 1)) * (delta_i8 / 2) is strictly an integer in [-127, 127]. */
+/* 将步长对齐到网格；具体细码的范围约束在 quant_fine_one。 */
 static inline float snap_int8_fine_delta(float d_dyadic) {
     float d_i8 = d_dyadic * 64.0f;
     int half_step = (int)std::lrintf(d_i8 * 0.5f);
@@ -88,14 +87,14 @@ static inline float snap_int8_fine_delta(float d_dyadic) {
 /* Quantize one fine residual with NaN-safe clamping and exact INT8 [-127, 127] range guarantee. */
 static inline float quant_fine_one(float c, float yv, uint32_t fb, float fine_delta,
                                    float inv_d, float fhalf, float max_f,
-                                   bool int8_grid, int q_c, int half_step, uint8_t *u_out) {
+                                   bool use_i8_lut, int q_c, int half_step, uint8_t *u_out) {
     if (fb == 0u || fine_delta <= 0.0f) {
         if (u_out) *u_out = 0u;
         return c;
     }
     float fi = std::rintf((yv - c) * inv_d + fhalf);
     int u = !(fi >= 0.0f) ? 0 : (fi >= max_f ? (int)max_f : (int)fi);
-    if (int8_grid) {
+    if (use_i8_lut) {
         const int Lf_m1 = (1 << fb) - 1;
         int q = q_c + (2 * u - Lf_m1) * half_step;
         while (q > 127 && u > 0) {
@@ -115,7 +114,7 @@ static inline float quant_fine_one(float c, float yv, uint32_t fb, float fine_de
 
 /* Fit custom per-tensor empirical positive-quadrant pair LUT across all 4 LUT kinds.
  * For INT8 kinds, maps [0, max_quantile] directly onto [0, 127] (zero clipping, exact INT8 grid). */
-static bool fit_custom_quantile_lut(const float *W_rot, uint32_t rows_valid, uint32_t cols_valid,
+static bool fit_custom_quantile_lut(const float *stored_weights, uint32_t rows_valid, uint32_t cols_valid,
                                     uint32_t pr, uint32_t pc, const float *row_scales,
                                     uint8_t lut_kind, void *lut_out, ftq_internal::PairLutF32 &out_lut) {
     const size_t total = (size_t)rows_valid * (size_t)cols_valid;
@@ -129,7 +128,7 @@ static bool fit_custom_quantile_lut(const float *W_rot, uint32_t rows_valid, uin
         uint32_t r = (uint32_t)(idx / cols_valid);
         uint32_t c = (uint32_t)(idx % cols_valid);
         float sc = row_scales[r];
-        if (sc > 0.0f) samp[ns++] = std::fabs(W_rot[(size_t)r * pc + c] / sc);
+        if (sc > 0.0f) samp[ns++] = std::fabs(stored_weights[(size_t)r * pc + c] / sc);
     }
     (void)pr;
     if (ns == 0u) {
@@ -267,9 +266,9 @@ static uint32_t viterbi_exact_pass(const StateTable &st,
     const float fhalf = fb ? (float)(Lf - 1) * 0.5f : 0.0f;
     const float max_f = (float)(Lf - 1);
     const float inv_d = (fb && fine_delta > 0.0f) ? (1.0f / fine_delta) : 0.0f;
-    const int half_step = (st.int8_grid && fb) ? (int)std::lrintf(fine_delta * 32.0f) : 0;
+    const int half_step = (st.use_i8_lut && fb) ? (int)std::lrintf(fine_delta * 32.0f) : 0;
     const uint32_t M = st.lut_entries;
-    const uint16_t *idx4k = st.idx4k;
+    const uint16_t *signed_pair_index = st.signed_pair_index;
     float step_err[4u * FTQ_LUT_MAX_ENTRIES];
 
     uint32_t prev_end = 0;
@@ -311,10 +310,10 @@ static uint32_t viterbi_exact_pass(const StateTable &st,
             for (uint32_t m = 0; m < M; m++) {
                 float a = st.lut_a[m], b = st.lut_b[m];
                 int qa = st.lut_a_i8[m], qb = st.lut_b_i8[m];
-                float r0p = quant_fine_one( a, y0, fb, fine_delta, inv_d, fhalf, max_f, st.int8_grid,  qa, half_step, nullptr);
-                float r0n = quant_fine_one(-a, y0, fb, fine_delta, inv_d, fhalf, max_f, st.int8_grid, -qa, half_step, nullptr);
-                float r1p = quant_fine_one( b, y1, fb, fine_delta, inv_d, fhalf, max_f, st.int8_grid,  qb, half_step, nullptr);
-                float r1n = quant_fine_one(-b, y1, fb, fine_delta, inv_d, fhalf, max_f, st.int8_grid, -qb, half_step, nullptr);
+                float r0p = quant_fine_one( a, y0, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut,  qa, half_step, nullptr);
+                float r0n = quant_fine_one(-a, y0, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut, -qa, half_step, nullptr);
+                float r1p = quant_fine_one( b, y1, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut,  qb, half_step, nullptr);
+                float r1n = quant_fine_one(-b, y1, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut, -qb, half_step, nullptr);
                 float d0p = r0p - y0, d0n = r0n - y0;
                 float d1p = r1p - y1, d1n = r1n - y1;
                 float e0p = w0 * d0p * d0p, e0n = w0 * d0n * d0n;
@@ -333,7 +332,7 @@ static uint32_t viterbi_exact_pass(const StateTable &st,
                 uint32_t base = g << f;
                 for (uint32_t k = 0; k < H; k++) {
                     uint32_t s = base + k;
-                    ncost[s] = m + step_err[idx4k[s]];
+                    ncost[s] = m + step_err[signed_pair_index[s]];
                     bstep[s] = a;
                 }
             }
@@ -343,7 +342,7 @@ static uint32_t viterbi_exact_pass(const StateTable &st,
                 uint32_t base = g << f;
                 for (uint32_t k = 0; k < H; k++) {
                     uint32_t s = base + k;
-                    ncost[s] = m + step_err[idx4k[s]];
+                    ncost[s] = m + step_err[signed_pair_index[s]];
                 }
             }
         }
@@ -369,7 +368,7 @@ static double pack_and_recon_tile(const StateTable &st, const uint16_t states[12
     const float fhalf = fb ? (float)(Lf - 1) * 0.5f : 0.0f;
     const float max_f = (float)(Lf - 1);
     const float inv_d = (fb && fine_delta > 0.0f) ? (1.0f / fine_delta) : 0.0f;
-    const int half_step = (st.int8_grid && fb) ? (int)std::lrintf(fine_delta * 32.0f) : 0;
+    const int half_step = (st.use_i8_lut && fb) ? (int)std::lrintf(fine_delta * 32.0f) : 0;
 
     double se = 0.0, dnum = 0.0, dden = 0.0;
     uint8_t *fine_base = out_tile_bytes ? (out_tile_bytes + 2u * nc) : nullptr;
@@ -378,18 +377,18 @@ static double pack_and_recon_tile(const StateTable &st, const uint16_t states[12
         for (uint32_t i = 0; i < 8u; i++) {
             uint32_t j = r * 8u + i;
             uint16_t s = states[j];
-            uint16_t i4 = st.idx4k[s];
-            uint32_t m = i4 >> 2;
+            uint16_t pair_index = st.signed_pair_index[s];
+            uint32_t m = pair_index >> 2;
             int qc[2] = {
-                (i4 & 2u) ? -st.lut_a_i8[m] : st.lut_a_i8[m],
-                (i4 & 1u) ? -st.lut_b_i8[m] : st.lut_b_i8[m]
+                (pair_index & 2u) ? -st.lut_a_i8[m] : st.lut_a_i8[m],
+                (pair_index & 1u) ? -st.lut_b_i8[m] : st.lut_b_i8[m]
             };
             float cpair[2] = { st.v0[s], st.v1[s] };
             for (uint32_t p = 0; p < 2u; p++) {
                 uint32_t idx = r * 16u + 2u * i + p;
                 uint8_t u_code = 0u;
                 float rec = quant_fine_one(cpair[p], y[idx], fb, fine_delta, inv_d, fhalf, max_f,
-                                           st.int8_grid, qc[p], half_step, &u_code);
+                                           st.use_i8_lut, qc[p], half_step, &u_code);
                 urow[2u * i + p] = u_code;
                 if (fb) {
                     float t = (float)u_code - fhalf;
@@ -440,7 +439,7 @@ static uint16_t viterbi_beam_pass(const StateTable &st,
     const float fhalf = fb ? (float)(Lf - 1) * 0.5f : 0.0f;
     const float max_f = (float)(Lf - 1);
     const float inv_d = (fb && fine_delta > 0.0f) ? (1.0f / fine_delta) : 0.0f;
-    const int half_step = (st.int8_grid && fb) ? (int)std::lrintf(fine_delta * 32.0f) : 0;
+    const int half_step = (st.use_i8_lut && fb) ? (int)std::lrintf(fine_delta * 32.0f) : 0;
     const uint32_t total_bits = 16u * nc;
 
     uint16_t *cur_st = ws.cur_st;
@@ -486,14 +485,14 @@ static uint16_t viterbi_beam_pass(const StateTable &st,
             do {
                 uint32_t h = fval | sub;
                 uint32_t s = base | h;
-                uint16_t i4 = st.idx4k[s];
-                uint32_t m = i4 >> 2;
-                int q0 = (i4 & 2u) ? -st.lut_a_i8[m] : st.lut_a_i8[m];
-                int q1 = (i4 & 1u) ? -st.lut_b_i8[m] : st.lut_b_i8[m];
+                uint16_t pair_index = st.signed_pair_index[s];
+                uint32_t m = pair_index >> 2;
+                int q0 = (pair_index & 2u) ? -st.lut_a_i8[m] : st.lut_a_i8[m];
+                int q1 = (pair_index & 1u) ? -st.lut_b_i8[m] : st.lut_b_i8[m];
                 float r0 = quant_fine_one(st.v0[s], y0, fb, fine_delta, inv_d, fhalf, max_f,
-                                          st.int8_grid, q0, half_step, nullptr);
+                                          st.use_i8_lut, q0, half_step, nullptr);
                 float r1 = quant_fine_one(st.v1[s], y1, fb, fine_delta, inv_d, fhalf, max_f,
-                                          st.int8_grid, q1, half_step, nullptr);
+                                          st.use_i8_lut, q1, half_step, nullptr);
                 float d0 = r0 - y0, d1 = r1 - y1;
                 cands[ncands++] = { bc + w0 * d0 * d0 + w1 * d1 * d1, (b << 8) | h };
                 sub = (sub - free_m) & free_m;
@@ -559,16 +558,16 @@ static double viterbi_beam_tile(const StateTable &st,
  *   e^T H e = sum_k D[k] * (e_k + sum_{j < k} U[j, k] * e_j)^2
  * So quantizing left-to-right updates future target col k > j by:
  *   W_work[k] += (W_orig[j] - W_hat[j]) * U[j, k]. */
-static bool factor_ldlq(const float *H_in, uint32_t pc, float *D_out, float *U_out, uint32_t *strip_order_out) {
+static bool factor_ldlq(const float *H_in, uint32_t pc, float *D_out, float *U_out, uint32_t *tile_col_order_out) {
     size_t n2 = 0;
     if (!ftq_internal::safe_mul_size((size_t)pc, (size_t)pc, &n2)) return false;
-    uint32_t strips = pc / 16u;
+    uint32_t num_tile_cols = pc / 16u;
     double *L = static_cast<double *>(std::calloc(n2, sizeof(double)));
     double *D = static_cast<double *>(std::calloc(pc, sizeof(double)));
-    double *strip_trace = static_cast<double *>(std::calloc(strips > 0u ? strips : 1u, sizeof(double)));
+    double *tile_col_trace = static_cast<double *>(std::calloc(num_tile_cols > 0u ? num_tile_cols : 1u, sizeof(double)));
     uint32_t *col_perm = static_cast<uint32_t *>(std::malloc((size_t)pc * sizeof(uint32_t)));
-    if (!L || !D || !strip_trace || !col_perm) {
-        std::free(L); std::free(D); std::free(strip_trace); std::free(col_perm);
+    if (!L || !D || !tile_col_trace || !col_perm) {
+        std::free(L); std::free(D); std::free(tile_col_trace); std::free(col_perm);
         return false;
     }
 
@@ -577,21 +576,21 @@ static bool factor_ldlq(const float *H_in, uint32_t pc, float *D_out, float *U_o
     diag_mean = (pc > 0u && diag_mean > 0.0) ? (diag_mean / pc) : 1.0;
     const double damp = 1e-2 * diag_mean;
 
-    /* Sort 16-column strips in descending diagonal trace order before reverse Cholesky */
-    for (uint32_t tc = 0; tc < strips; tc++) {
-        strip_order_out[tc] = tc;
+    /* Sort 16-column tile columns in descending diagonal trace order before reverse Cholesky */
+    for (uint32_t tc = 0; tc < num_tile_cols; tc++) {
+        tile_col_order_out[tc] = tc;
         double tr = 0.0;
         for (uint32_t j = 0; j < 16u; j++) {
             uint32_t idx = tc * 16u + j;
             tr += (double)H_in[(size_t)idx * pc + idx];
         }
-        strip_trace[tc] = tr;
+        tile_col_trace[tc] = tr;
     }
-    std::stable_sort(strip_order_out, strip_order_out + strips, [&](uint32_t a, uint32_t b) {
-        return strip_trace[a] > strip_trace[b];
+    std::stable_sort(tile_col_order_out, tile_col_order_out + num_tile_cols, [&](uint32_t a, uint32_t b) {
+        return tile_col_trace[a] > tile_col_trace[b];
     });
-    for (uint32_t pos = 0; pos < strips; pos++) {
-        uint32_t tc = strip_order_out[pos];
+    for (uint32_t pos = 0; pos < num_tile_cols; pos++) {
+        uint32_t tc = tile_col_order_out[pos];
         for (uint32_t j = 0; j < 16u; j++) col_perm[pos * 16u + j] = tc * 16u + j;
     }
 
@@ -636,7 +635,7 @@ static bool factor_ldlq(const float *H_in, uint32_t pc, float *D_out, float *U_o
     }
     std::free(L);
     std::free(D);
-    std::free(strip_trace);
+    std::free(tile_col_trace);
     std::free(col_perm);
     return true;
 }
@@ -645,15 +644,15 @@ struct EncodeCtx {
     const ftq_format *fmt;
     const ftq_encode_opts *opts;
     const StateTable *st;
-    const float *W_rot;
+    const float *stored_weights;
     const float *col_imp;
     const float *U_ldlq; /* NULL unless FTQ_WEIGHT_LDLQ */
-    const uint32_t *strip_order; /* NULL unless FTQ_WEIGHT_LDLQ */
+    const uint32_t *tile_col_order; /* NULL unless FTQ_WEIGHT_LDLQ */
     uint32_t pr, pc, tile_rows, tiles_per_row;
-    const uint16_t *row_rates_q3;
-    const uint64_t *row_byte_offsets;
+    const uint16_t *tile_row_rates_q3;
+    const uint64_t *tile_row_byte_offsets;
     float *row_scales;
-    float *row_deltas;
+    float *tile_row_fine_deltas;
     uint8_t *payload;
     uint8_t *worker_ws_base;
     size_t per_worker_bytes;
@@ -706,7 +705,7 @@ static WorkerScratch bind_worker_scratch(uint8_t *base, uint32_t quality, uint32
     return ws;
 }
 
-static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32_t worker_id) {
+static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint32_t worker_id) {
     auto *c = static_cast<EncodeCtx *>(vctx);
     uint32_t wid = (worker_id < c->n_workers) ? worker_id : (worker_id % c->n_workers);
     WorkerScratch ws = bind_worker_scratch(c->worker_ws_base + (size_t)wid * c->per_worker_bytes,
@@ -715,18 +714,18 @@ static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32
 
     for (uint32_t tr = begin; tr < end; tr++) {
         uint32_t row0 = tr * FTQ_TILE_DIM;
-        uint16_t rq = c->row_rates_q3 ? c->row_rates_q3[tr] : c->fmt->rate_q3;
+        uint16_t rq = c->tile_row_rates_q3 ? c->tile_row_rates_q3[tr] : c->fmt->rate_q3;
         ftq_rate_spec rs{};
         ftq_rate_info(rq, &rs);
 
         float def_delta = rs.default_delta;
-        if (c->st->int8_grid && rs.fine_bits > 0u) {
+        if (c->st->use_i8_lut && rs.fine_bits > 0u) {
             def_delta = snap_int8_fine_delta(rs.default_delta * c->st->rms);
         }
         float delta = (c->fmt->fine_delta > 0.0f)
-                    ? (c->st->int8_grid && rs.fine_bits > 0u ? snap_int8_fine_delta(c->fmt->fine_delta) : c->fmt->fine_delta)
+                    ? (c->st->use_i8_lut && rs.fine_bits > 0u ? snap_int8_fine_delta(c->fmt->fine_delta) : c->fmt->fine_delta)
                     : def_delta;
-        uint8_t *tr_payload = c->payload + c->row_byte_offsets[tr];
+        uint8_t *tr_payload = c->payload + c->tile_row_byte_offsets[tr];
 
         if (!c->keep_initial_scales) {
             bool unrotated = (c->fmt->flags & FTQ_F_ROT_BOTH_128) == 0u;
@@ -736,7 +735,7 @@ static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32
                     c->row_scales[row0 + r] = 0.0f;
                     continue;
                 }
-                const float *wr = c->W_rot + (size_t)(row0 + r) * c->pc;
+                const float *wr = c->stored_weights + (size_t)(row0 + r) * c->pc;
                 double s2 = 0.0, wsum = 0.0;
                 float amax = 0.0f;
                 for (uint32_t col = 0; col < c->pc; col++) {
@@ -762,20 +761,20 @@ static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32
 
         for (uint32_t it = 0; it < iters; it++) {
             if (c->U_ldlq) {
-                std::memcpy(ws.w_work, c->W_rot + (size_t)row0 * c->pc, (size_t)16u * c->pc * sizeof(float));
+                std::memcpy(ws.w_work, c->stored_weights + (size_t)row0 * c->pc, (size_t)16u * c->pc * sizeof(float));
             }
             double row_num[16] = {0}, row_den[16] = {0};
             double dnum = 0.0, dden = 0.0;
 
             for (uint32_t pos = 0; pos < c->tiles_per_row; pos++) {
-                uint32_t tc = c->strip_order ? c->strip_order[pos] : pos;
+                uint32_t tc = c->tile_col_order ? c->tile_col_order[pos] : pos;
                 float y[256], wimp[256], recon[256];
                 for (uint32_t r = 0; r < 16u; r++) {
                     bool row_pad = c->unrotated_rows && (row0 + r >= c->fmt->rows);
                     float sc = c->row_scales[row0 + r];
                     float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
                     const float *src_r = c->U_ldlq ? (ws.w_work + (size_t)r * c->pc)
-                                                   : (c->W_rot + (size_t)(row0 + r) * c->pc);
+                                                   : (c->stored_weights + (size_t)(row0 + r) * c->pc);
                     for (uint32_t col = 0; col < 16u; col++) {
                         uint32_t gc = tc * 16u + col;
                         y[r * 16u + col] = row_pad ? 0.0f : (src_r[gc] * inv_sc);
@@ -791,18 +790,18 @@ static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32
                                       c->beam, ws, tile_out, recon, &dnum, &dden);
                 }
 
-                /* Block-LDLQ error feedback to future strips in strip_order using RAW error (W_orig - W_hat) * U[j, k] */
+                /* Block-LDLQ error feedback to future tile columns in tile_col_order using RAW error (W_orig - W_hat) * U[j, k] */
                 if (c->U_ldlq && pos + 1u < c->tiles_per_row) {
                     for (uint32_t r = 0; r < 16u; r++) {
                         float sc = c->row_scales[row0 + r];
-                        const float *orig_r = c->W_rot + (size_t)(row0 + r) * c->pc;
+                        const float *orig_r = c->stored_weights + (size_t)(row0 + r) * c->pc;
                         float *wr = ws.w_work + (size_t)r * c->pc;
                         for (uint32_t j = 0; j < 16u; j++) {
                             uint32_t gj = tc * 16u + j;
                             float err = orig_r[gj] - sc * recon[r * 16u + j];
                             const float *uj = c->U_ldlq + (size_t)gj * c->pc;
                             for (uint32_t fpos = pos + 1u; fpos < c->tiles_per_row; fpos++) {
-                                uint32_t ftc = c->strip_order ? c->strip_order[fpos] : fpos;
+                                uint32_t ftc = c->tile_col_order ? c->tile_col_order[fpos] : fpos;
                                 uint32_t fc0 = ftc * 16u;
                                 for (uint32_t k = 0; k < 16u; k++) wr[fc0 + k] += err * uj[fc0 + k];
                             }
@@ -813,7 +812,7 @@ static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32
                 for (uint32_t r = 0; r < 16u; r++) {
                     if (c->unrotated_rows && (row0 + r >= c->fmt->rows)) continue;
                     const float *orig_r = c->U_ldlq ? (ws.w_work + (size_t)r * c->pc)
-                                                    : (c->W_rot + (size_t)(row0 + r) * c->pc);
+                                                    : (c->stored_weights + (size_t)(row0 + r) * c->pc);
                     for (uint32_t col = 0; col < 16u; col++) {
                         uint32_t gc = tc * 16u + col;
                         double wi = c->col_imp ? (double)c->col_imp[gc] : 1.0;
@@ -842,11 +841,11 @@ static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32
                     float hi_d = 2.00f * def_delta;
                     if (new_d < lo_d) new_d = lo_d;
                     if (new_d > hi_d) new_d = hi_d;
-                    delta = c->st->int8_grid ? snap_int8_fine_delta(new_d) : new_d;
+                    delta = c->st->use_i8_lut ? snap_int8_fine_delta(new_d) : new_d;
                 }
             }
         }
-        c->row_deltas[tr] = rs.fine_bits ? delta : 0.0f;
+        c->tile_row_fine_deltas[tr] = rs.fine_bits ? delta : 0.0f;
     }
 }
 
@@ -929,7 +928,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         }
     }
 
-    /* Workspace layout: [W_rot: pr*pc floats][worker_ws: n_workers * per_worker_bytes] */
+    /* Workspace layout: [stored_weights: pr*pc floats][worker_ws: n_workers * per_worker_bytes] */
     size_t w_elems = 0, w_bytes = 0, w_aligned = 0, workers_bytes = 0, need_ws = 0;
     const size_t per_worker = compute_worker_scratch_bytes(opts.quality, pc, has_ldlq);
     if (!ftq_internal::safe_mul_size((size_t)pr, (size_t)pc, &w_elems) ||
@@ -949,20 +948,20 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         own_ws = true;
     }
     uint8_t *ws_aligned = reinterpret_cast<uint8_t *>(((uintptr_t)ws_raw + 63u) & ~(uintptr_t)63u);
-    float *W_rot = reinterpret_cast<float *>(ws_aligned);
+    float *stored_weights = reinterpret_cast<float *>(ws_aligned);
     uint8_t *worker_ws_base = ws_aligned + ((w_bytes + 63u) & ~63ull);
-    std::memset(W_rot, 0, w_bytes);
+    std::memset(stored_weights, 0, w_bytes);
 
     for (uint32_t r = 0; r < fmt->rows; r++) {
-        std::memcpy(W_rot + (size_t)r * pc, src + (ptrdiff_t)r * sstride, (size_t)fmt->cols * sizeof(float));
+        std::memcpy(stored_weights + (size_t)r * pc, src + (ptrdiff_t)r * sstride, (size_t)fmt->cols * sizeof(float));
     }
 
-    /* Optional Hadamard rotations: W_rot = R_out * W * R_in^T, where R = H_128 diag(s) */
+    /* Optional Hadamard rotations: stored_weights = R_out * W * R_in^T, where R = H_128 diag(s) */
     const auto &kt = ftq_internal::get_kernels();
     if (fmt->flags & FTQ_F_ROT_IN_128) {
         generate_packed_signs(opts.sign_seed ^ 0xA5A5A5A5A5A5A5A5ull, pc, out->signs_in);
         for (uint32_t r = 0; r < fmt->rows; r++) {
-            kt.fwht128_f32(W_rot + (size_t)r * pc, pc / FTQ_FWHT_BLOCK, out->signs_in, 1);
+            kt.fwht128_f32(stored_weights + (size_t)r * pc, pc / FTQ_FWHT_BLOCK, out->signs_in, 1);
         }
     }
     if (fmt->flags & FTQ_F_ROT_OUT_128) {
@@ -972,29 +971,29 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
             uint32_t base_r = rb * FTQ_FWHT_BLOCK;
             const uint8_t *s_ptr = out->signs_out + base_r / 8u;
             for (uint32_t c = 0; c < pc; c++) {
-                for (uint32_t i = 0; i < FTQ_FWHT_BLOCK; i++) col[i] = W_rot[(size_t)(base_r + i) * pc + c];
+                for (uint32_t i = 0; i < FTQ_FWHT_BLOCK; i++) col[i] = stored_weights[(size_t)(base_r + i) * pc + c];
                 kt.fwht128_f32(col, 1u, s_ptr, 1);
-                for (uint32_t i = 0; i < FTQ_FWHT_BLOCK; i++) W_rot[(size_t)(base_r + i) * pc + c] = col[i];
+                for (uint32_t i = 0; i < FTQ_FWHT_BLOCK; i++) stored_weights[(size_t)(base_r + i) * pc + c] = col[i];
             }
         }
     }
 
     float *col_imp = nullptr;
     float *U_ldlq = nullptr;
-    uint32_t *strip_order = nullptr;
+    uint32_t *tile_col_order = nullptr;
     float *row_scales = nullptr;
-    uint64_t *row_offsets = nullptr;
-    float *row_deltas = nullptr;
+    uint64_t *tile_row_byte_offsets = nullptr;
+    float *tile_row_fine_deltas = nullptr;
     StateTable *st_tab = nullptr;
     ftq_status ret = FTQ_OK;
 
     auto cleanup = [&]() {
         std::free(col_imp);
         std::free(U_ldlq);
-        std::free(strip_order);
+        std::free(tile_col_order);
         std::free(row_scales);
-        std::free(row_offsets);
-        std::free(row_deltas);
+        std::free(tile_row_byte_offsets);
+        std::free(tile_row_fine_deltas);
         std::free(st_tab);
         if (own_ws) std::free(ws_raw);
     };
@@ -1010,8 +1009,8 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         float *H_use = static_cast<float *>(std::calloc(pc2, sizeof(float)));
         col_imp = static_cast<float *>(std::malloc((size_t)pc * sizeof(float)));
         U_ldlq  = static_cast<float *>(std::malloc(pc2 * sizeof(float)));
-        strip_order = static_cast<uint32_t *>(std::malloc((size_t)tiles_per_row * sizeof(uint32_t)));
-        if (!H_use || !col_imp || !U_ldlq || !strip_order) { std::free(H_use); cleanup(); return FTQ_E_OUT_OF_MEMORY; }
+        tile_col_order = static_cast<uint32_t *>(std::malloc((size_t)tiles_per_row * sizeof(uint32_t)));
+        if (!H_use || !col_imp || !U_ldlq || !tile_col_order) { std::free(H_use); cleanup(); return FTQ_E_OUT_OF_MEMORY; }
         for (uint32_t r = 0; r < fmt->cols; r++) {
             std::memcpy(H_use + (size_t)r * pc, opts.weights_imp + (size_t)r * fmt->cols,
                         (size_t)fmt->cols * sizeof(float));
@@ -1030,7 +1029,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
                 }
             }
         }
-        bool ok = factor_ldlq(H_use, pc, col_imp, U_ldlq, strip_order);
+        bool ok = factor_ldlq(H_use, pc, col_imp, U_ldlq, tile_col_order);
         std::free(H_use);
         if (!ok) { cleanup(); return FTQ_E_OUT_OF_MEMORY; }
         if (has_col_pad) {
@@ -1059,23 +1058,23 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     }
 
     row_scales  = static_cast<float *>(std::calloc(pr, sizeof(float)));
-    row_offsets = static_cast<uint64_t *>(std::calloc(tile_rows, sizeof(uint64_t)));
-    row_deltas  = static_cast<float *>(std::calloc(tile_rows, sizeof(float)));
+    tile_row_byte_offsets = static_cast<uint64_t *>(std::calloc(tile_rows, sizeof(uint64_t)));
+    tile_row_fine_deltas  = static_cast<float *>(std::calloc(tile_rows, sizeof(float)));
     st_tab      = static_cast<StateTable *>(std::malloc(sizeof(StateTable)));
-    if (!row_scales || !row_offsets || !row_deltas || !st_tab) { cleanup(); return FTQ_E_OUT_OF_MEMORY; }
+    if (!row_scales || !tile_row_byte_offsets || !tile_row_fine_deltas || !st_tab) { cleanup(); return FTQ_E_OUT_OF_MEMORY; }
 
     const uint32_t valid_r = rot_out ? pr : fmt->rows;
     const uint32_t valid_c = rot_in  ? pc : fmt->cols;
     for (uint32_t r = 0; r < valid_r; r++) {
         double s2 = 0.0;
-        const float *wr = W_rot + (size_t)r * pc;
+        const float *wr = stored_weights + (size_t)r * pc;
         for (uint32_t c = 0; c < valid_c; c++) s2 += (double)wr[c] * wr[c];
         row_scales[r] = (float)std::sqrt(s2 / (double)valid_c);
     }
 
     ftq_internal::PairLutF32 lut_f32{};
     if (opts.fit_custom_lut) {
-        if (!fit_custom_quantile_lut(W_rot, valid_r, valid_c, pr, pc, row_scales,
+        if (!fit_custom_quantile_lut(stored_weights, valid_r, valid_c, pr, pc, row_scales,
                                      fmt->lut_kind, out->lut_out, lut_f32)) {
             cleanup();
             return FTQ_E_OUT_OF_MEMORY;
@@ -1088,12 +1087,12 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, builtin_lut, lut_f32);
     }
 
-    const bool int8_grid = ftq_internal::is_lut_int8(fmt->lut_kind);
-    build_state_table(lut_f32, int8_grid, *st_tab);
+    const bool use_i8_lut = ftq_internal::is_lut_int8(fmt->lut_kind);
+    build_state_table(lut_f32, use_i8_lut, *st_tab);
 
     uint64_t acc_off = 0;
     for (uint32_t tr = 0; tr < tile_rows; tr++) {
-        row_offsets[tr] = acc_off;
+        tile_row_byte_offsets[tr] = acc_off;
         uint16_t rq = (fmt->flags & FTQ_F_VAR_RATE) ? (opts.row_rates_q3 ? opts.row_rates_q3[tr] : fmt->rate_q3) : fmt->rate_q3;
         acc_off += (uint64_t)tiles_per_row * 4u * (uint64_t)rq;
     }
@@ -1102,18 +1101,18 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     ectx.fmt = fmt;
     ectx.opts = &opts;
     ectx.st = st_tab;
-    ectx.W_rot = W_rot;
+    ectx.stored_weights = stored_weights;
     ectx.col_imp = col_imp;
     ectx.U_ldlq = U_ldlq;
-    ectx.strip_order = strip_order;
+    ectx.tile_col_order = tile_col_order;
     ectx.pr = pr;
     ectx.pc = pc;
     ectx.tile_rows = tile_rows;
     ectx.tiles_per_row = tiles_per_row;
-    ectx.row_rates_q3 = (fmt->flags & FTQ_F_VAR_RATE) ? opts.row_rates_q3 : nullptr;
-    ectx.row_byte_offsets = row_offsets;
+    ectx.tile_row_rates_q3 = (fmt->flags & FTQ_F_VAR_RATE) ? opts.row_rates_q3 : nullptr;
+    ectx.tile_row_byte_offsets = tile_row_byte_offsets;
     ectx.row_scales = row_scales;
-    ectx.row_deltas = row_deltas;
+    ectx.tile_row_fine_deltas = tile_row_fine_deltas;
     ectx.payload = out->payload;
     ectx.worker_ws_base = worker_ws_base;
     ectx.per_worker_bytes = per_worker;
@@ -1123,22 +1122,22 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     ectx.unrotated_rows = !rot_out;
 
     if (exec && exec->pfor && tile_rows > 1u) {
-        exec->pfor(exec->pfor_ctx, encode_tilerow_task, &ectx, tile_rows);
+        exec->pfor(exec->pfor_ctx, encode_tile_row_task, &ectx, tile_rows);
     } else {
-        encode_tilerow_task(&ectx, 0u, tile_rows, 0u);
+        encode_tile_row_task(&ectx, 0u, tile_rows, 0u);
     }
 
     /* For static rate with fine_bits > 0, reconcile one consistent tensor fine_delta */
     ftq_rate_spec rs_nom{};
     ftq_rate_info(fmt->rate_q3, &rs_nom);
     float final_delta = (fmt->fine_delta > 0.0f)
-                      ? (int8_grid && rs_nom.fine_bits > 0u ? snap_int8_fine_delta(fmt->fine_delta) : fmt->fine_delta)
-                      : (int8_grid && rs_nom.fine_bits > 0u ? snap_int8_fine_delta(rs_nom.default_delta * st_tab->rms) : rs_nom.default_delta);
+                      ? (use_i8_lut && rs_nom.fine_bits > 0u ? snap_int8_fine_delta(fmt->fine_delta) : fmt->fine_delta)
+                      : (use_i8_lut && rs_nom.fine_bits > 0u ? snap_int8_fine_delta(rs_nom.default_delta * st_tab->rms) : rs_nom.default_delta);
     if (!(fmt->flags & FTQ_F_VAR_RATE) && rs_nom.fine_bits > 0u && fmt->fine_delta == 0.0f) {
         double dsum = 0.0;
-        for (uint32_t tr = 0; tr < tile_rows; tr++) dsum += row_deltas[tr];
+        for (uint32_t tr = 0; tr < tile_rows; tr++) dsum += tile_row_fine_deltas[tr];
         final_delta = (float)(dsum / (double)tile_rows);
-        if (int8_grid) final_delta = snap_int8_fine_delta(final_delta);
+        if (use_i8_lut) final_delta = snap_int8_fine_delta(final_delta);
         ftq_format fmt_locked = *fmt;
         fmt_locked.fine_delta = final_delta;
         ftq_encode_opts opts_final = opts;
@@ -1147,9 +1146,9 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         ectx.opts = &opts_final;
         ectx.keep_initial_scales = true;
         if (exec && exec->pfor && tile_rows > 1u) {
-            exec->pfor(exec->pfor_ctx, encode_tilerow_task, &ectx, tile_rows);
+            exec->pfor(exec->pfor_ctx, encode_tile_row_task, &ectx, tile_rows);
         } else {
-            encode_tilerow_task(&ectx, 0u, tile_rows, 0u);
+            encode_tile_row_task(&ectx, 0u, tile_rows, 0u);
         }
     }
 
@@ -1166,8 +1165,8 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
 
     if (fmt->flags & FTQ_F_VAR_RATE) {
         for (uint32_t tr = 0; tr < tile_rows; tr++) {
-            out->row_meta[tr].byte_offset = row_offsets[tr];
-            out->row_meta[tr].fine_delta  = row_deltas[tr];
+            out->row_meta[tr].byte_offset = tile_row_byte_offsets[tr];
+            out->row_meta[tr].fine_delta  = tile_row_fine_deltas[tr];
             out->row_meta[tr].rate_q3     = opts.row_rates_q3 ? opts.row_rates_q3[tr] : fmt->rate_q3;
             out->row_meta[tr].reserved[0] = 0u;
             out->row_meta[tr].reserved[1] = 0u;

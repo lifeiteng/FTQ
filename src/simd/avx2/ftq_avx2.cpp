@@ -64,7 +64,7 @@ Row coarse_row(const uint32_t *cw, unsigned nc, unsigned row, const PairLutF32 &
     return {{_mm256_permute2f128_ps(lo, hi, 0x20), _mm256_permute2f128_ps(lo, hi, 0x31)}};
 }
 
-Row fine_row(const uint8_t *tile, unsigned nc, unsigned fb, unsigned row) {
+Row unpack_fine_codes_row(const uint8_t *tile, unsigned nc, unsigned fb, unsigned row) {
     uint8_t codes[16];
     ftq_unpack_fine_row16(tile + 2 * nc, row, fb, codes);
     const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i *>(codes));
@@ -88,7 +88,7 @@ void decode_tile_f32_avx2(const uint8_t *tile, uint32_t nc, uint32_t fb, float d
     for (unsigned r = 0; r < rows; ++r) {
         Row weights = coarse_row(cw, nc, r, lut);
         if (fb) {
-            const Row fine = fine_row(tile, nc, fb, r);
+            const Row fine = unpack_fine_codes_row(tile, nc, fb, r);
             for (unsigned p = 0; p < 16 / lanes; ++p) {
                 const Vec offset = _mm256_sub_ps(fine.part[p], half);
                 weights.part[p] = _mm256_add_ps(weights.part[p], _mm256_mul_ps(offset, _mm256_set1_ps(delta)));
@@ -103,9 +103,9 @@ void decode_tile_f32_avx2(const uint8_t *tile, uint32_t nc, uint32_t fb, float d
     }
 }
 
-void gemv_tilerow_f32_avx2(const uint8_t *tiles, uint32_t count, uint32_t nc, uint32_t fb,
-                          float delta, const PairLutF32 &lut, const float *scales, const float *x,
-                          float *y, uint32_t rows) {
+void gemv_tile_row_f32_avx2(const uint8_t *tiles, uint32_t count, uint32_t nc, uint32_t fb,
+                           float delta, const PairLutF32 &lut, const float *scales, const float *x,
+                           float *y, uint32_t rows) {
     const size_t bytes = 2 * nc + 32 * fb;
     Vec coarse_acc[16]{}, fine_acc[16]{};
     Vec xsum = _mm256_set1_ps(0.0f);
@@ -123,7 +123,7 @@ void gemv_tilerow_f32_avx2(const uint8_t *tiles, uint32_t count, uint32_t nc, ui
             for (unsigned p = 0; p < 16 / lanes; ++p)
                 coarse_acc[r] = multiply_add(coarse_acc[r], coarse.part[p], input.part[p]);
             if (fb) {
-                const Row fine = fine_row(tile, nc, fb, r);
+                const Row fine = unpack_fine_codes_row(tile, nc, fb, r);
                 for (unsigned p = 0; p < 16 / lanes; ++p)
                     fine_acc[r] = multiply_add(fine_acc[r], fine.part[p], input.part[p]);
             }
@@ -176,7 +176,7 @@ void fwht128_f32_avx2(float *data, size_t blocks, const uint8_t *signs, int pre_
 void register_avx2_kernels(KernelTable &kt) {
     kt.isa_bits |= FTQ_CPU_AVX2;
     kt.decode_tile_f32 = decode_tile_f32_avx2;
-    kt.gemv_tilerow_f32 = gemv_tilerow_f32_avx2;
+    kt.gemv_tile_row_f32 = gemv_tile_row_f32_avx2;
     kt.fwht128_f32 = fwht128_f32_avx2;
 }
 

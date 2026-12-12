@@ -115,10 +115,11 @@ typedef int32_t ftq_status;
 
 /* LUT storage dtype (positive-quadrant magnitude pairs, signs folded via hash XOR 0x80008000u).
  * INT8 kinds store exact integer magnitudes in [0, 127]; decoded values are q_i8 * (1/64) in
- * normalized coordinates so IEEE FP16 conversion is 100% lossless and dequant_i8 is single-pass exact. */
+ * normalized coordinates so IEEE FP16 conversion is lossless and coarse-only dequant_i8 uses
+ * exact integer LUT codes without per-row absmax requantization. */
 #define FTQ_LUT_INT8_1024    0u  /* 1024 x int8[2] (2048 bytes) - default: exact INT8 grid for W8A8 Prefill + lossless half2 Decode */
 #define FTQ_LUT_INT8_512     1u  /*  512 x int8[2] (1024 bytes) - compact 1 KB exact INT8 grid */
-#define FTQ_LUT_FP16_1024    2u  /* 1024 x half2   (4096 bytes) - high-precision FP16 grid (best for 6-8 bpw / FP16 Prefill) */
+#define FTQ_LUT_FP16_1024    2u  /* 1024 x half2   (4096 bytes) - high-precision FP16 grid (best for 5.5-8 bpw / FP16 Prefill) */
 #define FTQ_LUT_FP16_512     3u  /*  512 x half2   (2048 bytes) - compact 2 KB FP16 grid */
 
 /* Explicit codebook provenance (lut_id + lut_version in ftq_format and 64B .ftq header).
@@ -249,16 +250,16 @@ typedef struct ftq_format {
     uint16_t rate_q3;         /* Static rate_q3 (8..64), or mean target if FTQ_F_VAR_RATE */
     uint8_t  lut_kind;        /* FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_FP16_1024, or FTQ_LUT_FP16_512 */
     uint8_t  scale_kind;      /* FTQ_SCALE_FP16 or FTQ_SCALE_FP32 */
-    float    fine_delta;      /* Static fine step (0.0f = use per-row or canonical default) */
+    float    fine_delta;      /* Static fine step (0.0f = canonical default; ignored when FTQ_F_VAR_RATE uses row_meta[tr].fine_delta) */
     uint16_t lut_id;          /* Explicit codebook ID: FTQ_LUT_ID_GAUSS_FIB (1) or FTQ_LUT_ID_CUSTOM (0) */
     uint16_t lut_version;     /* Explicit codebook revision: FTQ_LUT_VER_V1 (1) for built-in, 0 for custom */
 } ftq_format;
 
 /* Per-tile-row metadata (16 bytes, fixed POD).
- * Required for FTQ_F_VAR_RATE (num_tile_rows entries); optional for static rate. */
+ * Required for FTQ_F_VAR_RATE (num_tile_rows entries); ignored when FTQ_F_VAR_RATE is unset. */
 typedef struct ftq_row_meta {
     uint64_t byte_offset;     /* Byte offset into payload for this tile-row's tiles */
-    float    fine_delta;      /* Fine step for this tile-row (0.0f when fine_bits == 0) */
+    float    fine_delta;      /* Fine step for this tile-row (0.0f = canonical default when fine_bits > 0, or 0.0f when fine_bits == 0) */
     uint16_t rate_q3;         /* Exact rate_q3 (8..64) for this tile-row */
     uint8_t  reserved[2];     /* Must be 0 */
 } ftq_row_meta;
@@ -273,7 +274,7 @@ typedef struct ftq_tensor {
     const void         *lut;            /* Non-NULL active LUT: resolved built-in pointer (ftq_builtin_lut_resolve) or custom LUT buffer */
     const uint8_t      *signs_in;       /* Packed bit signs (padded_cols / 8 bytes), if ROT_IN_128 */
     const uint8_t      *signs_out;      /* Packed bit signs (padded_rows / 8 bytes), if ROT_OUT_128 */
-    const ftq_row_meta *row_meta;       /* num_tile_rows entries if FTQ_F_VAR_RATE, else NULL */
+    const ftq_row_meta *row_meta;       /* num_tile_rows entries when FTQ_F_VAR_RATE is set (ignored for static rate; may be NULL) */
 } ftq_tensor;
 
 /* ========================================================================= */

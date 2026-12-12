@@ -1,6 +1,6 @@
 # FTQ v1.0 Binary Format Specification (`.ftq`)
 
-This document specifies the exact bit-level representation of **FTQ v1.0** (`ABI_VERSION = 1`) tensors so that any conforming decoder in C, C++, Rust, Python, Metal, or CUDA produces **bit-identical** decoded weights in the stored domain.
+This document specifies the exact bit-level representation of **FTQ v1.0** (`FTQ_FORMAT_VERSION = 1`, `FTQ_ABI_VERSION = 1`) tensors so that any conforming decoder in C, C++, Rust, Python, Metal, or CUDA produces **bit-identical** decoded weights in the stored domain.
 
 ---
 
@@ -70,7 +70,7 @@ uint32_t pair_h2 = lut_half2[idx] ^ (h & 0x80008000u);
 Four symmetric canonical built-in Gaussian pair tables (`M = 1024` or `512`):
 - `u_m = 0.5 + 0.5 * (m + 0.5) / M`
 - `v_m = 0.5 + 0.5 * frac(m * phi + 0.5 / M)`, where `phi = (sqrt(5) - 1) / 2`
-- `FTQ_LUT_INT8_1024` (default, 2 KB) and `FTQ_LUT_INT8_512` (1 KB): quantized to exact integer magnitudes `q_i8 ∈ [0..127]`, mapped losslessly into FP16/FP32 by exact dyadic factor `2^-6` (`1/64`) so Prefill `dequant_i8` is single-pass exact and Decode `half2` GEMV runs with zero extra instructions.
+- `FTQ_LUT_INT8_1024` (default, 2 KB) and `FTQ_LUT_INT8_512` (1 KB): quantized to exact integer magnitudes `q_i8 ∈ [0..127]`, mapped losslessly into FP16/FP32 by exact dyadic factor `2^-6` (`1/64`) so Decode `half2` GEMV runs with zero extra instructions and `dequant_i8` can use the exact INT8 grid path when tile-row eligible (with per-row `absmax / 127` fallback if an element overflows `[-127, 127]`).
 - `FTQ_LUT_FP16_1024` (4 KB) and `FTQ_LUT_FP16_512` (2 KB): `(Phi^-1(u_m), Phi^-1(v_m))` rounded to IEEE binary16 with sign bit cleared (ideal for 6–8 bpw or FP16/BF16 Prefill).
 
 ### 3.3 Plane-Major Coalesced Fine Sub-Planes (`32 * fine_bits` bytes)
@@ -128,8 +128,9 @@ Sections (each padded to 16-byte boundary; zero-copy `ftq_blob_read` requires th
   - Offset `8..11`: `float fine_delta` (finite `>= 0.0f`)
   - Offset `12..13`: `uint16_t rate_q3` (`8..64`)
   - Offset `14..15`: `uint8_t reserved[2]` (must be `0, 0`)
-- **Exact INT8 Grid Rule (`dequant_i8`)**:
-  - A tile-row uses single-pass lossless INT8 dequant (`scale = row_scale / 64`, `q8 ∈ [-127, 127]`) iff `lut_kind ∈ {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512}` AND (`fine_bits == 0` OR `0 <= fine_delta <= 256.0` with `fine_delta * 64` an exact non-negative even integer `2 * half_step` within `1e-4`). Otherwise all backends (CPU, Metal, CUDA) fall back identically per tile-row to two-pass per-row absmax quantization over the requested extent.
+- **Exact INT8 Grid Eligibility & Per-Row Overflow Fallback (`dequant_i8`)**:
+  - **Tile-row eligibility (`i8_grid_eligible`)**: A tile-row is eligible for the exact INT8 grid path iff `lut_kind ∈ {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512}` AND (`fine_bits == 0` OR effective `fine_delta` is finite in `[0.0, 256.0]` with `fine_delta * 64` within `1e-4` of a non-negative even integer `2 * half_step`).
+  - **Per-row overflow (`i8_grid_overflow`) & per-row absmax fallback (`row_absmax` / `requantize`)**: Within an eligible tile-row, each matrix row decodes directly onto the INT8 grid with output scale `dst_row_scales[r] = stored_row_scale[r] / 64` whenever every element across the requested column extent lies in `[-127, 127]` (`-128` counts as overflow). Any individual matrix row containing an out-of-range code — as well as every row of an ineligible (off-grid) tile-row — independently falls back per row to `absmax / 127` requantization over the requested column extent (writing `0` codes and `0.0f` scale when `absmax == 0`). All backends (CPU, Metal, CUDA) match identically.
 - **Rotated Prefill GEMM Contract (`FTQ_DECODE_PADDED`)**:
   - For non-128-multiple matrices with `FTQ_F_ROT_IN_128` or `FTQ_F_ROT_OUT_128`, stored rotated weights are non-zero in the padded region `[padded_rows, padded_cols]`. Prefill GEMM MUST request `FTQ_DECODE_PADDED` (combined with `FTQ_DECODE_KEEP_ROTATED` for FP32/FP16, optional for INT8): zero-pad `X[M, K]` to `[M, padded_cols]` → input FWHT-128 → GEMM against full `[padded_rows, padded_cols]` stored weights (applying row & token scales before output rotation) → inverse output FWHT-128 → crop to `[M, rows]`.
 

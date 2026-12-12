@@ -55,7 +55,7 @@ FTQ_API ftq_status ftq_metal_gemv_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor
  *   - ftq_metal_encode_gemv_f16: FP16 [cols] -> FP16 [rows] in caller MTLBuffers (validates bounds,
  *     alignment, device match, and overlap including offset 0; handles rotation automatically).
  *   - ftq_metal_encode_dequant_i8: INT8 [out_rows, out_cols] + FP32 scales [out_rows] into MTLBuffers.
- *   - ftq_metal_encode_dequant_f16: FP16 [out_rows, out_cols] into MTLBuffer. */
+ *   - ftq_metal_encode_decode_f16 (compat alias: ftq_metal_encode_dequant_f16): FP16 [out_rows, out_cols] into MTLBuffer. */
 FTQ_API ftq_status ftq_metal_encode_gemv_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                              void *mtl_cmd_buf,
                                              void *mtl_buf_x, size_t off_x,
@@ -66,6 +66,12 @@ FTQ_API ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *ctx, const ftq_met
                                                ptrdiff_t dst_row_stride_bytes,
                                                void *mtl_buf_scales, size_t off_scales,
                                                uint32_t decode_flags);
+FTQ_API ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
+                                               void *mtl_cmd_buf,
+                                               void *mtl_buf_f16, size_t off_f16,
+                                               ptrdiff_t dst_row_stride_bytes,
+                                               uint32_t decode_flags);
+/* Backward-compatible alias for ftq_metal_encode_decode_f16. */
 FTQ_API ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                                 void *mtl_cmd_buf,
                                                 void *mtl_buf_f16, size_t off_f16,
@@ -91,14 +97,17 @@ FTQ_API ftq_status ftq_metal_encode_fwht128_batch_f16(ftq_metal_ctx *ctx, void *
 FTQ_API ftq_status ftq_metal_decode_f32(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                         float *dst, uint32_t decode_flags);
 
-/* Execute Metal dequantize to host INT8 [rows, cols] + FP32 row scales [rows] (rotated domain).
- * Single-pass exact lossless for exact INT8 grid; two-pass absmax fallback otherwise. */
+/* Execute Metal dequantize to host INT8 [rows, cols] + FP32 row scales [rows] (stored domain).
+ * Eligible INT8-grid rows without [-127, 127] overflow keep stored_row_scale / 64; off-grid
+ * tile-rows and overflowing rows fall back to per-row absmax requantization. */
 FTQ_API ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                         int8_t *dst_q8, float *dst_row_scales);
 
-/* Benchmark helper: runs `iters` cold-rotated Metal GEMV dispatches and reports min GPU time (us). */
+/* Benchmark helper: runs `iters` cold-rotated Metal GEMV dispatches and reports min GPU time (us)
+ * and decimal payload read bandwidth (payload_bytes / (best_us * 1000) GB/s). */
 FTQ_API ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
-                                        uint32_t iters, double *out_best_us, double *out_gbps);
+                                        uint32_t iters, double *out_best_us,
+                                        double *out_payload_gbytes_per_sec);
 
 #ifdef __cplusplus
 }

@@ -254,7 +254,7 @@ def _get_builtin_lut(lut_kind: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray,
 
 
 def _fit_custom_lut_torch(
-    W_rot: torch.Tensor,
+    stored_weights: torch.Tensor,
     valid_r: int,
     valid_c: int,
     row_scales: torch.Tensor,
@@ -262,7 +262,7 @@ def _fit_custom_lut_torch(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Fit empirical positive-quadrant pair LUT on GPU and return (a, b, qa, qb, raw_bytes)."""
     M = _lut_entries(lut_kind)
-    sub = W_rot[:valid_r, :valid_c]
+    sub = stored_weights[:valid_r, :valid_c]
     sc = row_scales[:valid_r, None]
     valid_mask = sc > 0
     normed = torch.where(valid_mask, sub.abs() / torch.where(valid_mask, sc, torch.ones_like(sc)), torch.zeros_like(sub))
@@ -299,7 +299,7 @@ def _fit_custom_lut_torch(
 
 
 def _factor_ldlq_torch(H: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Reverse-index Cholesky H = U D U^T in FP64 with descending strip-16 trace order."""
+    """Reverse-index Cholesky H = U D U^T in FP64 with descending 16-column tile-column trace order."""
     orig_dev = H.device
     calc_dev = torch.device("cpu") if orig_dev.type == "mps" else orig_dev
     pc = H.shape[0]
@@ -312,12 +312,12 @@ def _factor_ldlq_torch(H: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, tor
     if not math.isfinite(diag_mean) or diag_mean <= 0.0:
         diag_mean = 1.0
     damp = 1e-2 * diag_mean
-    # Order 16-column strips by descending Hessian diagonal trace before reverse Cholesky
-    strip_trace = diag.reshape(tiles_per_row, 16).sum(dim=1)
-    perm_strips_cpu = torch.argsort(strip_trace.to("cpu"), descending=True, stable=True)
-    perm_strips_calc = perm_strips_cpu.to(device=calc_dev, dtype=torch.long)
+    # Order 16-column tile columns by descending Hessian diagonal trace before reverse Cholesky
+    tile_col_trace = diag.reshape(tiles_per_row, 16).sum(dim=1)
+    tile_col_order_cpu = torch.argsort(tile_col_trace.to("cpu"), descending=True, stable=True)
+    tile_col_order_calc = tile_col_order_cpu.to(device=calc_dev, dtype=torch.long)
     col_perm_calc = (
-        perm_strips_calc[:, None] * 16 + torch.arange(16, device=calc_dev, dtype=torch.long)[None, :]
+        tile_col_order_calc[:, None] * 16 + torch.arange(16, device=calc_dev, dtype=torch.long)[None, :]
     ).reshape(pc)
     Hd = Hd.index_select(0, col_perm_calc).index_select(1, col_perm_calc)
     Hd = Hd + torch.eye(pc, dtype=torch.float64, device=calc_dev) * damp
@@ -332,8 +332,8 @@ def _factor_ldlq_torch(H: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, tor
     D.scatter_(0, col_perm, D_ord)
     # U_ord[oi, oj] = L_unit[pc-1-oi, pc-1-oj] for oi <= oj (unit upper-triangular in ordered coords)
     U_ord = torch.flip(L_unit, dims=(0, 1)).to(device=orig_dev, dtype=torch.float32)
-    perm_strips = perm_strips_cpu.to(device=orig_dev, dtype=torch.long)
-    return D, U_ord, perm_strips, col_perm
+    tile_col_order = tile_col_order_cpu.to(device=orig_dev, dtype=torch.long)
+    return D, U_ord, tile_col_order, col_perm
 
 
 # ---------------------------------------------------------------------------
@@ -493,25 +493,25 @@ def encode_torch(
     tile_rows = pr // 16
     tiles_per_row = pc // 16
 
-    W_rot = torch.zeros((pr, pc), dtype=torch.float32, device=dev)
-    W_rot[:rows, :cols] = W_in
+    stored_weights = torch.zeros((pr, pc), dtype=torch.float32, device=dev)
+    stored_weights[:rows, :cols] = W_in
 
     signs_in_np: Optional[np.ndarray] = None
     signs_out_np: Optional[np.ndarray] = None
     signs_in_t: Optional[torch.Tensor] = None
     if use_rot_in:
         signs_in_np, signs_in_t = _generate_packed_signs(sign_seed ^ 0xA5A5A5A5A5A5A5A5, pc)
-        W_rot[:rows, :] = _fwht128_rows(W_rot[:rows, :], signs_in_t)
+        stored_weights[:rows, :] = _fwht128_rows(stored_weights[:rows, :], signs_in_t)
     if use_rot_out:
         signs_out_np, signs_out_t = _generate_packed_signs(sign_seed ^ 0x5A5A5A5A5A5A5A5A, pr)
-        W_rot = _fwht128_cols(W_rot, signs_out_t)
+        stored_weights = _fwht128_cols(stored_weights, signs_out_t)
 
     # Curvature / importance weights (with proper rotated-basis handling & zero-weight unrotated padding)
     col_imp = torch.ones((pc,), dtype=torch.float32, device=dev)
     if not use_rot_in and pc > cols:
         col_imp[cols:] = 0.0
     U_ldlq: Optional[torch.Tensor] = None
-    ldlq_perm_strips: Optional[torch.Tensor] = None
+    ldlq_tile_col_order: Optional[torch.Tensor] = None
     ldlq_col_perm: Optional[torch.Tensor] = None
 
     if importance is not None:
@@ -531,7 +531,7 @@ def encode_torch(
             if use_rot_in:
                 H_use = _fwht128_rows(H_use, signs_in_t)
                 H_use = _fwht128_cols(H_use, signs_in_t)
-            col_imp, U_ldlq, ldlq_perm_strips, ldlq_col_perm = _factor_ldlq_torch(H_use)
+            col_imp, U_ldlq, ldlq_tile_col_order, ldlq_col_perm = _factor_ldlq_torch(H_use)
             if not use_rot_in and pc > cols:
                 col_imp[cols:] = 0.0
         else:
@@ -545,15 +545,15 @@ def encode_torch(
     valid_r = pr if use_rot_out else rows
     valid_c = pc if use_rot_in else cols
     init_rms = torch.zeros((pr,), dtype=torch.float32, device=dev)
-    init_rms[:valid_r] = torch.sqrt((W_rot[:valid_r, :valid_c] ** 2).mean(dim=1))
+    init_rms[:valid_r] = torch.sqrt((stored_weights[:valid_r, :valid_c] ** 2).mean(dim=1))
 
-    int8_grid = _is_lut_int8(lut_kind)
+    use_i8_lut = _is_lut_int8(lut_kind)
     custom_lut_np: Optional[np.ndarray] = None
     if custom_lut is not None:
         raw_in = custom_lut.detach().cpu().numpy() if isinstance(custom_lut, torch.Tensor) else custom_lut
         custom_lut_np = _normalize_custom_lut_np(raw_in, int(lut_kind))
         M_c = _lut_entries(lut_kind)
-        if int8_grid:
+        if use_i8_lut:
             q_pairs = custom_lut_np.view(np.int8).reshape(M_c, 2)
             lqa = q_pairs[:, 0].copy()
             lqb = q_pairs[:, 1].copy()
@@ -566,7 +566,7 @@ def encode_torch(
             lqa = np.clip(np.rint(la * 64.0), 0, 127).astype(np.int8)
             lqb = np.clip(np.rint(lb * 64.0), 0, 127).astype(np.int8)
     elif fit_custom_lut:
-        la, lb, lqa, lqb, custom_lut_np = _fit_custom_lut_torch(W_rot, valid_r, valid_c, init_rms, lut_kind)
+        la, lb, lqa, lqb, custom_lut_np = _fit_custom_lut_torch(stored_weights, valid_r, valid_c, init_rms, lut_kind)
     else:
         la, lb, lqa, lqb = _get_builtin_lut(lut_kind)
 
@@ -592,17 +592,17 @@ def encode_torch(
     lut_max = float(max(lut_a.max().item(), lut_b.max().item(), 1e-6))
 
     def_delta = float(spec.default_delta)
-    if int8_grid and fb > 0:
+    if use_i8_lut and fb > 0:
         def_delta = _snap_int8_fine_delta(def_delta * lut_rms)
     delta = def_delta
 
     # Initial row scales
     w_sum = float(col_imp.sum().item())
-    row_scales = torch.sqrt(((W_rot * W_rot) * col_imp[None, :]).sum(dim=1) / max(w_sum, 1e-12)) / max(lut_rms, 1e-12)
+    row_scales = torch.sqrt(((stored_weights * stored_weights) * col_imp[None, :]).sum(dim=1) / max(w_sum, 1e-12)) / max(lut_rms, 1e-12)
     row_scales = row_scales * row_valid_mask
     if flags & FTQ_F_ROT_BOTH_128 == 0:
         max_span = lut_max + (0.5 * ((1 << fb) - 1) * delta if fb > 0 else 0.0)
-        amax = W_rot.abs().max(dim=1).values
+        amax = stored_weights.abs().max(dim=1).values
         need_prot = (amax > 2.0 * max_span * row_scales) & (row_valid_mask > 0)
         if max_span > 0.0:
             row_scales = torch.where(need_prot, amax / (1.5 * max_span), row_scales)
@@ -621,7 +621,7 @@ def encode_torch(
             all_states[s0:s1] = viterbi_exact_batch(
                 y_tiles[s0:s1], w_tiles[s0:s1],
                 lut_a, lut_b, lut_a_i8, lut_b_i8,
-                nc, fb, cur_delta, int8_grid, use_triton=use_triton,
+                nc, fb, cur_delta, use_i8_lut, use_triton=use_triton,
             )
         st_l = all_states.to(torch.int64)
         c0 = v0_all[st_l]
@@ -629,7 +629,7 @@ def encode_torch(
         coarse = torch.stack((c0, c1), dim=-1).reshape(B_tot, 256)
         if fb > 0:
             qc = torch.stack((q0_all[st_l], q1_all[st_l]), dim=-1).reshape(B_tot, 256)
-            recon, u_codes = _quant_fine_torch(coarse, y_tiles, fb, cur_delta, int8_grid, qc)
+            recon, u_codes = _quant_fine_torch(coarse, y_tiles, fb, cur_delta, use_i8_lut, qc)
         else:
             recon, u_codes = coarse, None
         return all_states, coarse, recon, u_codes
@@ -643,26 +643,26 @@ def encode_torch(
         w_mat = col_imp[None, :].expand(pr, pc) * row_valid_mask[:, None]
 
         if U_ldlq is None:
-            # All strips independent -> batch ALL tiles across the whole matrix!
-            y_full = W_rot * inv_sc[:, None]
+            # All tile columns independent -> batch ALL tiles across the whole matrix!
+            y_full = stored_weights * inv_sc[:, None]
             y_tiles = y_full.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
             w_tiles = w_mat.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
             st_all, coarse_all, recon_all, u_all = encode_tiles_chunked(y_tiles, w_tiles, delta)
             W_recon = recon_all.reshape(tile_rows, tiles_per_row, 16, 16).permute(0, 2, 1, 3).reshape(pr, pc)
-            W_target_ref = W_rot
+            W_target_ref = stored_weights
             final_states = st_all
             final_u = u_all
         else:
-            # Strip-by-strip reverse-Cholesky LDLQ (descending strip-16 trace order) with GPU addmm_ error feedback
-            assert ldlq_perm_strips is not None and ldlq_col_perm is not None
+            # Tile-column reverse-Cholesky LDLQ (descending 16-col trace order) with GPU addmm_ error feedback
+            assert ldlq_tile_col_order is not None and ldlq_col_perm is not None
             inv_col_perm = torch.argsort(ldlq_col_perm)
-            W_rot_ord = W_rot.index_select(1, ldlq_col_perm)
-            W_work_ord = W_rot_ord.clone()
+            stored_weights_ordered = stored_weights.index_select(1, ldlq_col_perm)
+            W_work_ord = stored_weights_ordered.clone()
             st_grid = torch.empty((tile_rows, tiles_per_row, 128), dtype=torch.int32, device=dev)
             u_grid = torch.empty((tile_rows, tiles_per_row, 256), dtype=torch.int32, device=dev) if fb > 0 else None
             coarse_grid = torch.empty((tile_rows, tiles_per_row, 256), dtype=torch.float32, device=dev)
             W_recon = torch.empty((pr, pc), dtype=torch.float32, device=dev)
-            for pos, tc in enumerate(ldlq_perm_strips.tolist()):
+            for pos, tc in enumerate(ldlq_tile_col_order.tolist()):
                 p0, p1 = pos * 16, (pos + 1) * 16
                 c0, c1 = tc * 16, (tc + 1) * 16
                 y_strip = (W_work_ord[:, p0:p1] * inv_sc[:, None]).reshape(tile_rows, 256)
@@ -675,7 +675,7 @@ def encode_torch(
                 rec_2d = rec_s.reshape(pr, 16)
                 W_recon[:, c0:c1] = rec_2d
                 if p1 < pc:
-                    err = W_rot_ord[:, p0:p1] - rec_2d * row_scales[:, None]
+                    err = stored_weights_ordered[:, p0:p1] - rec_2d * row_scales[:, None]
                     W_work_ord[:, p1:].addmm_(err, U_ldlq[p0:p1, p1:])
             W_target_ref = W_work_ord.index_select(1, inv_col_perm)
             final_states = st_grid.reshape(-1, 128)
@@ -705,7 +705,7 @@ def encode_torch(
                 dden = float((w_tiles.to(acc_dtype) * tf * tf).sum().item())
                 if dden > 1e-12 and dnum > 0.0:
                     nd = max(0.50 * def_delta, min(2.00 * def_delta, dnum / dden))
-                    delta = _snap_int8_fine_delta(nd) if int8_grid else nd
+                    delta = _snap_int8_fine_delta(nd) if use_i8_lut else nd
 
     # Pack tiles into exact FTQ1 wire layout
     states_np = final_states.cpu().numpy()

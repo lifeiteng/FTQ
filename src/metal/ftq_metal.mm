@@ -20,24 +20,24 @@ using Pipeline = id<MTLComputePipelineState>;
 using Command = id<MTLCommandBuffer>;
 using Encoder = id<MTLComputeCommandEncoder>;
 
-// Mirrors Row in MSL. Offsets are in 32-bit words, including for variable-rate rows.
-struct Row {
-    uint64_t offset;
-    float delta;
-    uint16_t nc, fb;
+// Mirrors TileRowRate in MSL. Offsets are in 32-bit words, including for variable-rate tile rows.
+struct TileRowRate {
+    uint64_t word_offset;
+    float fine_delta;
+    uint16_t nc, fine_bits;
 };
-static_assert(sizeof(Row) == 16);
+static_assert(sizeof(TileRowRate) == 16);
 
 constexpr char shader[] = R"FTQ(
 #include <metal_stdlib>
 using namespace metal;
-constant ushort staticNC [[function_constant(0)]];
-constant ushort staticFB [[function_constant(1)]];
-constant bool variable [[function_constant(2)]];
-struct Row { ulong offset; float delta; ushort nc, fb; };
+constant ushort static_nc [[function_constant(0)]];
+constant ushort static_fine_bits [[function_constant(1)]];
+constant bool variable_rate [[function_constant(2)]];
+struct TileRowRate { ulong word_offset; float fine_delta; ushort nc, fine_bits; };
 constant uint lut_shift [[function_constant(3)]];
 constant uint lut_mask [[function_constant(4)]];
-constant uint fastTiles [[function_constant(5)]];
+constant uint tiles_per_row [[function_constant(5)]];
 
 
 inline uint state32(uint curr, uint prev, uint p) {
@@ -53,8 +53,8 @@ inline uint ring_state(device const uint *tile, uint r, uint p, uint nc) {
     return ushort(v);
 }
 
-// Extract two adjacent codes from each plane, low-order planes first.
-inline float2 fine(device const uint *a, uint r, uint p, uint fb) {
+// Extract two adjacent centered fine codes from each plane, low-order planes first.
+inline float2 unpack_centered_fine_code_pair(device const uint *a, uint r, uint p, uint fb) {
     uint2 u(0);
     if (fb & 4) {
         uint v = a[16*(p/4)+r] >> (8*(p%4));
@@ -79,7 +79,7 @@ inline float2 decode_pair(device const float2 *lut, uint state, device const uin
     uint h = state * 0x61C88647u;
     uint2 signs = uint2(h << 16, h) & 0x80000000u;
     float2 v = as_type<float2>(as_type<uint2>(lut[(h >> lut_shift) & lut_mask]) ^ signs);
-    return fb ? v + fine(plane,r,p,fb) * float2(delta) : v;
+    return fb ? v + unpack_centered_fine_code_pair(plane,r,p,fb) * float2(delta) : v;
 }
 
 inline float2 fine_1b_f2(uint m, half4 xv0, half4 xv1, half4 xv2, half4 xv3,
@@ -109,13 +109,13 @@ inline float2 fine_4b_f2(uint lo, uint hi, thread const half2 xh[8], threadgroup
 // Each half SIMD-group owns one tile, with one lane per row.
 // Accumulates in FP32 to prevent pre-scale half overflow on high-magnitude inputs.
 template<typename X, typename Y>
-inline void fast_gemv(device const uint *weights, device const Row *rows, device const uint4 *lut_buf,
-                      device const float *scale, device const X *x, device Y *y,
+inline void fast_gemv(device const uint *payload, device const TileRowRate *tile_row_rates, device const uint4 *lut_buf,
+                      device const float *stored_row_scales, device const X *x, device Y *y,
                       uint group, uint sg, uint lane, threadgroup uint4 *table, threadgroup half4 *f1_tg4,
                       threadgroup half2 *f2_tg, threadgroup half2 *f4_tg, threadgroup float partial[16][16]) {
     uint tid = 32*sg + lane, r = lane & 15;
-    device const uint *base = weights + ulong(group)*fastTiles*(16 + 8*staticFB);
-    uint fb = staticFB;
+    device const uint *base = payload + ulong(group)*tiles_per_row*(16 + 8*static_fine_bits);
+    uint fb = static_fine_bits;
     if (tid <= lut_mask/4) table[tid] = lut_buf[tid];
     if ((fb & 1) && tid < 16)
         f1_tg4[tid] = half4(uint4(tid, tid>>1, tid>>2, tid>>3) & 1u) - 0.5h;
@@ -127,7 +127,7 @@ inline void fast_gemv(device const uint *weights, device const Row *rows, device
     threadgroup const uint *lut2 = (threadgroup const uint *)table;
     uint prev_lane = (lane & 16) | ((r-1) & 15);
     float coarse = 0, lo = 0, hi = 0;
-    for (uint k = 2*sg + lane/16; k < fastTiles; k += 32) {
+    for (uint k = 2*sg + lane/16; k < tiles_per_row; k += 32) {
         device const uint *tile = base + ulong(k)*(16 + 8*fb);
         device const uint *plane = tile + 16;
         uint curr = tile[r], prev = simd_shuffle(curr, prev_lane);
@@ -166,55 +166,55 @@ inline void fast_gemv(device const uint *weights, device const Row *rows, device
         }
     }
     float total = coarse;
-    if (fb) total += rows[group].delta * (lo + (fb == 3 ? 4.f : 16.f)*hi);
+    if (fb) total += tile_row_rates[group].fine_delta * (lo + (fb == 3 ? 4.f : 16.f)*hi);
     total += simd_shuffle_xor(total, 16);
     if (lane < 16) partial[sg][r] = total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0 && lane < 16) {
         float sum = 0;
         for (uint i = 0; i < 16; ++i) sum += partial[i][r];
-        y[16*group+r] = Y(sum*scale[16*group+r]);
+        y[16*group+r] = Y(sum*stored_row_scales[16*group+r]);
     }
 }
 
-kernel void gemv(device const uint *weights [[buffer(0)]], device const Row *rows [[buffer(1)]],
-                 device const uint4 *lut_buf [[buffer(2)]], device const float *scale [[buffer(3)]],
-                 device const float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
-                 uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                 uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemv_f32_fast(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                          device const uint4 *lut_buf [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                          device const float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                          uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint4 table[256];
     threadgroup half4 f1_tg4[16];
     threadgroup half2 f2_tg[16], f4_tg[256];
     threadgroup float partial[16][16];
-    fast_gemv(weights, rows, lut_buf, scale, x, y, group, sg, lane, table, f1_tg4, f2_tg, f4_tg, partial);
+    fast_gemv(payload, tile_row_rates, lut_buf, stored_row_scales, x, y, group, sg, lane, table, f1_tg4, f2_tg, f4_tg, partial);
 }
 
-kernel void gemv_h16(device const uint *weights [[buffer(0)]], device const Row *rows [[buffer(1)]],
-                 device const uint4 *lut_buf [[buffer(2)]], device const float *scale [[buffer(3)]],
-                 device const half4 *x [[buffer(4)]], device half *y [[buffer(5)]],
-                 uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                 uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemv_f16_fast(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                          device const uint4 *lut_buf [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                          device const half4 *x [[buffer(4)]], device half *y [[buffer(5)]],
+                          uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint4 table[256];
     threadgroup half4 f1_tg4[16];
     threadgroup half2 f2_tg[16], f4_tg[256];
     threadgroup float partial[16][16];
-    fast_gemv(weights, rows, lut_buf, scale, x, y, group, sg, lane, table, f1_tg4, f2_tg, f4_tg, partial);
+    fast_gemv(payload, tile_row_rates, lut_buf, stored_row_scales, x, y, group, sg, lane, table, f1_tg4, f2_tg, f4_tg, partial);
 }
 
-kernel void preciseGemv(device const uint *weights [[buffer(0)]], device const Row *rows [[buffer(1)]],
-                 device const float *scale [[buffer(3)]],
-                 device const float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
-                 constant uint &tiles [[buffer(6)]], device const float2 *lut32 [[buffer(7)]],
-                 uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                 uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemv_f32_precise(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                             device const float *stored_row_scales [[buffer(3)]],
+                             device const float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                             constant uint &tiles [[buffer(6)]], device const float2 *lut32 [[buffer(7)]],
+                             uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float partial[16][16];
     uint r = lane & 15;
-    Row row = rows[group];
-    uint nc = variable ? row.nc : staticNC, fb = variable ? row.fb : staticFB;
+    TileRowRate row = tile_row_rates[group];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
     uint prev_lane = (lane & 16) | ((r-1) & 15);
     float total = 0;
     for (uint k = 2*sg + lane/16; k < tiles; k += 32) {
-        device const uint *tile = weights + row.offset + ulong(k)*(nc/2 + 8*fb);
+        device const uint *tile = payload + row.word_offset + ulong(k)*(nc/2 + 8*fb);
         device const uint *plane = tile + nc/2;
         uint curr = 0, prev = 0;
         if (nc == 32) {
@@ -225,7 +225,7 @@ kernel void preciseGemv(device const uint *weights [[buffer(0)]], device const R
         device const float2 *pairs = (device const float2 *)xp;
         for (uint p = 0; p < 8; ++p) {
             uint s = nc == 32 ? state32(curr,prev,p) : ring_state(tile,r,p,nc);
-            total += dot(pairs[p], decode_pair(lut32,s,plane,r,p,fb,row.delta));
+            total += dot(pairs[p], decode_pair(lut32,s,plane,r,p,fb,row.fine_delta));
         }
     }
     total += simd_shuffle_xor(total, 16);
@@ -234,21 +234,21 @@ kernel void preciseGemv(device const uint *weights [[buffer(0)]], device const R
     if (sg == 0 && lane < 16) {
         float sum = 0;
         for (uint i = 0; i < 16; ++i) sum += partial[i][r];
-        y[16*group+r] = sum*scale[16*group+r];
+        y[16*group+r] = sum*stored_row_scales[16*group+r];
     }
 }
 
-kernel void decode(device const uint *weights [[buffer(0)]], device const Row *rows [[buffer(1)]],
-                   device const float2 *lut [[buffer(2)]], device const float *scale [[buffer(3)]],
-                   device float2 *out [[buffer(4)]], constant uint &tiles [[buffer(5)]],
-                   uint2 group [[threadgroup_position_in_grid]],
-                   uint lane [[thread_index_in_simdgroup]],
-                   uint sg [[simdgroup_index_in_threadgroup]]) {
-    Row row = rows[group.y];
-    uint nc = variable ? row.nc : staticNC, fb = variable ? row.fb : staticFB;
+kernel void decode_f32_stored(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                              device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                              device float2 *out [[buffer(4)]], constant uint &tiles [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
     uint tid = sg * 32 + lane;
     uint r = lane & 15, p = tid / 16;
-    device const uint *tile = weights + row.offset + ulong(group.x)*(nc/2 + 8*fb);
+    device const uint *tile = payload + row.word_offset + ulong(group.x)*(nc/2 + 8*fb);
     uint state;
     if (nc == 32) {
         uint curr = tile[r];
@@ -257,9 +257,9 @@ kernel void decode(device const uint *weights [[buffer(0)]], device const Row *r
     } else {
         state = ring_state(tile,r,p,nc);
     }
-    float2 v = decode_pair(lut,state,tile+nc/2,r,p,fb,row.delta);
+    float2 v = decode_pair(lut,state,tile+nc/2,r,p,fb,row.fine_delta);
     uint outRow = group.y*16+r;
-    out[(ulong(outRow)*tiles + group.x)*8+p] = v*scale[outRow];
+    out[(ulong(outRow)*tiles + group.x)*8+p] = v*stored_row_scales[outRow];
 }
 
 // group.x selects a block along the transformed dimension; group.y selects a line.
@@ -311,13 +311,14 @@ kernel void fwht128_f16(device half *data [[buffer(0)]], device const uchar *sig
     for (uint j=0; j<4; ++j) a[ulong(j)*32*cfg.x] = half(v[j]);
 }
 
-kernel void quantize(device const float *w [[buffer(0)]], device char *q [[buffer(1)]],
-                     device float *scale [[buffer(2)]], constant uint4 &cfg [[buffer(3)]],
-                     device const uchar *row_exact [[buffer(4)]], constant uint &use_mask [[buffer(5)]],
-                     uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void quantize_f32_rows_absmax_i8(device const float *w [[buffer(0)]], device char *q [[buffer(1)]],
+                                       device float *dst_row_scales [[buffer(2)]], constant uint4 &cfg [[buffer(3)]],
+                                       device const uchar *tile_row_i8_grid_eligible [[buffer(4)]],
+                                       constant uint &use_tile_row_i8_grid_mask [[buffer(5)]],
+                                       uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     // cfg = {pc, out_cols, out_rows, out_stride_bytes}
     if (row >= cfg.z) return;
-    if (use_mask && row_exact[row >> 4]) return;
+    if (use_tile_row_i8_grid_mask && tile_row_i8_grid_eligible[row >> 4]) return;
     ulong src_base = ulong(row) * cfg.x;
     ulong dst_base = ulong(row) * cfg.w;
     uint cols = cfg.y;
@@ -325,24 +326,24 @@ kernel void quantize(device const float *w [[buffer(0)]], device char *q [[buffe
     for (uint c=lane; c<cols; c+=32) mx = max(mx,abs(w[src_base+c]));
     mx = simd_max(mx);
     float sc = mx/127.0f, inv = sc > 0 ? 127.0f/mx : 0;
-    if (!lane) scale[row] = sc;
+    if (!lane) dst_row_scales[row] = sc;
     for (uint c=lane; c<cols; c+=32) q[dst_base+c] = char(clamp(rint(w[src_base+c]*inv),-127.0f,127.0f));
 }
 
-// Single-pass lossless INT8 dequant for exact INT8 grid (ALL 16 lanes participate in simd_shuffle!).
-// Flags row_clipped[outRow] = 1 whenever an unclipped value exceeds [-127, 127].
-kernel void decode_i8_exact(device const uint *weights [[buffer(0)]], device const Row *rows [[buffer(1)]],
-                            device const float2 *lut [[buffer(2)]], device char *out [[buffer(3)]],
-                            constant uint4 &cfg [[buffer(4)]], device const uchar *row_exact [[buffer(5)]],
-                            constant uint &use_mask [[buffer(6)]], device uchar *row_clipped [[buffer(7)]],
-                            uint2 group [[threadgroup_position_in_grid]],
-                            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+// Single-pass INT8 grid decode for eligible tile rows (ALL 16 lanes participate in simd_shuffle!).
+// Flags row_i8_grid_overflow[outRow] = 1 whenever an unclipped value exceeds [-127, 127].
+kernel void decode_i8_grid_codes(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                 device const float2 *lut [[buffer(2)]], device char *out [[buffer(3)]],
+                                 constant uint4 &cfg [[buffer(4)]], device const uchar *tile_row_i8_grid_eligible [[buffer(5)]],
+                                 constant uint &use_tile_row_i8_grid_mask [[buffer(6)]], device uchar *row_i8_grid_overflow [[buffer(7)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     // cfg = {tiles, out_rows, out_cols, dst_stride_bytes}
-    if (use_mask && !row_exact[group.y]) return;
+    if (use_tile_row_i8_grid_mask && !tile_row_i8_grid_eligible[group.y]) return;
     uint r = lane & 15, p = 2*sg + (lane >> 4);
-    Row row = rows[group.y];
-    uint nc = variable ? row.nc : staticNC, fb = variable ? row.fb : staticFB;
-    device const uint *tile = weights + row.offset + ulong(group.x)*(nc/2 + 8*fb);
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    device const uint *tile = payload + row.word_offset + ulong(group.x)*(nc/2 + 8*fb);
     uint state;
     if (nc == 32) {
         uint curr = tile[r];
@@ -353,44 +354,44 @@ kernel void decode_i8_exact(device const uint *weights [[buffer(0)]], device con
     }
     uint outRow = group.y*16 + r;
     if (outRow >= cfg.y) return;
-    float2 v = decode_pair(lut,state,tile+nc/2,r,p,fb,row.delta);
+    float2 v = decode_pair(lut,state,tile+nc/2,r,p,fb,row.fine_delta);
     uint col0 = group.x*16 + 2*p;
     ulong base = ulong(outRow) * cfg.w;
     if (col0 < cfg.z) {
         float qx = rint(v.x * 64.0f);
-        if (qx < -127.0f || qx > 127.0f) row_clipped[outRow] = 1;
+        if (qx < -127.0f || qx > 127.0f) row_i8_grid_overflow[outRow] = 1;
         out[base + col0] = char(clamp(qx, -127.0f, 127.0f));
     }
     if (col0 + 1 < cfg.z) {
         float qy = rint(v.y * 64.0f);
-        if (qy < -127.0f || qy > 127.0f) row_clipped[outRow] = 1;
+        if (qy < -127.0f || qy > 127.0f) row_i8_grid_overflow[outRow] = 1;
         out[base + col0 + 1] = char(clamp(qy, -127.0f, 127.0f));
     }
 }
 
-// Conditional per-row absmax fallback ONLY for rows flagged by decode_i8_exact as exceeding [-127, 127].
-kernel void fixup_clipped_i8_rows(device const uint *weights [[buffer(0)]], device const Row *rows [[buffer(1)]],
-                                  device const float2 *lut [[buffer(2)]], device const float *row_scales [[buffer(3)]],
-                                  device char *out [[buffer(4)]], device float *out_scales [[buffer(5)]],
-                                  device const uchar *row_clipped [[buffer(6)]], constant uint4 &cfg [[buffer(7)]],
-                                  uint outRow [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+// Conditional per-row absmax fallback ONLY for rows flagged by decode_i8_grid_codes as exceeding [-127, 127].
+kernel void requantize_i8_overflow_rows_absmax(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                               device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                                               device char *out [[buffer(4)]], device float *dst_row_scales [[buffer(5)]],
+                                               device const uchar *row_i8_grid_overflow [[buffer(6)]], constant uint4 &cfg [[buffer(7)]],
+                                               uint outRow [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     // cfg = {tiles, out_rows, out_cols, dst_stride_bytes}
-    if (outRow >= cfg.y || !row_clipped[outRow]) return;
+    if (outRow >= cfg.y || !row_i8_grid_overflow[outRow]) return;
     uint tr = outRow >> 4, rr = outRow & 15;
-    Row row = rows[tr];
-    uint nc = variable ? row.nc : staticNC, fb = variable ? row.fb : staticFB;
+    TileRowRate row = tile_row_rates[tr];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
     uint stride_words = nc/2 + 8*fb;
-    float rscale = row_scales[outRow];
+    float rscale = stored_row_scales[outRow];
     float mx = 0.0f;
     for (uint tc = lane; tc < cfg.x; tc += 32) {
         uint col_base = tc * 16;
         if (col_base >= cfg.z) break;
-        device const uint *tile = weights + row.offset + ulong(tc) * stride_words;
+        device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
         uint curr = (nc == 32) ? tile[rr] : 0u;
         uint prev = (nc == 32) ? tile[(rr - 1u) & 15u] : 0u;
         for (uint p = 0; p < 8; ++p) {
             uint state = (nc == 32) ? state32(curr, prev, p) : ring_state(tile, rr, p, nc);
-            float2 v = decode_pair(lut, state, tile + nc/2, rr, p, fb, row.delta) * rscale;
+            float2 v = decode_pair(lut, state, tile + nc/2, rr, p, fb, row.fine_delta) * rscale;
             uint col0 = col_base + 2*p;
             if (col0 < cfg.z)     mx = max(mx, abs(v.x));
             if (col0 + 1 < cfg.z) mx = max(mx, abs(v.y));
@@ -398,17 +399,17 @@ kernel void fixup_clipped_i8_rows(device const uint *weights [[buffer(0)]], devi
     }
     mx = simd_max(mx);
     float sc = mx / 127.0f, inv = sc > 0.0f ? 127.0f / mx : 0.0f;
-    if (!lane) out_scales[outRow] = sc;
+    if (!lane) dst_row_scales[outRow] = sc;
     ulong base = ulong(outRow) * cfg.w;
     for (uint tc = lane; tc < cfg.x; tc += 32) {
         uint col_base = tc * 16;
         if (col_base >= cfg.z) break;
-        device const uint *tile = weights + row.offset + ulong(tc) * stride_words;
+        device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
         uint curr = (nc == 32) ? tile[rr] : 0u;
         uint prev = (nc == 32) ? tile[(rr - 1u) & 15u] : 0u;
         for (uint p = 0; p < 8; ++p) {
             uint state = (nc == 32) ? state32(curr, prev, p) : ring_state(tile, rr, p, nc);
-            float2 v = decode_pair(lut, state, tile + nc/2, rr, p, fb, row.delta) * rscale;
+            float2 v = decode_pair(lut, state, tile + nc/2, rr, p, fb, row.fine_delta) * rscale;
             uint col0 = col_base + 2*p;
             if (col0 < cfg.z)     out[base + col0]     = char(clamp(rint(v.x * inv), -127.0f, 127.0f));
             if (col0 + 1 < cfg.z) out[base + col0 + 1] = char(clamp(rint(v.y * inv), -127.0f, 127.0f));
@@ -416,26 +417,26 @@ kernel void fixup_clipped_i8_rows(device const uint *weights [[buffer(0)]], devi
     }
 }
 
-kernel void scale_i8_exact(device const float *row_scales [[buffer(0)]], device float *out_scales [[buffer(1)]],
-                           constant uint2 &cfg [[buffer(2)]], device const uchar *row_exact [[buffer(3)]],
-                           uint gid [[thread_position_in_grid]]) {
-    // cfg = {out_rows, use_mask}
+kernel void write_i8_grid_row_scales(device const float *stored_row_scales [[buffer(0)]], device float *dst_row_scales [[buffer(1)]],
+                                     constant uint2 &cfg [[buffer(2)]], device const uchar *tile_row_i8_grid_eligible [[buffer(3)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    // cfg = {out_rows, use_tile_row_i8_grid_mask}
     if (gid >= cfg.x) return;
-    if (cfg.y && !row_exact[gid >> 4]) return;
-    out_scales[gid] = row_scales[gid] * 0.015625f;
+    if (cfg.y && !tile_row_i8_grid_eligible[gid >> 4]) return;
+    dst_row_scales[gid] = stored_row_scales[gid] * 0.015625f;
 }
 
 // Single-pass stored-domain decode directly to FP16 [out_rows, out_cols] with arbitrary row stride.
-kernel void decode_f16_stored(device const uint *weights [[buffer(0)]], device const Row *rows [[buffer(1)]],
-                              device const float2 *lut [[buffer(2)]], device const float *scale [[buffer(3)]],
+kernel void decode_f16_stored(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                              device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
                               device half *out [[buffer(4)]], constant uint4 &cfg [[buffer(5)]],
                               uint2 group [[threadgroup_position_in_grid]],
                               uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     // cfg = {tiles, out_rows, out_cols, dst_stride_elems}
     uint r = lane & 15, p = 2*sg + (lane >> 4);
-    Row row = rows[group.y];
-    uint nc = variable ? row.nc : staticNC, fb = variable ? row.fb : staticFB;
-    device const uint *tile = weights + row.offset + ulong(group.x)*(nc/2 + 8*fb);
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    device const uint *tile = payload + row.word_offset + ulong(group.x)*(nc/2 + 8*fb);
     uint state;
     if (nc == 32) {
         uint curr = tile[r];
@@ -446,15 +447,15 @@ kernel void decode_f16_stored(device const uint *weights [[buffer(0)]], device c
     }
     uint outRow = group.y*16 + r;
     if (outRow >= cfg.y) return;
-    float2 v = decode_pair(lut,state,tile+nc/2,r,p,fb,row.delta) * scale[outRow];
+    float2 v = decode_pair(lut,state,tile+nc/2,r,p,fb,row.fine_delta) * stored_row_scales[outRow];
     uint col0 = group.x*16 + 2*p;
     ulong base = ulong(outRow) * cfg.w;
     if (col0 < cfg.z)     out[base + col0]     = half(v.x);
     if (col0 + 1 < cfg.z) out[base + col0 + 1] = half(v.y);
 }
 
-kernel void float_to_f16_2d(device const float *src [[buffer(0)]], device half *dst [[buffer(1)]],
-                            constant uint4 &cfg [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+kernel void f32_to_f16_2d(device const float *src [[buffer(0)]], device half *dst [[buffer(1)]],
+                          constant uint4 &cfg [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
     // cfg = {pc, out_rows, out_cols, dst_stride_elems}; 2D grid avoids 32-bit element-index overflow.
     uint c = gid.x, r = gid.y;
     if (r >= cfg.y || c >= cfg.z) return;
@@ -474,12 +475,18 @@ kernel void f32_to_f16_vec(device const float *src [[buffer(0)]], device half *d
 )FTQ";
 } // namespace
 
+enum I8GridMode : uint8_t {
+    i8_grid_none_eligible = 0u,
+    i8_grid_all_eligible = 1u,
+    i8_grid_mixed = 2u,
+};
+
 struct ftq_metal_ctx {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> librarySafe, libraryFast;
     NSString *name;
-    Pipeline fwht, fwht16, quant, scaleI8, f32ToF16_2d, f16ToF32Pad, f32ToF16Vec;
+    Pipeline fwht, fwht16, quantize_f32_rows_absmax_i8, write_i8_grid_row_scales, f32_to_f16_2d, f16ToF32Pad, f32ToF16Vec;
     NSMutableDictionary<NSNumber *, NSArray *> *cache;
     std::mutex lock;
 };
@@ -488,13 +495,14 @@ struct ftq_metal_tensor {
     const ftq_metal_ctx *owner;
     ftq_format fmt;
     uint32_t pr, pc;
-    size_t weightBytes;
-    size_t weightsOffset, inSignsOffset, outSignsOffset;
-    uint8_t exact_mode; /* 0 = all off-grid, 1 = all exact INT8 grid, 2 = mixed per tile-row */
-    Buffer weights, rows, rowExactI8, scales, lut32, lutHalf2, inSigns, outSigns;
+    size_t packed_payload_bytes;
+    size_t payload_offset_bytes, inSignsOffset, outSignsOffset;
+    uint8_t i8_grid_mode; /* i8_grid_none_eligible / i8_grid_all_eligible / i8_grid_mixed */
+    Buffer payload, tile_row_rates, tile_row_i8_grid_eligible, scales, lut32, lutHalf2, inSigns, outSigns;
     float maxLut;
     uint32_t lutEntries;
-    Pipeline gemv, gemv_h16, preciseGemv, decode, decodeI8, fixupI8, decodeF16;
+    Pipeline gemv_f32_default, gemv_f16_fast, gemv_f32_precise, decode_f32_stored, decode_i8_grid_codes,
+             requantize_i8_overflow_rows_absmax, decode_f16_stored;
 };
 
 namespace {
@@ -523,39 +531,44 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         [v setConstantValue:&shift type:MTLDataTypeUInt atIndex:3];
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
-        Pipeline precise = pipeline(c, c->librarySafe, @"preciseGemv", v);
-        Pipeline decode = pipeline(c, c->librarySafe, @"decode", v);
-        Pipeline decodeI8 = pipeline(c, c->librarySafe, @"decode_i8_exact", v);
-        Pipeline fixupI8 = pipeline(c, c->librarySafe, @"fixup_clipped_i8_rows", v);
-        Pipeline decodeF16 = pipeline(c, c->librarySafe, @"decode_f16_stored", v);
-        Pipeline gemv = precise, h16 = nil;
+        Pipeline gemv_f32_precise = pipeline(c, c->librarySafe, @"gemv_f32_precise", v);
+        Pipeline decode_f32_stored = pipeline(c, c->librarySafe, @"decode_f32_stored", v);
+        Pipeline decode_i8_grid_codes = pipeline(c, c->librarySafe, @"decode_i8_grid_codes", v);
+        Pipeline requantize_i8_overflow_rows_absmax = pipeline(c, c->librarySafe, @"requantize_i8_overflow_rows_absmax", v);
+        Pipeline decode_f16_stored = pipeline(c, c->librarySafe, @"decode_f16_stored", v);
+        Pipeline gemv_f32_default = gemv_f32_precise, gemv_f16_fast = nil;
         if (!var && nc == 32) {
-            gemv = pipeline(c, c->libraryFast, @"gemv", v);
-            h16 = pipeline(c, c->libraryFast, @"gemv_h16", v);
-            if (!h16) return FTQ_E_BACKEND;
-            if (h16.threadExecutionWidth != 32 || h16.maxTotalThreadsPerThreadgroup < 512)
+            gemv_f32_default = pipeline(c, c->libraryFast, @"gemv_f32_fast", v);
+            gemv_f16_fast = pipeline(c, c->libraryFast, @"gemv_f16_fast", v);
+            if (!gemv_f16_fast) return FTQ_E_BACKEND;
+            if (gemv_f16_fast.threadExecutionWidth != 32 || gemv_f16_fast.maxTotalThreadsPerThreadgroup < 512)
                 return FTQ_E_UNSUPPORTED;
         }
-        if (!gemv || !precise || !decode || !decodeI8 || !fixupI8 || !decodeF16)
+        if (!gemv_f32_default || !gemv_f32_precise || !decode_f32_stored ||
+            !decode_i8_grid_codes || !requantize_i8_overflow_rows_absmax || !decode_f16_stored)
             return FTQ_E_BACKEND;
-        if (gemv.threadExecutionWidth != 32 || gemv.maxTotalThreadsPerThreadgroup < 512 ||
-            precise.threadExecutionWidth != 32 || precise.maxTotalThreadsPerThreadgroup < 512 ||
-            decode.threadExecutionWidth != 32 || decode.maxTotalThreadsPerThreadgroup < 128 ||
-            decodeI8.threadExecutionWidth != 32 || decodeI8.maxTotalThreadsPerThreadgroup < 128 ||
-            fixupI8.threadExecutionWidth != 32 || fixupI8.maxTotalThreadsPerThreadgroup < 32 ||
-            decodeF16.threadExecutionWidth != 32 || decodeF16.maxTotalThreadsPerThreadgroup < 128)
+        if (gemv_f32_default.threadExecutionWidth != 32 || gemv_f32_default.maxTotalThreadsPerThreadgroup < 512 ||
+            gemv_f32_precise.threadExecutionWidth != 32 || gemv_f32_precise.maxTotalThreadsPerThreadgroup < 512 ||
+            decode_f32_stored.threadExecutionWidth != 32 || decode_f32_stored.maxTotalThreadsPerThreadgroup < 128 ||
+            decode_i8_grid_codes.threadExecutionWidth != 32 || decode_i8_grid_codes.maxTotalThreadsPerThreadgroup < 128 ||
+            requantize_i8_overflow_rows_absmax.threadExecutionWidth != 32 ||
+            requantize_i8_overflow_rows_absmax.maxTotalThreadsPerThreadgroup < 32 ||
+            decode_f16_stored.threadExecutionWidth != 32 || decode_f16_stored.maxTotalThreadsPerThreadgroup < 128)
             return FTQ_E_UNSUPPORTED;
-        pipelines = h16 ? @[ gemv, precise, decode, decodeI8, fixupI8, decodeF16, h16 ]
-                        : @[ gemv, precise, decode, decodeI8, fixupI8, decodeF16 ];
+        pipelines = gemv_f16_fast
+                        ? @[ gemv_f32_default, gemv_f32_precise, decode_f32_stored, decode_i8_grid_codes,
+                             requantize_i8_overflow_rows_absmax, decode_f16_stored, gemv_f16_fast ]
+                        : @[ gemv_f32_default, gemv_f32_precise, decode_f32_stored, decode_i8_grid_codes,
+                             requantize_i8_overflow_rows_absmax, decode_f16_stored ];
         c->cache[key] = pipelines;
     }
-    w->gemv = pipelines[0];
-    w->preciseGemv = pipelines[1];
-    w->decode = pipelines[2];
-    w->decodeI8 = pipelines[3];
-    w->fixupI8 = pipelines[4];
-    w->decodeF16 = pipelines[5];
-    w->gemv_h16 = pipelines.count == 7 ? pipelines[6] : nil;
+    w->gemv_f32_default = pipelines[0];
+    w->gemv_f32_precise = pipelines[1];
+    w->decode_f32_stored = pipelines[2];
+    w->decode_i8_grid_codes = pipelines[3];
+    w->requantize_i8_overflow_rows_absmax = pipelines[4];
+    w->decode_f16_stored = pipelines[5];
+    w->gemv_f16_fast = pipelines.count == 7 ? pipelines[6] : nil;
     return FTQ_OK;
 }
 
@@ -591,14 +604,14 @@ bool rotate(ftq_metal_ctx *c, Command cmd, Buffer data, Buffer signs, size_t sig
     return true;
 }
 
-bool decode(Command cmd, const ftq_metal_tensor *w, Buffer out) {
+bool encode_stored_matrix_decode_f32(Command cmd, const ftq_metal_tensor *w, Buffer out) {
     Encoder e = [cmd computeCommandEncoder];
     if (!e)
         return false;
     uint32_t tiles = w->pc / 16;
-    [e setComputePipelineState:w->decode];
-    [e setBuffer:w->weights offset:w->weightsOffset atIndex:0];
-    [e setBuffer:w->rows offset:0 atIndex:1];
+    [e setComputePipelineState:w->decode_f32_stored];
+    [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+    [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
     [e setBuffer:w->lut32 offset:0 atIndex:2];
     [e setBuffer:w->scales offset:0 atIndex:3];
     [e setBuffer:out offset:0 atIndex:4];
@@ -632,7 +645,7 @@ bool prepare(ftq_metal_ctx *c, const ftq_metal_tensor *w, GemvWork &b, const flo
     return true;
 }
 
-bool gemv(ftq_metal_ctx *c, Command cmd, const ftq_metal_tensor *w, const GemvWork &b, Buffer weights,
+bool gemv(ftq_metal_ctx *c, Command cmd, const ftq_metal_tensor *w, const GemvWork &b, Buffer payload,
           size_t offset, bool preciseOnly) {
     if (w->inSigns) {
         id<MTLBlitCommandEncoder> copy = [cmd blitCommandEncoder];
@@ -647,10 +660,10 @@ bool gemv(ftq_metal_ctx *c, Command cmd, const ftq_metal_tensor *w, const GemvWo
     if (!e)
         return false;
     uint32_t tiles = w->pc / 16;
-    id<MTLComputePipelineState> pso = (!preciseOnly && b.halfSafe) ? w->gemv : w->preciseGemv;
+    id<MTLComputePipelineState> pso = (!preciseOnly && b.halfSafe) ? w->gemv_f32_default : w->gemv_f32_precise;
     [e setComputePipelineState:pso];
-    [e setBuffer:weights offset:offset atIndex:0];
-    [e setBuffer:w->rows offset:0 atIndex:1];
+    [e setBuffer:payload offset:offset atIndex:0];
+    [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
     [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
     [e setBuffer:w->scales offset:0 atIndex:3];
     [e setBuffer:b.x offset:0 atIndex:4];
@@ -707,17 +720,18 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
         }
         c->fwht = pipeline(c.get(), c->librarySafe, @"fwht128_f32");
         c->fwht16 = pipeline(c.get(), c->librarySafe, @"fwht128_f16");
-        c->quant = pipeline(c.get(), c->librarySafe, @"quantize");
-        c->scaleI8 = pipeline(c.get(), c->librarySafe, @"scale_i8_exact");
-        c->f32ToF16_2d = pipeline(c.get(), c->librarySafe, @"float_to_f16_2d");
+        c->quantize_f32_rows_absmax_i8 = pipeline(c.get(), c->librarySafe, @"quantize_f32_rows_absmax_i8");
+        c->write_i8_grid_row_scales = pipeline(c.get(), c->librarySafe, @"write_i8_grid_row_scales");
+        c->f32_to_f16_2d = pipeline(c.get(), c->librarySafe, @"f32_to_f16_2d");
         c->f16ToF32Pad = pipeline(c.get(), c->librarySafe, @"f16_to_f32_pad");
         c->f32ToF16Vec = pipeline(c.get(), c->librarySafe, @"f32_to_f16_vec");
-        if (!c->queue || !c->fwht || !c->fwht16 || !c->quant || !c->scaleI8 || !c->f32ToF16_2d ||
+        if (!c->queue || !c->fwht || !c->fwht16 || !c->quantize_f32_rows_absmax_i8 ||
+            !c->write_i8_grid_row_scales || !c->f32_to_f16_2d ||
             !c->f16ToF32Pad || !c->f32ToF16Vec)
             return FTQ_E_BACKEND;
         if (c->fwht.threadExecutionWidth != 32 ||
             c->fwht16.threadExecutionWidth != 32 ||
-            c->quant.threadExecutionWidth != 32)
+            c->quantize_f32_rows_absmax_i8.threadExecutionWidth != 32)
             return FTQ_E_UNSUPPORTED;
         *out = c.release();
         return FTQ_OK;
@@ -772,27 +786,30 @@ ftq_status ftq_metal_tensor_create(ftq_metal_ctx *c, const ftq_tensor *t, ftq_me
         w->fmt = t->fmt;
         w->pr = pr;
         w->pc = pc;
-        w->rows = allocate(c, size_t(pr / 16) * sizeof(Row));
-        w->rowExactI8 = allocate(c, size_t(pr / 16));
+        w->tile_row_rates = allocate(c, size_t(pr / 16) * sizeof(TileRowRate));
+        w->tile_row_i8_grid_eligible = allocate(c, size_t(pr / 16));
         w->scales = allocate(c, size_t(pr) * 4);
-        if (!w->rows || !w->rowExactI8 || !w->scales)
+        if (!w->tile_row_rates || !w->tile_row_i8_grid_eligible || !w->scales)
             return FTQ_E_OUT_OF_MEMORY;
         bool var = (t->fmt.flags & FTQ_F_VAR_RATE) != 0;
-        uint32_t nr = pr / 16, n_exact = 0;
-        auto *rows = static_cast<Row *>(w->rows.contents);
-        auto *ex = static_cast<uint8_t *>(w->rowExactI8.contents);
+        uint32_t nr = pr / 16, num_eligible_tile_rows = 0;
+        auto *tile_row_rates = static_cast<TileRowRate *>(w->tile_row_rates.contents);
+        auto *host_tile_row_i8_grid_eligible = static_cast<uint8_t *>(w->tile_row_i8_grid_eligible.contents);
         ftq_rate_spec spec{};
         for (uint32_t i = 0; i < nr; ++i) {
             ftq_rate_info(var ? t->row_meta[i].rate_q3 : t->fmt.rate_q3, &spec);
             float delta = var ? t->row_meta[i].fine_delta : t->fmt.fine_delta;
             float eff_delta = delta > 0 ? delta : spec.default_delta;
-            ex[i] = ftq_internal::is_row_exact_int8_grid(t->fmt.lut_kind, spec.fine_bits, eff_delta) ? 1u : 0u;
-            n_exact += ex[i];
-            rows[i] = {w->weightBytes / 4, eff_delta, spec.nc, spec.fine_bits};
-            w->weightBytes += size_t(pc / 16) * spec.tile_bytes;
+            host_tile_row_i8_grid_eligible[i] =
+                ftq_internal::is_tile_row_i8_grid_eligible(t->fmt.lut_kind, spec.fine_bits, eff_delta) ? 1u : 0u;
+            num_eligible_tile_rows += host_tile_row_i8_grid_eligible[i];
+            tile_row_rates[i] = {w->packed_payload_bytes / 4, eff_delta, spec.nc, spec.fine_bits};
+            w->packed_payload_bytes += size_t(pc / 16) * spec.tile_bytes;
         }
-        w->exact_mode = (n_exact == nr) ? 1u : (n_exact == 0u ? 0u : 2u);
-        w->weights = allocate(c, w->weightBytes, t->payload);
+        w->i8_grid_mode = (num_eligible_tile_rows == nr)
+                              ? i8_grid_all_eligible
+                              : (num_eligible_tile_rows == 0u ? i8_grid_none_eligible : i8_grid_mixed);
+        w->payload = allocate(c, w->packed_payload_bytes, t->payload);
         for (uint32_t i = 0; i < pr; ++i)
             static_cast<float *>(w->scales.contents)[i] = ftq_internal::load_row_scale(t, i);
         uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
@@ -813,7 +830,7 @@ ftq_status ftq_metal_tensor_create(ftq_metal_ctx *c, const ftq_tensor *t, ftq_me
             w->inSigns = allocate(c, pc / 8, t->signs_in);
         if (t->fmt.flags & FTQ_F_ROT_OUT_128)
             w->outSigns = allocate(c, pr / 8, t->signs_out);
-        if (!w->weights || !w->lut32 || !w->lutHalf2 || ((t->fmt.flags & FTQ_F_ROT_IN_128) && !w->inSigns) ||
+        if (!w->payload || !w->lut32 || !w->lutHalf2 || ((t->fmt.flags & FTQ_F_ROT_IN_128) && !w->inSigns) ||
             ((t->fmt.flags & FTQ_F_ROT_OUT_128) && !w->outSigns))
             return FTQ_E_OUT_OF_MEMORY;
         st = specialize(c, w.get(), var ? 0 : spec.nc, var ? 0 : spec.fine_bits, var);
@@ -875,29 +892,32 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
         w->fmt = tv.fmt;
         w->pr = pr;
         w->pc = pc;
-        w->rows = allocate(c, size_t(pr / 16) * sizeof(Row));
-        w->rowExactI8 = allocate(c, size_t(pr / 16));
+        w->tile_row_rates = allocate(c, size_t(pr / 16) * sizeof(TileRowRate));
+        w->tile_row_i8_grid_eligible = allocate(c, size_t(pr / 16));
         w->scales = allocate(c, size_t(pr) * 4);
-        if (!w->rows || !w->rowExactI8 || !w->scales)
+        if (!w->tile_row_rates || !w->tile_row_i8_grid_eligible || !w->scales)
             return FTQ_E_OUT_OF_MEMORY;
         bool var = (tv.fmt.flags & FTQ_F_VAR_RATE) != 0;
-        uint32_t nr = pr / 16, n_exact = 0;
-        auto *rows = static_cast<Row *>(w->rows.contents);
-        auto *ex = static_cast<uint8_t *>(w->rowExactI8.contents);
+        uint32_t nr = pr / 16, num_eligible_tile_rows = 0;
+        auto *tile_row_rates = static_cast<TileRowRate *>(w->tile_row_rates.contents);
+        auto *host_tile_row_i8_grid_eligible = static_cast<uint8_t *>(w->tile_row_i8_grid_eligible.contents);
         ftq_rate_spec spec{};
         for (uint32_t i = 0; i < nr; ++i) {
             ftq_rate_info(var ? tv.row_meta[i].rate_q3 : tv.fmt.rate_q3, &spec);
             float delta = var ? tv.row_meta[i].fine_delta : tv.fmt.fine_delta;
             float eff_delta = delta > 0 ? delta : spec.default_delta;
-            ex[i] = ftq_internal::is_row_exact_int8_grid(tv.fmt.lut_kind, spec.fine_bits, eff_delta) ? 1u : 0u;
-            n_exact += ex[i];
-            rows[i] = {w->weightBytes / 4, eff_delta, spec.nc, spec.fine_bits};
-            w->weightBytes += size_t(pc / 16) * spec.tile_bytes;
+            host_tile_row_i8_grid_eligible[i] =
+                ftq_internal::is_tile_row_i8_grid_eligible(tv.fmt.lut_kind, spec.fine_bits, eff_delta) ? 1u : 0u;
+            num_eligible_tile_rows += host_tile_row_i8_grid_eligible[i];
+            tile_row_rates[i] = {w->packed_payload_bytes / 4, eff_delta, spec.nc, spec.fine_bits};
+            w->packed_payload_bytes += size_t(pc / 16) * spec.tile_bytes;
         }
-        w->exact_mode = (n_exact == nr) ? 1u : (n_exact == 0u ? 0u : 2u);
+        w->i8_grid_mode = (num_eligible_tile_rows == nr)
+                              ? i8_grid_all_eligible
+                              : (num_eligible_tile_rows == 0u ? i8_grid_none_eligible : i8_grid_mixed);
         /* Zero-copy retain of caller's MTLBuffer for payload & rotation signs! */
-        w->weights = buf;
-        w->weightsOffset = byte_offset + size_t(lay.payload_offset);
+        w->payload = buf;
+        w->payload_offset_bytes = byte_offset + size_t(lay.payload_offset);
         if (lay.signs_in_bytes) {
             w->inSigns = buf;
             w->inSignsOffset = byte_offset + size_t(lay.signs_in_offset);
@@ -939,7 +959,7 @@ ftq_status ftq_metal_gemv_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, const
             return FTQ_E_OUT_OF_MEMORY;
         Command cmd = [c->queue commandBuffer];
         /* Always use true FP32 accumulation on the FP32 API to avoid half4 cancellation loss. */
-        if (!gemv(c, cmd, w, b, w->weights, w->weightsOffset, true))
+        if (!gemv(c, cmd, w, b, w->payload, w->payload_offset_bytes, true))
             return FTQ_E_BACKEND;
         ftq_status st = finish(cmd);
         if (st == FTQ_OK)
@@ -990,16 +1010,16 @@ ftq_status ftq_metal_encode_gemv_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w
         bool overlap = (bx == by) &&
                        ftq_internal::byte_ranges_overlap((uint64_t)off_x, (uint64_t)x_bytes,
                                                          (uint64_t)off_y, (uint64_t)y_bytes);
-        if (w->gemv_h16 != nil && !w->inSigns && !w->outSigns && !overlap &&
+        if (w->gemv_f16_fast != nil && !w->inSigns && !w->outSigns && !overlap &&
             w->pc == w->fmt.cols && w->pr == w->fmt.rows &&
             (off_x & 7u) == 0u &&
             check_mtl_span(bx, c->device, off_x, size_t(w->pc) * 2u, 8u) &&
             check_mtl_span(by, c->device, off_y, size_t(w->pr) * 2u, 2u)) {
             Encoder e = [cmd computeCommandEncoder];
             if (!e) return FTQ_E_BACKEND;
-            [e setComputePipelineState:w->gemv_h16];
-            [e setBuffer:w->weights offset:w->weightsOffset atIndex:0];
-            [e setBuffer:w->rows offset:0 atIndex:1];
+            [e setComputePipelineState:w->gemv_f16_fast];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
             [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
             [e setBuffer:w->scales offset:0 atIndex:3];
             [e setBuffer:bx offset:off_x atIndex:4];
@@ -1026,9 +1046,9 @@ ftq_status ftq_metal_encode_gemv_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w
             Encoder e = [cmd computeCommandEncoder];
             if (!e) return FTQ_E_BACKEND;
             uint32_t tiles = w->pc / 16;
-            [e setComputePipelineState:w->preciseGemv];
-            [e setBuffer:w->weights offset:w->weightsOffset atIndex:0];
-            [e setBuffer:w->rows offset:0 atIndex:1];
+            [e setComputePipelineState:w->gemv_f32_precise];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
             [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
             [e setBuffer:w->scales offset:0 atIndex:3];
             [e setBuffer:xf offset:0 atIndex:4];
@@ -1110,84 +1130,84 @@ ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor 
         if (bq == bs && ftq_internal::byte_ranges_overlap((uint64_t)off_q8, (uint64_t)q8_span,
                                                           (uint64_t)off_scales, (uint64_t)sc_span))
             return FTQ_E_INVALID_ARG;
-        const uint32_t use_mask = (w->exact_mode == 2u) ? 1u : 0u;
+        const uint32_t use_tile_row_i8_grid_mask = (w->i8_grid_mode == i8_grid_mixed) ? 1u : 0u;
         /* Allocate all required temporary buffers BEFORE encoding any pass so OOM never leaves a partial command buffer. */
-        Buffer row_clipped = nil;
-        if (w->exact_mode == 1u || w->exact_mode == 2u) {
-            row_clipped = allocate(c, size_t(out_rows));
-            if (!row_clipped) return FTQ_E_OUT_OF_MEMORY;
-            memset(row_clipped.contents, 0, size_t(out_rows));
+        Buffer row_i8_grid_overflow = nil;
+        if (w->i8_grid_mode == i8_grid_all_eligible || w->i8_grid_mode == i8_grid_mixed) {
+            row_i8_grid_overflow = allocate(c, size_t(out_rows));
+            if (!row_i8_grid_overflow) return FTQ_E_OUT_OF_MEMORY;
+            memset(row_i8_grid_overflow.contents, 0, size_t(out_rows));
         }
         Buffer a = nil;
-        if (w->exact_mode == 0u || w->exact_mode == 2u) {
+        if (w->i8_grid_mode == i8_grid_none_eligible || w->i8_grid_mode == i8_grid_mixed) {
             a = matrix(c, w);
             if (!a) return FTQ_E_OUT_OF_MEMORY;
         }
-        if (w->exact_mode == 1u || w->exact_mode == 2u) {
+        if (w->i8_grid_mode == i8_grid_all_eligible || w->i8_grid_mode == i8_grid_mixed) {
             uint32_t tiles = w->pc / 16;
             uint32_t cfg[4] = {tiles, out_rows, out_cols, (uint32_t)dst_row_stride_bytes};
             {
                 Encoder e = [cmd computeCommandEncoder];
                 if (!e) return FTQ_E_BACKEND;
-                [e setComputePipelineState:w->decodeI8];
-                [e setBuffer:w->weights offset:w->weightsOffset atIndex:0];
-                [e setBuffer:w->rows offset:0 atIndex:1];
+                [e setComputePipelineState:w->decode_i8_grid_codes];
+                [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
                 [e setBuffer:w->lut32 offset:0 atIndex:2];
                 [e setBuffer:bq offset:off_q8 atIndex:3];
                 [e setBytes:cfg length:sizeof(cfg) atIndex:4];
-                [e setBuffer:w->rowExactI8 offset:0 atIndex:5];
-                [e setBytes:&use_mask length:sizeof(use_mask) atIndex:6];
-                [e setBuffer:row_clipped offset:0 atIndex:7];
+                [e setBuffer:w->tile_row_i8_grid_eligible offset:0 atIndex:5];
+                [e setBytes:&use_tile_row_i8_grid_mask length:sizeof(use_tile_row_i8_grid_mask) atIndex:6];
+                [e setBuffer:row_i8_grid_overflow offset:0 atIndex:7];
                 dispatch(e, tiles, w->pr / 16, 128);
             }
             {
                 Encoder e = [cmd computeCommandEncoder];
                 if (!e) return FTQ_E_BACKEND;
-                uint32_t scfg[2] = {out_rows, use_mask};
-                [e setComputePipelineState:c->scaleI8];
+                uint32_t scfg[2] = {out_rows, use_tile_row_i8_grid_mask};
+                [e setComputePipelineState:c->write_i8_grid_row_scales];
                 [e setBuffer:w->scales offset:0 atIndex:0];
                 [e setBuffer:bs offset:off_scales atIndex:1];
                 [e setBytes:scfg length:sizeof(scfg) atIndex:2];
-                [e setBuffer:w->rowExactI8 offset:0 atIndex:3];
+                [e setBuffer:w->tile_row_i8_grid_eligible offset:0 atIndex:3];
                 dispatch(e, (out_rows + 255) / 256, 1, 256);
             }
             {
                 Encoder e = [cmd computeCommandEncoder];
                 if (!e) return FTQ_E_BACKEND;
-                [e setComputePipelineState:w->fixupI8];
-                [e setBuffer:w->weights offset:w->weightsOffset atIndex:0];
-                [e setBuffer:w->rows offset:0 atIndex:1];
+                [e setComputePipelineState:w->requantize_i8_overflow_rows_absmax];
+                [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
                 [e setBuffer:w->lut32 offset:0 atIndex:2];
                 [e setBuffer:w->scales offset:0 atIndex:3];
                 [e setBuffer:bq offset:off_q8 atIndex:4];
                 [e setBuffer:bs offset:off_scales atIndex:5];
-                [e setBuffer:row_clipped offset:0 atIndex:6];
+                [e setBuffer:row_i8_grid_overflow offset:0 atIndex:6];
                 [e setBytes:cfg length:sizeof(cfg) atIndex:7];
                 dispatch(e, out_rows, 1, 32);
             }
-            if (w->exact_mode == 1u) return FTQ_OK;
+            if (w->i8_grid_mode == i8_grid_all_eligible) return FTQ_OK;
         }
-        if (!decode(cmd, w, a)) return FTQ_E_BACKEND;
+        if (!encode_stored_matrix_decode_f32(cmd, w, a)) return FTQ_E_BACKEND;
         Encoder e = [cmd computeCommandEncoder];
         if (!e) return FTQ_E_BACKEND;
         uint32_t cfg[4] = {w->pc, out_cols, out_rows, (uint32_t)dst_row_stride_bytes};
-        [e setComputePipelineState:c->quant];
+        [e setComputePipelineState:c->quantize_f32_rows_absmax_i8];
         [e setBuffer:a offset:0 atIndex:0];
         [e setBuffer:bq offset:off_q8 atIndex:1];
         [e setBuffer:bs offset:off_scales atIndex:2];
         [e setBytes:cfg length:sizeof(cfg) atIndex:3];
-        [e setBuffer:w->rowExactI8 offset:0 atIndex:4];
-        [e setBytes:&use_mask length:sizeof(use_mask) atIndex:5];
+        [e setBuffer:w->tile_row_i8_grid_eligible offset:0 atIndex:4];
+        [e setBytes:&use_tile_row_i8_grid_mask length:sizeof(use_tile_row_i8_grid_mask) atIndex:5];
         dispatch(e, out_rows, 1, 32);
         return FTQ_OK;
     }
 }
 
-ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w,
-                                        void *mtl_cmd_buf,
-                                        void *mtl_buf_f16, size_t off_f16,
-                                        ptrdiff_t dst_row_stride_bytes,
-                                        uint32_t decode_flags) {
+ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                       void *mtl_cmd_buf,
+                                       void *mtl_buf_f16, size_t off_f16,
+                                       ptrdiff_t dst_row_stride_bytes,
+                                       uint32_t decode_flags) {
     if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_f16)
         return FTQ_E_INVALID_ARG;
     if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u)
@@ -1217,9 +1237,9 @@ ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *c, const ftq_metal_tensor
             if (!e) return FTQ_E_BACKEND;
             uint32_t tiles = w->pc / 16;
             uint32_t cfg[4] = {tiles, out_rows, out_cols, stride_elems};
-            [e setComputePipelineState:w->decodeF16];
-            [e setBuffer:w->weights offset:w->weightsOffset atIndex:0];
-            [e setBuffer:w->rows offset:0 atIndex:1];
+            [e setComputePipelineState:w->decode_f16_stored];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
             [e setBuffer:w->lut32 offset:0 atIndex:2];
             [e setBuffer:w->scales offset:0 atIndex:3];
             [e setBuffer:bf offset:off_f16 atIndex:4];
@@ -1229,7 +1249,7 @@ ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *c, const ftq_metal_tensor
         }
         Buffer a = matrix(c, w);
         if (!a) return FTQ_E_OUT_OF_MEMORY;
-        if (!decode(cmd, w, a)) return FTQ_E_BACKEND;
+        if (!encode_stored_matrix_decode_f32(cmd, w, a)) return FTQ_E_BACKEND;
         if (w->inSigns && !rotate(c, cmd, a, w->inSigns, w->inSignsOffset, w->pc, w->pr, 1, w->pc, false))
             return FTQ_E_BACKEND;
         if (w->outSigns && !rotate(c, cmd, a, w->outSigns, w->outSignsOffset, w->pr, w->pc, w->pc, 1, false))
@@ -1237,7 +1257,7 @@ ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *c, const ftq_metal_tensor
         Encoder e = [cmd computeCommandEncoder];
         if (!e) return FTQ_E_BACKEND;
         uint32_t cfg[4] = {w->pc, out_rows, out_cols, stride_elems};
-        [e setComputePipelineState:c->f32ToF16_2d];
+        [e setComputePipelineState:c->f32_to_f16_2d];
         [e setBuffer:a offset:0 atIndex:0];
         [e setBuffer:bf offset:off_f16 atIndex:1];
         [e setBytes:cfg length:sizeof(cfg) atIndex:2];
@@ -1246,6 +1266,15 @@ ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *c, const ftq_metal_tensor
         [e endEncoding];
         return FTQ_OK;
     }
+}
+
+ftq_status ftq_metal_encode_dequant_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                        void *mtl_cmd_buf,
+                                        void *mtl_buf_f16, size_t off_f16,
+                                        ptrdiff_t dst_row_stride_bytes,
+                                        uint32_t decode_flags) {
+    return ftq_metal_encode_decode_f16(c, w, mtl_cmd_buf, mtl_buf_f16, off_f16,
+                                       dst_row_stride_bytes, decode_flags);
 }
 
 static ftq_status encode_fwht128_batch_impl(ftq_metal_ctx *c, void *mtl_cmd_buf,
@@ -1329,7 +1358,7 @@ ftq_status ftq_metal_decode_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, flo
         if (!a)
             return FTQ_E_OUT_OF_MEMORY;
         Command cmd = [c->queue commandBuffer];
-        if (!decode(cmd, w, a))
+        if (!encode_stored_matrix_decode_f32(cmd, w, a))
             return FTQ_E_BACKEND;
         if (!keep_rot) {
             if (w->inSigns && !rotate(c, cmd, a, w->inSigns, w->inSignsOffset, w->pc, w->pr, 1, w->pc, false))
@@ -1373,11 +1402,11 @@ ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor *w, int
 }
 
 ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *c, const ftq_metal_tensor *w, uint32_t iters, double *out_us,
-                                double *out_gbps) {
-    if (!c || !w || w->owner != c || !iters || !out_us || !out_gbps)
+                                double *out_payload_gbytes_per_sec) {
+    if (!c || !w || w->owner != c || !iters || !out_us || !out_payload_gbytes_per_sec)
         return FTQ_E_INVALID_ARG;
     @autoreleasepool {
-        const size_t bytes = w->weightBytes;
+        const size_t bytes = w->packed_payload_bytes;
         const size_t coldBytes = 768ull << 20;
         const size_t count = std::max<size_t>(2, (coldBytes + bytes - 1) / bytes);
         // Pack small copies together to keep the number of Metal resources bounded.
@@ -1390,13 +1419,13 @@ ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *c, const ftq_metal_tensor *w, uin
             if (!slab)
                 return FTQ_E_OUT_OF_MEMORY;
             char *p = static_cast<char *>(slab.contents);
-            memcpy(p, static_cast<const char *>(w->weights.contents) + w->weightsOffset, bytes);
+            memcpy(p, static_cast<const char *>(w->payload.contents) + w->payload_offset_bytes, bytes);
             for (size_t filled = 1; filled < n; filled *= 2)
                 memcpy(p + filled * bytes, p, std::min(filled, n - filled) * bytes);
             [slabs addObject:slab];
         }
         // Measure the fused GEMV kernel directly in the stored (rotated) weight domain.
-        const bool half = w->gemv_h16 != nil;
+        const bool half = w->gemv_f16_fast != nil;
         const size_t elementBytes = half ? sizeof(uint16_t) : sizeof(float);
         Buffer x = allocate(c, w->pc * elementBytes), y = allocate(c, w->pr * elementBytes);
         if (!x || !y) return FTQ_E_OUT_OF_MEMORY;
@@ -1415,8 +1444,8 @@ ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *c, const ftq_metal_tensor *w, uin
                 Command cmd = [c->queue commandBuffer];
                 Encoder e = [cmd computeCommandEncoder];
                 if (!e) return FTQ_E_BACKEND;
-                [e setComputePipelineState:(half ? w->gemv_h16 : w->gemv)];
-                [e setBuffer:w->rows offset:0 atIndex:1];
+                [e setComputePipelineState:(half ? w->gemv_f16_fast : w->gemv_f32_default)];
+                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
                 [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
                 [e setBuffer:w->scales offset:0 atIndex:3];
                 [e setBuffer:x offset:0 atIndex:4];
@@ -1442,7 +1471,7 @@ ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *c, const ftq_metal_tensor *w, uin
             }
         }
         *out_us = best;
-        *out_gbps = double(bytes) / (best * 1000.0);
+        *out_payload_gbytes_per_sec = double(bytes) / (best * 1000.0);
         return FTQ_OK;
     }
 }

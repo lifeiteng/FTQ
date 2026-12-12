@@ -11,7 +11,7 @@
   - Unified split-trellis schedule: `16×16` tiles, `V = 2` weights/step, `L = 16`-bit **tail-biting ring**, `nc = 32` (1 coarse `uint32_t` word per 16-weight row) for every integer rate `2..8 bpw` + `0..6` plane-major coalesced fine bits (`4 * rate_q3` bytes/tile, zero padding).
   - Supports both **static-rate** tensors and **per-tile-row variable-rate** mixed precision (`FTQ_F_VAR_RATE`).
 - **Four Symmetric Codebooks (`INT8` Exact Grid + `FP16` High-Precision)**:
-  - `FTQ_LUT_INT8_1024` (default, 2 KB) & `FTQ_LUT_INT8_512` (1 KB): exact integer grid $q \in [-127, 127]$ scaled by $2^{-6}$ for **single-pass lossless W8A8 INT8 Prefill GEMM** (`dequant_i8`), mapped losslessly into `half2` at GPU load time so Decode GEMV and Prefill share identical quantized weights.
+  - `FTQ_LUT_INT8_1024` (default, 2 KB) & `FTQ_LUT_INT8_512` (1 KB): positive integer magnitudes $q \in [0, 127]$ scaled by $2^{-6}$, mapped losslessly into `half2` at GPU load time so Decode GEMV and Prefill share identical coarse codebooks; `dequant_i8` produces exact `stored_row_scale / 64` weights on eligible tile rows without `[-127, 127]` overflow, falling back per row to `absmax / 127` when off-grid or overflowing.
   - `FTQ_LUT_FP16_1024` (4 KB) & `FTQ_LUT_FP16_512` (2 KB): closed-form Gaussian quantile `half2` codebooks for 6–8 bpw high-precision or FP16/BF16 Prefill.
   - Optional per-tensor **empirical quantile custom LUTs** (`fit_custom_lut = 1`) for unrotated heavy-tail matrices without runtime Hadamard overhead.
 - **Exact & Fast Encoders + PyTorch / Triton GPU Encoder**:
@@ -27,7 +27,7 @@
 - **Self-Contained `.ftq` & Model-Level Safetensors I/O + Zero-Copy Engine Integration**:
   - Single-tensor `.ftq` blobs with explicit `(lut_id, lut_version)` provenance: `ftq_blob_read` verifies full-blob IEEE CRC32 on host, while `ftq_blob_parse_header` parses the 64-byte header only for zero-copy GPU loading.
   - HuggingFace **Safetensors v1** writer (`SafetensorsWriter`, strictly contiguous offsets verified with official `safetensors`) and unified zero-copy mmap reader (`ftq.open_reader`) bound via C11 `ftq_tensor_from_sections`.
-  - Zero-copy GPU external memory borrowing (`ftq_cuda_tensor_from_device_ptrs`, `ftq_cuda_tensor_from_device_blob`, `ftq_metal_tensor_from_blob_buffer`) and async device-side prefill dequantization (`ftq_cuda_dequant_i8_device` / `f16_device`, `ftq_metal_encode_dequant_*`) designed for integrating FTQ into inference runtimes (vLLM, SGLang, TensorRT-LLM, MLX, Candle, llama.cpp).
+  - Zero-copy GPU external memory borrowing (`ftq_cuda_tensor_from_device_ptrs`, `ftq_cuda_tensor_from_device_blob`, `ftq_metal_tensor_from_blob_buffer`) and async device-side prefill materialization (`ftq_cuda_dequant_i8_device`, `ftq_cuda_decode_f16_device` / compat `ftq_cuda_dequant_f16_device`, `ftq_metal_encode_dequant_i8`, `ftq_metal_encode_decode_f16` / compat `ftq_metal_encode_dequant_f16`) designed for integrating FTQ into inference runtimes (vLLM, SGLang, TensorRT-LLM, MLX, Candle, llama.cpp).
 
 ---
 

@@ -47,7 +47,7 @@ class TorchEncodeTests(unittest.TestCase):
             w_rec = t2.decode()
             snr = self._snr_db(w_np, w_rec)
             self.assertGreater(snr, 22.5, f"dtype={dt} snr={snr:.2f}")
-            # Lossless single-pass INT8 dequant_i8 parity
+            # INT8 reconstruction for this encoded sample matches stored-domain FP32 within tolerance.
             q8, sc8 = t2.dequant_i8()
             w_rot = t2.decode(keep_rotated=True)
             np.testing.assert_allclose(q8.astype(np.float32) * sc8[:, None], w_rot, atol=1e-5, rtol=1e-5)
@@ -144,7 +144,7 @@ class TorchEncodeTests(unittest.TestCase):
 
         # Exercise B > max_b chunking branch in _viterbi_exact_batch_triton (at nc=24, max_g=32768 -> max_b=256)
         from ftq.triton_viterbi import _viterbi_exact_batch_triton
-        lut_i8 = np.frombuffer(ftq._builtin_lut_view(ftq.FTQ_LUT_INT8_1024, ftq.FTQ_LUT_ID_GAUSS_FIB, ftq.FTQ_LUT_VER_V1), dtype=np.int8).reshape(1024, 2)
+        lut_i8 = np.frombuffer(ftq._builtin_lut_snapshot(ftq.FTQ_LUT_INT8_1024, ftq.FTQ_LUT_ID_GAUSS_FIB, ftq.FTQ_LUT_VER_V1), dtype=np.int8).reshape(1024, 2)
         lut_a_i8 = torch.from_numpy(lut_i8[:, 0].copy()).to(device="cuda", dtype=torch.int32)
         lut_b_i8 = torch.from_numpy(lut_i8[:, 1].copy()).to(device="cuda", dtype=torch.int32)
         lut_a = lut_a_i8.to(torch.float32) * (1.0 / 64.0)

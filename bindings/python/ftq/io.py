@@ -41,7 +41,7 @@ from . import (
     FtqSectionSpans,
     FtqTensorC,
     Tensor,
-    _builtin_lut_view,
+    _builtin_lut_snapshot,
     _check,
     _lib,
     _tile_rows,
@@ -610,7 +610,7 @@ class FtqReader:
         _check(_lib().ftq_tensor_from_sections(ctypes.byref(fmt), ctypes.byref(spans), ctypes.byref(tv)))
 
         if lut is None:
-            lut = _builtin_lut_view(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
+            lut = _builtin_lut_snapshot(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
 
         return Tensor(
             fmt=fmt,

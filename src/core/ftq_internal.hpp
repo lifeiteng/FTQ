@@ -71,13 +71,14 @@ static inline uint32_t padded_cols_for(const ftq_format &fmt) {
     return align_up_u32(fmt.cols, mult);
 }
 
-/* Shared across CPU, CUDA, and Metal: true iff a tile-row with an INT8 LUT lies on the
- * exact dyadic 2^-6 integer grid (single-pass lossless dequant_i8 with scale = row_scale / 64).
- * Bounds fine_delta <= 256.0f so integer conversion and signed products can never overflow. */
-static inline bool is_row_exact_int8_grid(uint8_t lut_kind, uint8_t fb, float fine_delta,
-                                          int *out_half_step = nullptr) {
+/* Shared across CPU, CUDA, and Metal: true iff a tile-row using an INT8 LUT has
+ * fine_bits == 0 or an effective fine_delta aligned to an even 2^-6 grid step
+ * (bounds fine_delta <= 256.0f so integer products cannot overflow). An eligible
+ * tile-row can still trigger per-row absmax requantization if any code exceeds [-127, 127]. */
+static inline bool is_tile_row_i8_grid_eligible(uint8_t lut_kind, uint8_t fine_bits,
+                                                float fine_delta, int *out_half_step = nullptr) {
     if (lut_kind != FTQ_LUT_INT8_1024 && lut_kind != FTQ_LUT_INT8_512) return false;
-    if (fb == 0u) {
+    if (fine_bits == 0u) {
         if (out_half_step) *out_half_step = 0;
         return true;
     }
@@ -402,10 +403,10 @@ struct KernelTable {
                             float fine_delta, const PairLutF32 &lut,
                             const float row_scales[16], float *dst, ptrdiff_t dst_stride_floats,
                             uint32_t valid_rows, uint32_t valid_cols);
-    void (*gemv_tilerow_f32)(const uint8_t *tilerow_bytes, uint32_t tiles_per_row,
-                             uint32_t nc, uint32_t fb, float fine_delta,
-                             const PairLutF32 &lut, const float row_scales[16],
-                             const float *x, float y_out[16], uint32_t valid_rows);
+    void (*gemv_tile_row_f32)(const uint8_t *tile_row_bytes, uint32_t tiles_per_row,
+                              uint32_t nc, uint32_t fb, float fine_delta,
+                              const PairLutF32 &lut, const float row_scales[16],
+                              const float *x, float y_out[16], uint32_t valid_rows);
     void (*fwht128_f32)(float *data, size_t n_blocks, const uint8_t *packed_signs, int pre_sign);
 };
 
@@ -415,7 +416,7 @@ void decode_tile_f32_scalar(const uint8_t *tile_bytes, uint32_t nc, uint32_t fb,
                             float fine_delta, const PairLutF32 &lut,
                             const float row_scales[16], float *dst, ptrdiff_t dst_stride_floats,
                             uint32_t valid_rows, uint32_t valid_cols);
-void gemv_tilerow_f32_scalar(const uint8_t *tilerow_bytes, uint32_t tiles_per_row,
+void gemv_tile_row_f32_scalar(const uint8_t *tile_row_bytes, uint32_t tiles_per_row,
                              uint32_t nc, uint32_t fb, float fine_delta,
                              const PairLutF32 &lut, const float row_scales[16],
                              const float *x, float y_out[16], uint32_t valid_rows);

@@ -238,7 +238,7 @@ impl OwnedTensor {
         rows: u32,
         cols: u32,
         opts: &EncodeOptions,
-        row_rates_q3: Option<&[u16]>,
+        tile_row_rates_q3: Option<&[u16]>,
     ) -> Result<Self, Error> {
         ensure_abi()?;
         let elems = (rows as usize)
@@ -258,7 +258,7 @@ impl OwnedTensor {
         if opts.rot_out {
             fmt.flags |= sys::FTQ_F_ROT_OUT_128;
         }
-        if row_rates_q3.is_some() {
+        if tile_row_rates_q3.is_some() {
             fmt.flags |= sys::FTQ_F_VAR_RATE;
         }
         if opts.fit_custom_lut {
@@ -275,7 +275,7 @@ impl OwnedTensor {
         eopts.quality = opts.quality;
         eopts.fit_custom_lut = u32::from(opts.fit_custom_lut);
         eopts.refine_iters = opts.refine_iters;
-        if let Some(rr) = row_rates_q3 {
+        if let Some(rr) = tile_row_rates_q3 {
             let alignment = if opts.rot_out { 128 } else { 16 };
             let padded_rows = u64::from(rows).div_ceil(alignment) * alignment;
             if rr.len() != (padded_rows / 16) as usize {
@@ -410,7 +410,7 @@ impl<'a> TensorView<'a> {
         self.raw.fmt.cols
     }
 
-    fn decode_dims(&self, decode_flags: u32) -> Result<(usize, usize), Error> {
+    fn float_decode_dims(&self, decode_flags: u32) -> Result<(usize, usize), Error> {
         let padded = (decode_flags & sys::FTQ_DECODE_PADDED) != 0;
         let keep_rot = (decode_flags & sys::FTQ_DECODE_KEEP_ROTATED) != 0;
         if padded && !keep_rot {
@@ -429,7 +429,7 @@ impl<'a> TensorView<'a> {
     }
 
     pub fn decode_f32(&self, decode_flags: u32) -> Result<Vec<f32>, Error> {
-        let (rows, cols) = self.decode_dims(decode_flags)?;
+        let (rows, cols) = self.float_decode_dims(decode_flags)?;
         let elems = rows.checked_mul(cols).ok_or(Error::BadShape)?;
         let mut dst = vec![0.0f32; elems];
         check(unsafe {
@@ -447,7 +447,7 @@ impl<'a> TensorView<'a> {
     }
 
     pub fn decode_f16(&self, decode_flags: u32) -> Result<Vec<u16>, Error> {
-        let (rows, cols) = self.decode_dims(decode_flags)?;
+        let (rows, cols) = self.float_decode_dims(decode_flags)?;
         let elems = rows.checked_mul(cols).ok_or(Error::BadShape)?;
         let mut dst = vec![0u16; elems];
         check(unsafe {

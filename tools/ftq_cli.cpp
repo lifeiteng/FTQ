@@ -14,7 +14,7 @@ static void usage() {
     printf("ftq-cli v%s — Flexible Trellis Quantization CLI\n", ftq_version_string());
     printf("Usage:\n");
     printf("  ftq-cli info                         Show CPU ISA and full 57-rate 1.0..8.0 bpw table\n");
-    printf("  ftq-cli bench <rows> <cols> <bpw>    Encode/decode/GEMV quick benchmark on synthetic Gaussian\n");
+    printf("  ftq-cli bench <rows> <cols> <bpw>    Encode/decode/GEMV quick benchmark on synthetic uniform weights\n");
 }
 
 int main(int argc, char **argv) {
@@ -22,11 +22,12 @@ int main(int argc, char **argv) {
         if (argc < 2 || std::strcmp(argv[1], "info") == 0) {
             printf("FTQ v%s (ABI %u, Format %u) | CPU ISA features = 0x%x\n",
                    ftq_version_string(), ftq_abi_version(), FTQ_FORMAT_VERSION, ftq_cpu_features());
-            printf("%-8s %-6s %-6s %-6s %-10s %-10s\n", "BPW", "q3", "nc", "fine", "tile_B", "def_delta");
+            printf("%-8s %-8s %-6s %-10s %-11s %-18s\n",
+                   "BPW", "rate_q3", "nc", "fine_bits", "tile_bytes", "default_fine_delta");
             for (uint16_t q3 = FTQ_RATE_Q3_MIN; q3 <= FTQ_RATE_Q3_MAX; ++q3) {
                 ftq_rate_spec rs{};
                 ftq_rate_info(q3, &rs);
-                printf("%-8.3f %-6u %-6u %-6u %-10u %-10.4f\n",
+                printf("%-8.3f %-8u %-6u %-10u %-11u %-18.4f\n",
                        q3 / 8.0, q3, rs.nc, rs.fine_bits, rs.tile_bytes, rs.default_delta);
             }
             return 0;

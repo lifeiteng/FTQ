@@ -13,7 +13,7 @@ Key optimizations:
      eliminating 32x redundant fine quantizations inside the 65,536-state trellis.
   2. State-reduced `gmin[B, G]` recurrence (G = 2^(16-f) <= 16,384; for all integer rates nc==32, G=4096!),
      cutting DP state traffic and backpointer memory by 4x-16x and keeping working sets L2-resident.
-  3. Inline Fibonacci hash (`s * 0x61C88647u`) inside the Triton step kernel: zero `idx4k[65536]` DRAM reads.
+  3. Inline Fibonacci hash (`s * 0x61C88647u`) inside the Triton step kernel: zero `signed_pair_index[65536]` DRAM reads.
   4. Single fused traceback + coarse MSB-first word packing + plane-major fine packing kernel.
 """
 
@@ -72,13 +72,13 @@ if _TRITON_AVAILABLE:
         q_c,
         half_step,
         FB: tl.constexpr,
-        INT8_GRID: tl.constexpr,
+        USE_I8_LUT: tl.constexpr,
     ):
         if FB == 0:
             return c, tl.zeros_like(q_c)
         fi = _tl_libdevice.rint((yv - c) * inv_d + fhalf)
         u = tl.where(fi >= 0.0, tl.minimum(fi, max_f), 0.0).to(tl.int32)
-        if INT8_GRID:
+        if USE_I8_LUT:
             lf_m1: tl.constexpr = (1 << FB) - 1
             q = q_c + (2 * u - lf_m1) * half_step
             # Clamp u so exact integer q stays strictly in [-127, 127] (at most a few steps)
@@ -116,7 +116,7 @@ if _TRITON_AVAILABLE:
         half_step,
         M: tl.constexpr,
         FB: tl.constexpr,
-        INT8_GRID: tl.constexpr,
+        USE_I8_LUT: tl.constexpr,
     ):
         b = tl.program_id(0)
         m = tl.arange(0, M)
@@ -139,10 +139,10 @@ if _TRITON_AVAILABLE:
             max_f: tl.constexpr = float((1 << FB) - 1)
             qa = tl.load(LUT_A_I8_PTR + m).to(tl.int32)
             qb = tl.load(LUT_B_I8_PTR + m).to(tl.int32)
-            r0p, _ = _quant_fine_triton(a, y0, inv_d, fine_delta, fhalf, max_f, qa, half_step, FB, INT8_GRID)
-            r0n, _ = _quant_fine_triton(-a, y0, inv_d, fine_delta, fhalf, max_f, -qa, half_step, FB, INT8_GRID)
-            r1p, _ = _quant_fine_triton(bv, y1, inv_d, fine_delta, fhalf, max_f, qb, half_step, FB, INT8_GRID)
-            r1n, _ = _quant_fine_triton(-bv, y1, inv_d, fine_delta, fhalf, max_f, -qb, half_step, FB, INT8_GRID)
+            r0p, _ = _quant_fine_triton(a, y0, inv_d, fine_delta, fhalf, max_f, qa, half_step, FB, USE_I8_LUT)
+            r0n, _ = _quant_fine_triton(-a, y0, inv_d, fine_delta, fhalf, max_f, -qa, half_step, FB, USE_I8_LUT)
+            r1p, _ = _quant_fine_triton(bv, y1, inv_d, fine_delta, fhalf, max_f, qb, half_step, FB, USE_I8_LUT)
+            r1n, _ = _quant_fine_triton(-bv, y1, inv_d, fine_delta, fhalf, max_f, -qb, half_step, FB, USE_I8_LUT)
             d0p = r0p - y0
             d0n = r0n - y0
             d1p = r1p - y1
@@ -279,7 +279,7 @@ def _viterbi_exact_batch_triton(
     nc: int,
     fb: int,
     fine_delta: float,
-    int8_grid: bool,
+    use_i8_lut: bool,
 ) -> torch.Tensor:
     """Exact 2-pass tail-biting Viterbi on CUDA via Triton. Returns states int32 [B, 128]."""
     B = int(y.shape[0])
@@ -298,11 +298,11 @@ def _viterbi_exact_batch_triton(
         for s0 in range(0, B, max_b):
             s1 = min(B, s0 + max_b)
             out[s0:s1] = _viterbi_exact_batch_triton(
-                y[s0:s1], w_imp[s0:s1], lut_a, lut_b, lut_a_i8, lut_b_i8, nc, fb, fine_delta, int8_grid
+                y[s0:s1], w_imp[s0:s1], lut_a, lut_b, lut_a_i8, lut_b_i8, nc, fb, fine_delta, use_i8_lut
             )
         return out
     inv_d = (1.0 / fine_delta) if (fb > 0 and fine_delta > 0.0) else 0.0
-    half_step = int(round(fine_delta * 32.0)) if (int8_grid and fb > 0) else 0
+    half_step = int(round(fine_delta * 32.0)) if (use_i8_lut and fb > 0) else 0
 
     gmin_a = torch.empty((B, max_g), dtype=torch.float32, device=device)
     gmin_b = torch.empty((B, max_g), dtype=torch.float32, device=device)
@@ -318,7 +318,7 @@ def _viterbi_exact_batch_triton(
         gmin_a.zero_()
         _ftq_step_err_kernel[(B,)](
             y, w_imp, lut_a, lut_b, lut_a_i8, lut_b_i8, step_err,
-            0, fine_delta, inv_d, half_step, M=M, FB=fb, INT8_GRID=int8_grid, num_warps=4,
+            0, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, num_warps=4,
         )
         cur_in, cur_out = gmin_a, gmin_b
         for j in range(1, 128):
@@ -331,7 +331,7 @@ def _viterbi_exact_batch_triton(
             )
             _ftq_step_err_kernel[(B,)](
                 y, w_imp, lut_a, lut_b, lut_a_i8, lut_b_i8, step_err,
-                j, fine_delta, inv_d, half_step, M=M, FB=fb, INT8_GRID=int8_grid, num_warps=4,
+                j, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, num_warps=4,
             )
             cur_in, cur_out = cur_out, cur_in
 
@@ -354,7 +354,7 @@ def _viterbi_exact_batch_triton(
 
         _ftq_step_err_kernel[(B,)](
             y, w_imp, lut_a, lut_b, lut_a_i8, lut_b_i8, step_err,
-            0, fine_delta, inv_d, half_step, M=M, FB=fb, INT8_GRID=int8_grid, num_warps=4,
+            0, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, num_warps=4,
         )
         cur_in, cur_out = gmin_a, gmin_b
         for j in range(1, 128):
@@ -367,7 +367,7 @@ def _viterbi_exact_batch_triton(
             )
             _ftq_step_err_kernel[(B,)](
                 y, w_imp, lut_a, lut_b, lut_a_i8, lut_b_i8, step_err,
-                j, fine_delta, inv_d, half_step, M=M, FB=fb, INT8_GRID=int8_grid, num_warps=4,
+                j, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, num_warps=4,
             )
             cur_in, cur_out = cur_out, cur_in
 
@@ -380,12 +380,12 @@ def _viterbi_exact_batch_triton(
 # Pure-PyTorch Vectorized Fallback (Apple Silicon MPS / CUDA without Triton / CPU)
 # ---------------------------------------------------------------------------
 
-_IDX4K_CACHE = {}
+_SIGNED_PAIR_INDEX_CACHE = {}
 
 
-def _get_idx4k(M: int, device: torch.device) -> torch.Tensor:
+def _get_signed_pair_index(M: int, device: torch.device) -> torch.Tensor:
     key = (M, str(device))
-    cached = _IDX4K_CACHE.get(key)
+    cached = _SIGNED_PAIR_INDEX_CACHE.get(key)
     if cached is not None:
         return cached
     s = torch.arange(65536, dtype=torch.int64)
@@ -395,7 +395,7 @@ def _get_idx4k(M: int, device: torch.device) -> torch.Tensor:
     s0 = (h >> 15) & 1
     s1 = (h >> 31) & 1
     idx = ((m << 2) | (s0 << 1) | s1).to(torch.int64).to(device)
-    _IDX4K_CACHE[key] = idx
+    _SIGNED_PAIR_INDEX_CACHE[key] = idx
     return idx
 
 
@@ -404,7 +404,7 @@ def _quant_fine_torch(
     yv: torch.Tensor,
     fb: int,
     fine_delta: float,
-    int8_grid: bool,
+    use_i8_lut: bool,
     q_c: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if fb == 0 or fine_delta <= 0.0:
@@ -413,7 +413,7 @@ def _quant_fine_torch(
     fhalf = 0.5 * lf_m1
     fi = torch.round((yv - c) * (1.0 / fine_delta) + fhalf)
     u = torch.clamp(torch.nan_to_num(fi, nan=0.0), 0.0, float(lf_m1)).to(torch.int32)
-    if int8_grid:
+    if use_i8_lut:
         half_step = int(round(fine_delta * 32.0))
         step2 = 2 * half_step
         num_lo = -127 - q_c + lf_m1 * half_step
@@ -438,7 +438,7 @@ def _step_err_torch(
     lut_b_i8: torch.Tensor,
     fb: int,
     fine_delta: float,
-    int8_grid: bool,
+    use_i8_lut: bool,
 ) -> torch.Tensor:
     # y0, y1, w0, w1: [B, 1]; lut_a, lut_b: [1, M]
     a = lut_a.unsqueeze(0)
@@ -451,10 +451,10 @@ def _step_err_torch(
     else:
         qa = lut_a_i8.to(torch.int32).unsqueeze(0)
         qb = lut_b_i8.to(torch.int32).unsqueeze(0)
-        r0p, _ = _quant_fine_torch(a, y0, fb, fine_delta, int8_grid, qa)
-        r0n, _ = _quant_fine_torch(-a, y0, fb, fine_delta, int8_grid, -qa)
-        r1p, _ = _quant_fine_torch(b, y1, fb, fine_delta, int8_grid, qb)
-        r1n, _ = _quant_fine_torch(-b, y1, fb, fine_delta, int8_grid, -qb)
+        r0p, _ = _quant_fine_torch(a, y0, fb, fine_delta, use_i8_lut, qa)
+        r0n, _ = _quant_fine_torch(-a, y0, fb, fine_delta, use_i8_lut, -qa)
+        r1p, _ = _quant_fine_torch(b, y1, fb, fine_delta, use_i8_lut, qb)
+        r1n, _ = _quant_fine_torch(-b, y1, fb, fine_delta, use_i8_lut, -qb)
         d0p, d0n = r0p - y0, r0n - y0
         d1p, d1n = r1p - y1, r1n - y1
     e0p, e0n = w0 * d0p * d0p, w0 * d0n * d0n
@@ -472,14 +472,14 @@ def _viterbi_exact_batch_torch(
     nc: int,
     fb: int,
     fine_delta: float,
-    int8_grid: bool,
+    use_i8_lut: bool,
 ) -> torch.Tensor:
     """Pure-PyTorch vectorized exact 2-pass tail-biting Viterbi (MPS / CUDA / CPU). Returns int32 [B, 128]."""
     B = y.shape[0]
     device = y.device
     M = lut_a.shape[0]
     fresh = pair_fresh_bits(nc)
-    idx4k = _get_idx4k(M, device)
+    signed_pair_index = _get_signed_pair_index(M, device)
 
     def run_pass(start_states: torch.Tensor | None, record_bp: bool):
         f0 = fresh[0]
@@ -499,15 +499,15 @@ def _viterbi_exact_batch_torch(
 
         err = _step_err_torch(
             y[:, 0:1], y[:, 1:2], w_imp[:, 0:1], w_imp[:, 1:2],
-            lut_a, lut_b, lut_a_i8, lut_b_i8, fb, fine_delta, int8_grid,
+            lut_a, lut_b, lut_a_i8, lut_b_i8, fb, fine_delta, use_i8_lut,
         )
         for j in range(1, 128):
             f_prev, f_cur = fresh[j - 1], fresh[j]
             h_prev = 1 << f_prev
             h_cur = 1 << f_cur
             g_cur = 1 << (16 - f_cur)
-            # Materialize [B, 65536] = gmin[:, s >> f_prev] + err[:, idx4k] -> view [B, H_cur, G_cur] -> min over H_cur
-            cost = gmin.repeat_interleave(h_prev, dim=1) + err[:, idx4k]
+            # Materialize [B, 65536] = gmin[:, s >> f_prev] + err[:, signed_pair_index] -> view [B, H_cur, G_cur] -> min over H_cur
+            cost = gmin.repeat_interleave(h_prev, dim=1) + err[:, signed_pair_index]
             cost_view = cost.view(B, h_cur, g_cur)
             gmin, best_h = cost_view.min(dim=1)
             if record_bp:
@@ -515,12 +515,12 @@ def _viterbi_exact_batch_torch(
             err = _step_err_torch(
                 y[:, 2 * j : 2 * j + 1], y[:, 2 * j + 1 : 2 * j + 2],
                 w_imp[:, 2 * j : 2 * j + 1], w_imp[:, 2 * j + 1 : 2 * j + 2],
-                lut_a, lut_b, lut_a_i8, lut_b_i8, fb, fine_delta, int8_grid,
+                lut_a, lut_b, lut_a_i8, lut_b_i8, fb, fine_delta, use_i8_lut,
             )
 
         if start_states is None:
             f_last = fresh[127]
-            cost_final = gmin.repeat_interleave(1 << f_last, dim=1) + err[:, idx4k]
+            cost_final = gmin.repeat_interleave(1 << f_last, dim=1) + err[:, signed_pair_index]
             return cost_final.argmin(dim=1).to(torch.int32), None
         return start_states, garg_list
 
