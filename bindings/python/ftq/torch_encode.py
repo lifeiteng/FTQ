@@ -298,28 +298,42 @@ def _fit_custom_lut_torch(
         return a, b, qa, qb, raw_h.view(np.uint8).reshape(-1).copy()
 
 
-def _factor_ldlq_torch(H: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Reverse-index Cholesky H = U D U^T in FP64 (runs on CPU when H is on MPS, which lacks FP64)."""
+def _factor_ldlq_torch(H: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reverse-index Cholesky H = U D U^T in FP64 with descending strip-16 trace order."""
     orig_dev = H.device
     calc_dev = torch.device("cpu") if orig_dev.type == "mps" else orig_dev
     pc = H.shape[0]
+    tiles_per_row = pc // 16
     # Two-step cast: MPS rejects direct .to(device="cpu", dtype=torch.float64) with "Undefined type Double".
     Hd = H.to(device=calc_dev).to(dtype=torch.float64)
     Hd = 0.5 * (Hd + Hd.T)
-    diag_mean = float(Hd.diagonal().mean().item())
+    diag = Hd.diagonal()
+    diag_mean = float(diag.mean().item())
     if not math.isfinite(diag_mean) or diag_mean <= 0.0:
         diag_mean = 1.0
     damp = 1e-2 * diag_mean
+    # Order 16-column strips by descending Hessian diagonal trace before reverse Cholesky
+    strip_trace = diag.reshape(tiles_per_row, 16).sum(dim=1)
+    perm_strips_cpu = torch.argsort(strip_trace.to("cpu"), descending=True, stable=True)
+    perm_strips_calc = perm_strips_cpu.to(device=calc_dev, dtype=torch.long)
+    col_perm_calc = (
+        perm_strips_calc[:, None] * 16 + torch.arange(16, device=calc_dev, dtype=torch.long)[None, :]
+    ).reshape(pc)
+    Hd = Hd.index_select(0, col_perm_calc).index_select(1, col_perm_calc)
     Hd = Hd + torch.eye(pc, dtype=torch.float64, device=calc_dev) * damp
     H_rev = torch.flip(Hd, dims=(0, 1))
     L_chol = torch.linalg.cholesky(H_rev)
     d_chol = L_chol.diagonal()
     D_rev = d_chol * d_chol
     L_unit = L_chol / d_chol[None, :]
-    D = torch.flip(D_rev, dims=(0,)).to(device=orig_dev, dtype=torch.float32)
-    # U[oi, oj] = L_unit[pc-1-oi, pc-1-oj] for oi <= oj (unit upper-triangular)
-    U = torch.flip(L_unit, dims=(0, 1)).to(device=orig_dev, dtype=torch.float32)
-    return D, U
+    D_ord = torch.flip(D_rev, dims=(0,)).to(device=orig_dev, dtype=torch.float32)
+    col_perm = col_perm_calc.to(device=orig_dev)
+    D = torch.empty_like(D_ord)
+    D.scatter_(0, col_perm, D_ord)
+    # U_ord[oi, oj] = L_unit[pc-1-oi, pc-1-oj] for oi <= oj (unit upper-triangular in ordered coords)
+    U_ord = torch.flip(L_unit, dims=(0, 1)).to(device=orig_dev, dtype=torch.float32)
+    perm_strips = perm_strips_cpu.to(device=orig_dev, dtype=torch.long)
+    return D, U_ord, perm_strips, col_perm
 
 
 # ---------------------------------------------------------------------------
@@ -497,6 +511,8 @@ def encode_torch(
     if not use_rot_in and pc > cols:
         col_imp[cols:] = 0.0
     U_ldlq: Optional[torch.Tensor] = None
+    ldlq_perm_strips: Optional[torch.Tensor] = None
+    ldlq_col_perm: Optional[torch.Tensor] = None
 
     if importance is not None:
         imp_t = importance.to(device=dev, dtype=torch.float32)
@@ -515,7 +531,7 @@ def encode_torch(
             if use_rot_in:
                 H_use = _fwht128_rows(H_use, signs_in_t)
                 H_use = _fwht128_cols(H_use, signs_in_t)
-            col_imp, U_ldlq = _factor_ldlq_torch(H_use)
+            col_imp, U_ldlq, ldlq_perm_strips, ldlq_col_perm = _factor_ldlq_torch(H_use)
             if not use_rot_in and pc > cols:
                 col_imp[cols:] = 0.0
         else:
@@ -637,30 +653,34 @@ def encode_torch(
             final_states = st_all
             final_u = u_all
         else:
-            # Strip-by-strip reverse-Cholesky LDLQ with GPU addmm_ error feedback
-            W_work = W_rot.clone()
+            # Strip-by-strip reverse-Cholesky LDLQ (descending strip-16 trace order) with GPU addmm_ error feedback
+            assert ldlq_perm_strips is not None and ldlq_col_perm is not None
+            inv_col_perm = torch.argsort(ldlq_col_perm)
+            W_rot_ord = W_rot.index_select(1, ldlq_col_perm)
+            W_work_ord = W_rot_ord.clone()
             st_grid = torch.empty((tile_rows, tiles_per_row, 128), dtype=torch.int32, device=dev)
             u_grid = torch.empty((tile_rows, tiles_per_row, 256), dtype=torch.int32, device=dev) if fb > 0 else None
+            coarse_grid = torch.empty((tile_rows, tiles_per_row, 256), dtype=torch.float32, device=dev)
             W_recon = torch.empty((pr, pc), dtype=torch.float32, device=dev)
-            coarse_list = []
-            for tc in range(tiles_per_row):
+            for pos, tc in enumerate(ldlq_perm_strips.tolist()):
+                p0, p1 = pos * 16, (pos + 1) * 16
                 c0, c1 = tc * 16, (tc + 1) * 16
-                y_strip = (W_work[:, c0:c1] * inv_sc[:, None]).reshape(tile_rows, 256)
+                y_strip = (W_work_ord[:, p0:p1] * inv_sc[:, None]).reshape(tile_rows, 256)
                 w_strip = w_mat[:, c0:c1].reshape(tile_rows, 256)
                 st_s, c_s, rec_s, u_s = encode_tiles_chunked(y_strip, w_strip, delta)
                 st_grid[:, tc, :] = st_s
                 if u_grid is not None:
                     u_grid[:, tc, :] = u_s
+                coarse_grid[:, tc, :] = c_s
                 rec_2d = rec_s.reshape(pr, 16)
                 W_recon[:, c0:c1] = rec_2d
-                coarse_list.append(c_s)
-                if c1 < pc:
-                    err = W_rot[:, c0:c1] - rec_2d * row_scales[:, None]
-                    W_work[:, c1:].addmm_(err, U_ldlq[c0:c1, c1:])
-            W_target_ref = W_work
+                if p1 < pc:
+                    err = W_rot_ord[:, p0:p1] - rec_2d * row_scales[:, None]
+                    W_work_ord[:, p1:].addmm_(err, U_ldlq[p0:p1, p1:])
+            W_target_ref = W_work_ord.index_select(1, inv_col_perm)
             final_states = st_grid.reshape(-1, 128)
             final_u = u_grid.reshape(-1, 256) if u_grid is not None else None
-            coarse_all = torch.stack(coarse_list, dim=1).reshape(-1, 256)
+            coarse_all = coarse_grid.reshape(-1, 256)
             y_tiles = (W_target_ref * inv_sc[:, None]).reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
             w_tiles = w_mat.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
 

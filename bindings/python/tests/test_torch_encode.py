@@ -108,7 +108,7 @@ class TorchEncodeTests(unittest.TestCase):
         t_none = ftq.encode_torch(w_t, bpw=2.0, hadamard=False, device=self.device)
         w_none = t_none.decode()
 
-        for a, c, b, max_ratio in ((1.0, 9.0, 2.7, 0.96), (9.0, 1.0, 2.7, 0.65)):
+        for a, c, b, max_ratio in ((1.0, 9.0, 2.7, 0.65), (9.0, 1.0, 2.7, 0.65)):
             H = np.zeros((32, 32), dtype=np.float32)
             for i in range(16):
                 H[i, i] = a

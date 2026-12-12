@@ -559,24 +559,50 @@ static double viterbi_beam_tile(const StateTable &st,
  *   e^T H e = sum_k D[k] * (e_k + sum_{j < k} U[j, k] * e_j)^2
  * So quantizing left-to-right updates future target col k > j by:
  *   W_work[k] += (W_orig[j] - W_hat[j]) * U[j, k]. */
-static bool factor_ldlq(const float *H_in, uint32_t pc, float *D_out, float *U_out) {
+static bool factor_ldlq(const float *H_in, uint32_t pc, float *D_out, float *U_out, uint32_t *strip_order_out) {
     size_t n2 = 0;
     if (!ftq_internal::safe_mul_size((size_t)pc, (size_t)pc, &n2)) return false;
+    uint32_t strips = pc / 16u;
     double *L = static_cast<double *>(std::calloc(n2, sizeof(double)));
     double *D = static_cast<double *>(std::calloc(pc, sizeof(double)));
-    if (!L || !D) { std::free(L); std::free(D); return false; }
+    double *strip_trace = static_cast<double *>(std::calloc(strips > 0u ? strips : 1u, sizeof(double)));
+    uint32_t *col_perm = static_cast<uint32_t *>(std::malloc((size_t)pc * sizeof(uint32_t)));
+    if (!L || !D || !strip_trace || !col_perm) {
+        std::free(L); std::free(D); std::free(strip_trace); std::free(col_perm);
+        return false;
+    }
 
     double diag_mean = 0.0;
     for (uint32_t i = 0; i < pc; i++) diag_mean += (double)H_in[(size_t)i * pc + i];
     diag_mean = (pc > 0u && diag_mean > 0.0) ? (diag_mean / pc) : 1.0;
     const double damp = 1e-2 * diag_mean;
 
-    /* Copy reversed damped Hessian P (H + damp*I) P into lower triangle of L */
+    /* Sort 16-column strips in descending diagonal trace order before reverse Cholesky */
+    for (uint32_t tc = 0; tc < strips; tc++) {
+        strip_order_out[tc] = tc;
+        double tr = 0.0;
+        for (uint32_t j = 0; j < 16u; j++) {
+            uint32_t idx = tc * 16u + j;
+            tr += (double)H_in[(size_t)idx * pc + idx];
+        }
+        strip_trace[tc] = tr;
+    }
+    std::stable_sort(strip_order_out, strip_order_out + strips, [&](uint32_t a, uint32_t b) {
+        return strip_trace[a] > strip_trace[b];
+    });
+    for (uint32_t pos = 0; pos < strips; pos++) {
+        uint32_t tc = strip_order_out[pos];
+        for (uint32_t j = 0; j < 16u; j++) col_perm[pos * 16u + j] = tc * 16u + j;
+    }
+
+    /* Copy reversed damped ordered Hessian P (H_ord + damp*I) P into lower triangle of L */
     for (uint32_t ri = 0; ri < pc; ri++) {
         uint32_t oi = pc - 1u - ri;
+        uint32_t ci = col_perm[oi];
         for (uint32_t rj = 0; rj <= ri; rj++) {
             uint32_t oj = pc - 1u - rj;
-            double v = 0.5 * ((double)H_in[(size_t)oi * pc + oj] + (double)H_in[(size_t)oj * pc + oi]);
+            uint32_t cj = col_perm[oj];
+            double v = 0.5 * ((double)H_in[(size_t)ci * pc + cj] + (double)H_in[(size_t)cj * pc + ci]);
             if (ri == rj) v += damp;
             L[(size_t)ri * pc + rj] = v;
         }
@@ -592,8 +618,9 @@ static bool factor_ldlq(const float *H_in, uint32_t pc, float *D_out, float *U_o
         if (sum <= 1e-12 * diag_mean) sum = 1e-12 * diag_mean;
         D[rj] = sum;
         uint32_t oj = pc - 1u - rj;
-        D_out[oj] = (float)sum;
-        U_out[(size_t)oj * pc + oj] = 1.0f;
+        uint32_t cj = col_perm[oj];
+        D_out[cj] = (float)sum;
+        U_out[(size_t)cj * pc + cj] = 1.0f;
         for (uint32_t ri = rj + 1u; ri < pc; ri++) {
             double s = L[(size_t)ri * pc + rj];
             for (uint32_t rk = 0; rk < rj; rk++) {
@@ -601,13 +628,16 @@ static bool factor_ldlq(const float *H_in, uint32_t pc, float *D_out, float *U_o
             }
             double lij = s / sum;
             L[(size_t)ri * pc + rj] = lij;
-            /* ri > rj => oi = pc-1-ri < oj = pc-1-rj; U[oi, oj] = L_rev[ri, rj] */
+            /* ri > rj => oi = pc-1-ri < oj = pc-1-rj; U_out[ci, cj] = L_rev[ri, rj] */
             uint32_t oi = pc - 1u - ri;
-            U_out[(size_t)oi * pc + oj] = (float)lij;
+            uint32_t ci = col_perm[oi];
+            U_out[(size_t)ci * pc + cj] = (float)lij;
         }
     }
     std::free(L);
     std::free(D);
+    std::free(strip_trace);
+    std::free(col_perm);
     return true;
 }
 
@@ -618,6 +648,7 @@ struct EncodeCtx {
     const float *W_rot;
     const float *col_imp;
     const float *U_ldlq; /* NULL unless FTQ_WEIGHT_LDLQ */
+    const uint32_t *strip_order; /* NULL unless FTQ_WEIGHT_LDLQ */
     uint32_t pr, pc, tile_rows, tiles_per_row;
     const uint16_t *row_rates_q3;
     const uint64_t *row_byte_offsets;
@@ -736,7 +767,8 @@ static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32
             double row_num[16] = {0}, row_den[16] = {0};
             double dnum = 0.0, dden = 0.0;
 
-            for (uint32_t tc = 0; tc < c->tiles_per_row; tc++) {
+            for (uint32_t pos = 0; pos < c->tiles_per_row; pos++) {
+                uint32_t tc = c->strip_order ? c->strip_order[pos] : pos;
                 float y[256], wimp[256], recon[256];
                 for (uint32_t r = 0; r < 16u; r++) {
                     bool row_pad = c->unrotated_rows && (row0 + r >= c->fmt->rows);
@@ -759,9 +791,8 @@ static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32
                                       c->beam, ws, tile_out, recon, &dnum, &dden);
                 }
 
-                /* Block-LDLQ error feedback to future strips using RAW error (W_orig - W_hat) * U[j, k] */
-                if (c->U_ldlq && tc + 1u < c->tiles_per_row) {
-                    uint32_t col_start = (tc + 1u) * 16u;
+                /* Block-LDLQ error feedback to future strips in strip_order using RAW error (W_orig - W_hat) * U[j, k] */
+                if (c->U_ldlq && pos + 1u < c->tiles_per_row) {
                     for (uint32_t r = 0; r < 16u; r++) {
                         float sc = c->row_scales[row0 + r];
                         const float *orig_r = c->W_rot + (size_t)(row0 + r) * c->pc;
@@ -770,7 +801,11 @@ static void encode_tilerow_task(void *vctx, uint32_t begin, uint32_t end, uint32
                             uint32_t gj = tc * 16u + j;
                             float err = orig_r[gj] - sc * recon[r * 16u + j];
                             const float *uj = c->U_ldlq + (size_t)gj * c->pc;
-                            for (uint32_t k = col_start; k < c->pc; k++) wr[k] += err * uj[k];
+                            for (uint32_t fpos = pos + 1u; fpos < c->tiles_per_row; fpos++) {
+                                uint32_t ftc = c->strip_order ? c->strip_order[fpos] : fpos;
+                                uint32_t fc0 = ftc * 16u;
+                                for (uint32_t k = 0; k < 16u; k++) wr[fc0 + k] += err * uj[fc0 + k];
+                            }
                         }
                     }
                 }
@@ -946,6 +981,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
 
     float *col_imp = nullptr;
     float *U_ldlq = nullptr;
+    uint32_t *strip_order = nullptr;
     float *row_scales = nullptr;
     uint64_t *row_offsets = nullptr;
     float *row_deltas = nullptr;
@@ -955,6 +991,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     auto cleanup = [&]() {
         std::free(col_imp);
         std::free(U_ldlq);
+        std::free(strip_order);
         std::free(row_scales);
         std::free(row_offsets);
         std::free(row_deltas);
@@ -973,7 +1010,8 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         float *H_use = static_cast<float *>(std::calloc(pc2, sizeof(float)));
         col_imp = static_cast<float *>(std::malloc((size_t)pc * sizeof(float)));
         U_ldlq  = static_cast<float *>(std::malloc(pc2 * sizeof(float)));
-        if (!H_use || !col_imp || !U_ldlq) { std::free(H_use); cleanup(); return FTQ_E_OUT_OF_MEMORY; }
+        strip_order = static_cast<uint32_t *>(std::malloc((size_t)tiles_per_row * sizeof(uint32_t)));
+        if (!H_use || !col_imp || !U_ldlq || !strip_order) { std::free(H_use); cleanup(); return FTQ_E_OUT_OF_MEMORY; }
         for (uint32_t r = 0; r < fmt->cols; r++) {
             std::memcpy(H_use + (size_t)r * pc, opts.weights_imp + (size_t)r * fmt->cols,
                         (size_t)fmt->cols * sizeof(float));
@@ -992,7 +1030,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
                 }
             }
         }
-        bool ok = factor_ldlq(H_use, pc, col_imp, U_ldlq);
+        bool ok = factor_ldlq(H_use, pc, col_imp, U_ldlq, strip_order);
         std::free(H_use);
         if (!ok) { cleanup(); return FTQ_E_OUT_OF_MEMORY; }
         if (has_col_pad) {
@@ -1067,6 +1105,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     ectx.W_rot = W_rot;
     ectx.col_imp = col_imp;
     ectx.U_ldlq = U_ldlq;
+    ectx.strip_order = strip_order;
     ectx.pr = pr;
     ectx.pc = pc;
     ectx.tile_rows = tile_rows;
