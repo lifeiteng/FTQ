@@ -38,6 +38,7 @@ from . import (
     FTQ_LUT_FP16_1024,
     FTQ_LUT_INT8_512,
     FTQ_LUT_INT8_1024,
+    FTQ_LUT_DEFAULT,
     FTQ_SCALE_FP16,
     FTQ_SCALE_FP32,
     FtqFormat,
@@ -471,7 +472,7 @@ def encode_torch(
 
     rows, cols = int(W_in.shape[0]), int(W_in.shape[1])
     rq = 16 if (bpw is None and rate_q3 is None) else _rate_q3(bpw, rate_q3)
-    if lut_kind is None:
+    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
         if custom_lut is not None:
             is_f16 = (custom_lut.dtype == torch.float16) if isinstance(custom_lut, torch.Tensor) else (np.asarray(custom_lut).dtype == np.float16)
             m0 = custom_lut.shape[0] if len(custom_lut.shape) >= 1 else FTQ_LUT_FIB1024

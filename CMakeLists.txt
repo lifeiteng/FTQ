@@ -193,7 +193,7 @@ if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda.cu"
     enable_language(CUDA)
     add_library(ftq_cuda SHARED src/cuda/ftq_cuda.cu)
     set_target_properties(ftq_cuda PROPERTIES
-        VERSION ${PROJECT_VERSION}
+        VERSION 2.0.0
         SOVERSION 2
         INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH}"
     )

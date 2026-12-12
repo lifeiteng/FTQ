@@ -196,6 +196,16 @@ class BindingSafetyTests(unittest.TestCase):
         t_hi = ftq.encode(w_tiny, bpw=5.5, hadamard=False, quality=ftq.FTQ_QUALITY_FAST)
         self.assertEqual(t_lo.lut_kind, ftq.FTQ_LUT_INT8_1024)
         self.assertEqual(t_hi.lut_kind, ftq.FTQ_LUT_FP16_1024)
+        int8_lut = rng.integers(0, 128, size=(1024, 2), dtype=np.int8)
+        fp16_lut = np.abs(rng.standard_normal((1024, 2))).astype(np.float16)
+        self.assertEqual(
+            ftq.blob_size_for_format(16, 16, rate_q3=44, hadamard=False, custom_lut=int8_lut),
+            len(ftq.encode(w_tiny, rate_q3=44, hadamard=False, custom_lut=int8_lut, quality=ftq.FTQ_QUALITY_FAST).to_bytes()),
+        )
+        self.assertEqual(
+            ftq.blob_size_for_format(16, 16, rate_q3=43, hadamard=False, custom_lut=fp16_lut),
+            len(ftq.encode(w_tiny, rate_q3=43, hadamard=False, custom_lut=fp16_lut, quality=ftq.FTQ_QUALITY_FAST).to_bytes()),
+        )
 
     def test_custom_lut_and_safetensors_unified_reader(self):
         import tempfile

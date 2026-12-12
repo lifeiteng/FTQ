@@ -11,7 +11,7 @@
 - `void ftq_encode_opts_init(ftq_encode_opts *opts)`
 - `ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_rates_q3, ftq_buffer_sizes *out_sizes)`
 - `ftq_status ftq_workspace_size(uint32_t op, const ftq_format *fmt, const ftq_encode_opts *opts, uint32_t n_workers, size_t *out_bytes, size_t *out_align)`
-- `size_t ftq_lut_byte_size(uint8_t lut_kind)` — Returns `2048` (`FTQ_LUT_INT8_1024`, default), `1024` (`FTQ_LUT_INT8_512`), `4096` (`FTQ_LUT_FP16_1024`), or `2048` (`FTQ_LUT_FP16_512`).
+- `size_t ftq_lut_byte_size(uint8_t lut_kind)` — Returns `2048` (`FTQ_LUT_INT8_1024`, default `< 5.500 bpw`), `1024` (`FTQ_LUT_INT8_512`), `4096` (`FTQ_LUT_FP16_1024`, default `>= 5.500 bpw`), or `2048` (`FTQ_LUT_FP16_512`). Callers passing a custom INT8 LUT at `rate_q3 >= 44` after `ftq_format_init` must set `fmt.lut_kind` explicitly (`ftq_format_init` selects default from `rate_q3`, including `FTQ_F_VAR_RATE` tensors via base `fmt.rate_q3`).
 - `const void *ftq_builtin_lut_resolve(uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version)` — Resolves a versioned built-in codebook pointer (e.g., `FTQ_LUT_ID_GAUSS_FIB`, `FTQ_LUT_VER_V1`); `ftq_tensor.lut` is always non-NULL in memory.
 
 ### Encode / Decode / Inference / Serialization

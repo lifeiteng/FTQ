@@ -7,7 +7,7 @@ All notable changes to **FTQ (Flexible Trellis Quantization)** are documented in
 ### Added
 - **Core C11 ABI (`include/ftq/ftq.h`) & C++17 RAII wrapper (`include/ftq/ftq.hpp`)**:
   - Complete `1.000–8.000 bpw` rate ladder (`rate_q3 = 8..64`, `0.125 bpw` steps) with `16×16` tail-biting split-trellis tiles, static and per-tile-row variable rates (`FTQ_F_VAR_RATE`), and optional dual-sided FWHT-128 rotation.
-  - Four symmetric built-in Gaussian pair codebooks (`FTQ_LUT_INT8_1024` default, `FTQ_LUT_INT8_512`, `FTQ_LUT_FP16_1024`, `FTQ_LUT_FP16_512`) with explicit `(lut_id, lut_version)` provenance and per-tensor custom LUT support.
+  - Four symmetric built-in Gaussian pair codebooks (`FTQ_LUT_INT8_1024` default for `< 5.500 bpw`, `FTQ_LUT_INT8_512`, `FTQ_LUT_FP16_1024` default for `>= 5.500 bpw`, `FTQ_LUT_FP16_512`) with explicit `(lut_id, lut_version)` provenance and per-tensor custom LUT support.
   - Exact 2-pass 65,536-state tail-biting Viterbi encoder plus `BALANCED` (Beam-2048) and `FAST` (Beam-512) presets, diagonal importance weighting (`FTQ_WEIGHT_DIAG`), and reverse-Cholesky block-LDLQ (`FTQ_WEIGHT_LDLQ`).
   - Zero-copy `.ftq` blob serialization with full-blob IEEE CRC32 (`ftq_blob_read`), header-only parser (`ftq_blob_parse_header`), section-span constructor (`ftq_tensor_from_sections`), and logical/padded decode & INT8 dequantization (`FTQ_DECODE_PADDED`).
 - **CPU SIMD Backends**: Runtime-dispatched ARM64 NEON, x86_64 AVX2+FMA+BMI2, and x86_64 AVX-512 kernels.

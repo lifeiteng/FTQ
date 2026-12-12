@@ -44,10 +44,10 @@ double invphi(double p) {
  *   (a_m, b_m) = (Phi^-1(u_m), Phi^-1(v_m)) >= 0
  *
  * Four symmetric LUT kinds:
- *   - FTQ_LUT_INT8_1024 (default): 1024 x int8[2] in [0..127], scaled by exact 2^-6 in FP16/FP32
- *   - FTQ_LUT_INT8_512:             512 x int8[2] in [0..127], scaled by exact 2^-6 in FP16/FP32
- *   - FTQ_LUT_FP16_1024:           1024 x half2 in unit-RMS Gaussian coordinates
- *   - FTQ_LUT_FP16_512:             512 x half2 in unit-RMS Gaussian coordinates
+ *   - FTQ_LUT_INT8_1024 (default < 5.500 bpw): 1024 x int8[2] in [0..127], scaled by exact 2^-6 in FP16/FP32
+ *   - FTQ_LUT_INT8_512:                        512 x int8[2] in [0..127], scaled by exact 2^-6 in FP16/FP32
+ *   - FTQ_LUT_FP16_1024 (default >= 5.500 bpw): 1024 x half2 in unit-RMS Gaussian coordinates
+ *   - FTQ_LUT_FP16_512:                         512 x half2 in unit-RMS Gaussian coordinates
  */
 struct CanonicalTables {
     int8_t   fib1024_i8[FTQ_LUT_FIB1024 * 2u];

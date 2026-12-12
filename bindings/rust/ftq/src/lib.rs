@@ -72,6 +72,7 @@ pub fn rate_info(rate_q3: u16) -> Result<sys::ftq_rate_spec, Error> {
     Ok(spec)
 }
 
+pub const FTQ_LUT_DEFAULT: u8 = 0xFF;
 pub const FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3: u16 = 44;
 
 pub fn default_lut_kind(rate_q3: u16) -> u8 {
@@ -87,7 +88,7 @@ pub struct EncodeOptions {
     pub rate_q3: u16,
     pub rot_in: bool,
     pub rot_out: bool,
-    pub lut_kind: Option<u8>,
+    pub lut_kind: u8,
     pub scale_kind: u8,
     pub quality: u32,
     pub fit_custom_lut: bool,
@@ -100,7 +101,7 @@ impl Default for EncodeOptions {
             rate_q3: 32, // 4.000 bpw
             rot_in: true,
             rot_out: true,
-            lut_kind: None,
+            lut_kind: FTQ_LUT_DEFAULT,
             scale_kind: sys::FTQ_SCALE_FP16,
             quality: sys::FTQ_QUALITY_EXACT,
             fit_custom_lut: false,
@@ -276,9 +277,11 @@ impl OwnedTensor {
             fmt.lut_id = sys::FTQ_LUT_ID_CUSTOM;
             fmt.lut_version = sys::FTQ_LUT_VER_CUSTOM;
         }
-        if let Some(lk) = opts.lut_kind {
-            fmt.lut_kind = lk;
-        }
+        fmt.lut_kind = if opts.lut_kind == FTQ_LUT_DEFAULT {
+            default_lut_kind(opts.rate_q3)
+        } else {
+            opts.lut_kind
+        };
         fmt.scale_kind = opts.scale_kind;
 
         let mut eopts = MaybeUninit::<sys::ftq_encode_opts>::uninit();
@@ -579,7 +582,7 @@ mod tests {
         let w = gen_normal(17 * 16, 123);
         let opts = EncodeOptions {
             fit_custom_lut: true,
-            lut_kind: Some(sys::FTQ_LUT_FP16_512),
+            lut_kind: sys::FTQ_LUT_FP16_512,
             quality: sys::FTQ_QUALITY_FAST,
             ..Default::default()
         };
@@ -685,5 +688,11 @@ mod tests {
             let t = OwnedTensor::encode_f32(&w, 16, 16, &opts, None).unwrap();
             assert_eq!(t.as_view().raw.fmt.lut_kind, expected);
         }
+        let mut opts = EncodeOptions::default();
+        opts.rate_q3 = 44;
+        opts.lut_kind = sys::FTQ_LUT_INT8_1024 as u8;
+        opts.quality = sys::FTQ_QUALITY_FAST;
+        let t_override = OwnedTensor::encode_f32(&w, 16, 16, &opts, None).unwrap();
+        assert_eq!(t_override.as_view().raw.fmt.lut_kind, sys::FTQ_LUT_INT8_1024 as u8);
     }
 }

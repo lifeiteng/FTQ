@@ -17,8 +17,8 @@
  *       uint32_t h = (uint32_t)state * 0x61C88647u;
  *       uint32_t v = lut_half2[(h >> shift) & mask] ^ (h & 0x80008000u);
  *     Four symmetric built-in Gaussian pair codebooks (explicitly versioned by lut_id + lut_version):
- *       * FTQ_LUT_INT8_1024 (default, 2 KB) / FTQ_LUT_INT8_512 (1 KB): exact INT8 grid [0..127] * 2^-6
- *       * FTQ_LUT_FP16_1024 (4 KB) / FTQ_LUT_FP16_512 (2 KB): closed-form FP16 Gaussian quantile LUT
+ *       * FTQ_LUT_INT8_1024 (default < 5.500 bpw, 2 KB) / FTQ_LUT_INT8_512 (1 KB): exact INT8 grid [0..127] * 2^-6
+ *       * FTQ_LUT_FP16_1024 (default >= 5.500 bpw, 4 KB) / FTQ_LUT_FP16_512 (2 KB): closed-form FP16 Gaussian quantile LUT
  *   - Unified split-trellis rate ladder covering 1.000 to 8.000 bpw in exact 0.125 bpw steps
  *     (rate_q3 = 8..64, where bpw = rate_q3 / 8.0):
  *       * 1.000..2.875 bpw: pure trellis (nc = 16..46, fine_bits = 0)
@@ -122,6 +122,7 @@ typedef int32_t ftq_status;
 #define FTQ_LUT_FP16_1024    2u  /* 1024 x half2   (4096 bytes) - default for >= 5.5 bpw (rate_q3 >= 44): high-precision FP16 grid */
 #define FTQ_LUT_FP16_512     3u  /*  512 x half2   (2048 bytes) - compact 2 KB FP16 grid */
 
+#define FTQ_LUT_DEFAULT                    0xFFu /* sentinel for C++/Python/Rust wrappers -> ftq_default_lut_kind(rate_q3) */
 #define FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 44u /* >= 5.500 bpw defaults to FTQ_LUT_FP16_1024 */
 
 static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
@@ -441,9 +442,11 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
 
 /* GEMM precision & MoE routing flags (shared across CPU / CUDA / Metal).
  * flags == 0: F32 activations and F32 accumulation at every batch size (matches ftq_gemm_f32).
- * FTQ_GEMM_ALLOW_FP16:  allows FP16 activation conversion & FP16 Tensor Core MMA when safe
- *                       (caller guarantees |x| <= 65504 — and when FTQ_F_ROT_IN_128 is set, that rotated
- *                       activations |R_in * x| remain <= 65504, e.g. |x| <= 5789; omit for arbitrary F32).
+ * FTQ_GEMM_ALLOW_FP16:  allows FP16 activation conversion & FP16 Tensor Core MMA when safe.
+ *                       In ftq_cuda_gemm_f32_device / ftq_cuda_moe_gemm_f32_device, rows whose input
+ *                       (or post-FWHT bound under FTQ_F_ROT_IN_128) could exceed FP16 max (65504)
+ *                       automatically apply an exact power-of-two per-row scale so arbitrary finite F32
+ *                       inputs do not overflow. Omit only for strict unscaled FP32 rounding.
  * FTQ_GEMM_ALLOW_W8A8:  allows online per-token symmetric INT8 W8A8 MMA for eligible tensors/slots;
  *                       ineligible ones fall back to FP16 iff FTQ_GEMM_ALLOW_FP16 is set, else F32.
  * FTQ_MOE_SKIP_MISSING: MoE only; id < 0 / out-of-range leaves y untouched (default: zero). Dense rejects.
