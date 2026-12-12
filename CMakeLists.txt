@@ -237,21 +237,66 @@ endif()
 
 if(FTQ_BUILD_TESTS)
     enable_testing()
+
+    function(ftq_add_test_suite_obj obj_target)
+        add_library(${obj_target} OBJECT ${ARGN})
+        ftq_apply_warn_flags(${obj_target})
+        target_include_directories(${obj_target} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda
+        )
+    endfunction()
+
+    function(ftq_add_ctest_suite test_name entry_symbol obj_target)
+        add_executable(${test_name} tests/common/test_runner_main.cpp $<TARGET_OBJECTS:${obj_target}>)
+        ftq_apply_warn_flags(${test_name})
+        target_compile_definitions(${test_name} PRIVATE FTQ_TEST_ENTRY=${entry_symbol})
+        target_link_libraries(${test_name} PRIVATE ${FTQ_LINK_TARGET} Threads::Threads ${ARGN})
+        add_test(NAME ${test_name} COMMAND ${test_name})
+    endfunction()
+
+    ftq_add_test_suite_obj(ftq_test_cpu_codec_obj tests/cpu/test_cpu_codec.cpp)
+    ftq_add_test_suite_obj(ftq_test_cpu_security_obj tests/cpu/test_cpu_security_ldlq.cpp)
+    ftq_add_ctest_suite(test_ftq_cpu_codec ftq_test_cpu_codec ftq_test_cpu_codec_obj)
+    ftq_add_ctest_suite(test_ftq_cpu_security ftq_test_cpu_security_ldlq ftq_test_cpu_security_obj)
+
+    set(FTQ_TEST_OBJECTS
+        $<TARGET_OBJECTS:ftq_test_cpu_codec_obj>
+        $<TARGET_OBJECTS:ftq_test_cpu_security_obj>
+    )
+
     add_executable(test_ftq tests/test_ftq.cpp)
     ftq_apply_warn_flags(test_ftq)
     target_link_libraries(test_ftq PRIVATE ${FTQ_LINK_TARGET} Threads::Threads)
+
     if(TARGET ftq_metal)
-        target_compile_definitions(test_ftq PRIVATE FTQ_WITH_METAL=1)
-        target_sources(test_ftq PRIVATE tests/test_metal_interop.mm)
+        ftq_add_test_suite_obj(ftq_test_metal_obj tests/metal/test_metal_runner.cpp tests/test_metal_interop.mm)
         set_source_files_properties(tests/test_metal_interop.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        ftq_add_ctest_suite(test_ftq_metal ftq_test_metal_suite ftq_test_metal_obj ftq_metal "-framework Foundation" "-framework Metal")
+        list(APPEND FTQ_TEST_OBJECTS $<TARGET_OBJECTS:ftq_test_metal_obj>)
+        target_compile_definitions(test_ftq PRIVATE FTQ_WITH_METAL=1)
         target_link_libraries(test_ftq PRIVATE ftq_metal "-framework Foundation" "-framework Metal")
     endif()
     if(TARGET ftq_cuda)
+        ftq_add_test_suite_obj(ftq_test_cuda_core_obj tests/cuda/test_cuda_core.cu)
+        ftq_add_test_suite_obj(ftq_test_cuda_gemm_matrix_obj tests/cuda/test_cuda_gemm_matrix.cu)
+        ftq_add_test_suite_obj(ftq_test_cuda_gemm_f32_obj tests/cuda/test_cuda_gemm_f32.cu)
+        ftq_add_test_suite_obj(ftq_test_cuda_moe_obj tests/cuda/test_cuda_moe.cu)
+        ftq_add_ctest_suite(test_ftq_cuda_core ftq_test_cuda_core ftq_test_cuda_core_obj ftq_cuda)
+        ftq_add_ctest_suite(test_ftq_cuda_gemm_matrix ftq_test_cuda_gemm_matrix ftq_test_cuda_gemm_matrix_obj ftq_cuda)
+        ftq_add_ctest_suite(test_ftq_cuda_gemm_f32 ftq_test_cuda_gemm_f32 ftq_test_cuda_gemm_f32_obj ftq_cuda)
+        ftq_add_ctest_suite(test_ftq_cuda_moe ftq_test_cuda_moe ftq_test_cuda_moe_obj ftq_cuda)
+        list(APPEND FTQ_TEST_OBJECTS
+            $<TARGET_OBJECTS:ftq_test_cuda_core_obj>
+            $<TARGET_OBJECTS:ftq_test_cuda_gemm_matrix_obj>
+            $<TARGET_OBJECTS:ftq_test_cuda_gemm_f32_obj>
+            $<TARGET_OBJECTS:ftq_test_cuda_moe_obj>
+        )
         target_compile_definitions(test_ftq PRIVATE FTQ_WITH_CUDA=1)
-        target_sources(test_ftq PRIVATE tests/test_cuda_interop.cu)
         target_link_libraries(test_ftq PRIVATE ftq_cuda)
     endif()
-    add_test(NAME test_ftq COMMAND test_ftq)
+    target_sources(test_ftq PRIVATE ${FTQ_TEST_OBJECTS})
 endif()
 
 set(FTQ_INSTALL_TARGETS)
