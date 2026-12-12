@@ -433,6 +433,37 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
                                 float *y, ptrdiff_t y_row_stride_bytes,
                                 const ftq_exec *exec);
 
+/* GEMM precision & MoE routing flags (shared across CPU / CUDA / Metal).
+ * flags == 0: F32 activations and F32 accumulation at every batch size (matches ftq_gemm_f32).
+ * FTQ_GEMM_ALLOW_FP16:  allows FP16 activation conversion & FP16 Tensor Core MMA when safe
+ *                       (caller guarantees |x| <= 65504 when enabled).
+ * FTQ_GEMM_ALLOW_W8A8:  allows online per-token symmetric INT8 W8A8 MMA for eligible tensors/slots;
+ *                       ineligible ones fall back to FP16 iff FTQ_GEMM_ALLOW_FP16 is set, else F32.
+ * FTQ_MOE_SKIP_MISSING: MoE only; id < 0 / out-of-range leaves y untouched (default: zero). Dense rejects.
+ * Unknown or inapplicable bits return FTQ_E_UNSUPPORTED. */
+#define FTQ_GEMM_DEFAULT      0u
+#define FTQ_GEMM_ALLOW_W8A8   (1u << 0)
+#define FTQ_MOE_SKIP_MISSING  (1u << 1)
+#define FTQ_GEMM_ALLOW_FP16   (1u << 2)
+
+/* Routing-driven MoE GEMM layout: y[t, s, :] = W[slot(ids[t, s])] * x[t, s % n_x_slots, :].
+ * Zero-initialize, then set struct_size = sizeof(ftq_moe_gemm_desc).
+ * All strides are BYTE strides (0 = tight; non-zero values must be element-size aligned). */
+typedef struct ftq_moe_gemm_desc {
+    uint32_t struct_size;            /* < 72 -> FTQ_E_ABI_MISMATCH; unknown tail bytes must be zero */
+    uint32_t flags;                  /* FTQ_GEMM_* / FTQ_MOE_* */
+    uint32_t n_tokens;
+    uint32_t top_k;
+    uint32_t n_x_slots;              /* >= 1 and top_k % n_x_slots == 0 */
+    uint32_t n_logical_experts;      /* length of d_expert_to_slot; 0 iff that pointer is NULL */
+    uint64_t ids_slot_stride_bytes;  /* 0 -> sizeof(int32_t) */
+    uint64_t ids_token_stride_bytes; /* 0 -> top_k * ids_slot_stride */
+    uint64_t x_slot_stride_bytes;    /* 0 -> cols * sizeof(float) */
+    uint64_t x_token_stride_bytes;   /* 0 -> n_x_slots * x_slot_stride */
+    uint64_t y_slot_stride_bytes;    /* 0 -> rows * sizeof(float) */
+    uint64_t y_token_stride_bytes;   /* 0 -> top_k * y_slot_stride */
+} ftq_moe_gemm_desc;                 /* 72 bytes, no padding */
+
 /* Orthonormal 128-point Fast Walsh-Hadamard Transform in-place over n_blocks consecutive blocks.
  * If packed_signs != NULL, multiplies element i by (bit_i ? -1 : +1) BEFORE FWHT if pre_sign != 0,
  * or AFTER FWHT if pre_sign == 0 (for exact inverse R^T = diag(s) H_128). */

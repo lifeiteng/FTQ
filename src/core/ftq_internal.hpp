@@ -435,6 +435,104 @@ static inline float load_row_scale(const ftq_tensor *t, uint32_t row) {
 /* CRC32 (IEEE 802.3 / zlib compatible) */
 uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len);
 
+/* Parse a 64-byte FTQ1 header and derive its exact serialized byte length in out->blob_bytes.
+ * If max_blob_bytes > 0, rejects headers whose total size exceeds max_blob_bytes. */
+static inline void deserialize_format_le(const uint8_t src[32], ftq_format &fmt) {
+    fmt.struct_size = load_le32(src + 0);
+    fmt.abi_version = load_le32(src + 4);
+    fmt.rows        = load_le32(src + 8);
+    fmt.cols        = load_le32(src + 12);
+    fmt.flags       = load_le32(src + 16);
+    fmt.rate_q3     = load_le16(src + 20);
+    fmt.lut_kind    = src[22];
+    fmt.scale_kind  = src[23];
+    uint32_t fd_bits = load_le32(src + 24);
+    std::memcpy(&fmt.fine_delta, &fd_bits, sizeof(fmt.fine_delta));
+    fmt.lut_id      = load_le16(src + 28);
+    fmt.lut_version = load_le16(src + 30);
+}
+
+static inline bool advance_section_u64(uint64_t &off, uint64_t len, uint64_t limit) {
+    if (off > limit || len > limit - off) return false;
+    uint64_t end = off + len;
+    if (end > UINT64_MAX - 15ull) return false;
+    uint64_t aligned = (end + 15ull) & ~15ull;
+    if (aligned > limit) return false;
+    off = aligned;
+    return true;
+}
+
+static inline ftq_status parse_blob_header_bounded(const uint8_t hdr64[64], uint64_t max_blob_bytes,
+                                                   ftq_blob_layout *out) {
+    uint64_t limit = (max_blob_bytes == 0u) ? UINT64_MAX : max_blob_bytes;
+    if (!hdr64 || !out || limit < 64u) return FTQ_E_CORRUPT;
+    if (load_le32(hdr64 + 0) != FTQ_MAGIC_U32) return FTQ_E_CORRUPT;
+    if (load_le32(hdr64 + 4) != FTQ_FORMAT_VERSION) return FTQ_E_ABI_MISMATCH;
+
+    uint32_t has_lut_raw = load_le32(hdr64 + 60);
+    if ((has_lut_raw & ~1u) != 0u) return FTQ_E_CORRUPT;
+    uint32_t has_lut = has_lut_raw & 1u;
+
+    std::memset(out, 0, sizeof(*out));
+    deserialize_format_le(hdr64 + 8, out->fmt);
+    ftq_status st = ftq_format_validate(&out->fmt);
+    if (st != FTQ_OK) return st;
+    if (((out->fmt.flags & FTQ_F_CUSTOM_LUT) != 0u) != (has_lut != 0u)) return FTQ_E_CORRUPT;
+
+    uint64_t payload_bytes = load_le64(hdr64 + 40);
+    uint64_t scales_bytes  = load_le64(hdr64 + 48);
+
+    uint32_t pr = padded_rows_for(out->fmt);
+    uint32_t pc = padded_cols_for(out->fmt);
+    uint64_t need_scales = (uint64_t)pr * (out->fmt.scale_kind == FTQ_SCALE_FP32 ? 4u : 2u);
+    if (scales_bytes != need_scales) return FTQ_E_CORRUPT;
+
+    if (!(out->fmt.flags & FTQ_F_VAR_RATE)) {
+        uint64_t need_pl = (uint64_t)(pr / FTQ_TILE_DIM) * (uint64_t)(pc / FTQ_TILE_DIM) *
+                           4u * (uint64_t)out->fmt.rate_q3;
+        if (payload_bytes != need_pl) return FTQ_E_CORRUPT;
+    }
+
+    uint64_t off = 64u;
+    out->crc32 = load_le32(hdr64 + 56);
+    out->flags_ext = has_lut_raw;
+
+    out->payload_offset = off;
+    out->payload_bytes = payload_bytes;
+    if (!advance_section_u64(off, payload_bytes, limit)) return FTQ_E_CORRUPT;
+
+    out->scales_offset = off;
+    out->scales_bytes = scales_bytes;
+    if (!advance_section_u64(off, scales_bytes, limit)) return FTQ_E_CORRUPT;
+
+    if (has_lut) {
+        size_t lb = ftq_lut_byte_size(out->fmt.lut_kind);
+        out->lut_offset = off;
+        out->lut_bytes = lb;
+        if (!advance_section_u64(off, lb, limit)) return FTQ_E_CORRUPT;
+    }
+    if (out->fmt.flags & FTQ_F_ROT_IN_128) {
+        uint64_t sin_b = pc / 8u;
+        out->signs_in_offset = off;
+        out->signs_in_bytes = sin_b;
+        if (!advance_section_u64(off, sin_b, limit)) return FTQ_E_CORRUPT;
+    }
+    if (out->fmt.flags & FTQ_F_ROT_OUT_128) {
+        uint64_t sout_b = pr / 8u;
+        out->signs_out_offset = off;
+        out->signs_out_bytes = sout_b;
+        if (!advance_section_u64(off, sout_b, limit)) return FTQ_E_CORRUPT;
+    }
+    if (out->fmt.flags & FTQ_F_VAR_RATE) {
+        uint64_t rb = (uint64_t)(pr / FTQ_TILE_DIM) * sizeof(ftq_row_meta);
+        out->row_meta_offset = off;
+        out->row_meta_bytes = rb;
+        if (!advance_section_u64(off, rb, limit)) return FTQ_E_CORRUPT;
+    }
+    out->blob_bytes = off;
+    return FTQ_OK;
+}
+
 /* ---------- Runtime ISA Dispatch Kernel Table ---------- */
 struct KernelTable {
     uint32_t isa_bits;
