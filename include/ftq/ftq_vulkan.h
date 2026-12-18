@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 /*
- * FTQ — Cross-Platform Vulkan Backend Interop Header (v2.0)
+ * FTQ — Cross-Platform Vulkan Backend Interop Header
  */
 #ifndef FTQ_VULKAN_H
 #define FTQ_VULKAN_H
@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FTQ_VULKAN_ABI_VERSION      2u
+#define FTQ_VULKAN_ABI_VERSION      1u
 #define FTQ_VULKAN_EXTERNAL_DEFAULT 0u
 
 typedef struct ftq_vk_encoder ftq_vk_encoder;

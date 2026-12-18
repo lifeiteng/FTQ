@@ -1787,18 +1787,18 @@ int test_multithread_ieee_f16_and_static_gemm(ftq_ctx *ctx) {
     return 0;
 }
 
-int test_webgpu_v2_abi_and_op_check(ftq_ctx *ctx) {
+int test_webgpu_abi_and_op_check(ftq_ctx *ctx) {
     ftq_ctx_info ci{};
     ftq_ctx_info_init(&ci);
     CHECK(ftq_ctx_get_info(ctx, &ci) == FTQ_OK &&
           ci.abi_version == FTQ_ABI_VERSION &&
           ci.backend == FTQ_BACKEND_WEBGPU &&
           ci.device_name[0] != '\0',
-          "v2_wgpu ctx_get_info");
+          "wgpu ctx_get_info");
 
     EncodedTensorOwned enc_u, enc_g;
-    CHECK(enc_u.build(16, 128, 24, FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 9501u), "v2_wgpu enc_u");
-    CHECK(enc_g.build(16, 128, 24, FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 9502u), "v2_wgpu enc_g");
+    CHECK(enc_u.build(16, 128, 24, FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 9501u), "wgpu enc_u");
+    CHECK(enc_g.build(16, 128, 24, FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 9502u), "wgpu enc_g");
 
     ftq_sections dummy_sec{};
     ftq_sections_init(&dummy_sec);
@@ -2007,7 +2007,7 @@ int ftq_test_webgpu_suite(void) {
     if (rc == 0 && !smoke_only) rc = test_arena_aliasing_and_storage_usage(ctx);
     if (rc == 0 && !smoke_only) rc = test_limits_errors_epilogue_and_fp16_safety(ctx);
     if (rc == 0 && !smoke_only) rc = test_multithread_ieee_f16_and_static_gemm(ctx);
-    if (rc == 0) rc = test_webgpu_v2_abi_and_op_check(ctx);
+    if (rc == 0) rc = test_webgpu_abi_and_op_check(ctx);
 
     ftq_webgpu_destroy(ctx);
     return rc;

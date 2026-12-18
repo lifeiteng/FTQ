@@ -2,12 +2,11 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 /*
- * FTQ — Flexible Trellis Quantization (v2.0 ABI / FTQ1 Wire Format v1)
+ * FTQ — Flexible Trellis Quantization (C11 ABI / FTQ1 Wire Format)
  * Pure In-Process Format, Rate Ladder & Container Inspection Header
  *
- * Zero GPU SDK dependencies. On-disk "FTQ1" wire format constants are frozen
- * independently of FTQ_ABI_VERSION so all existing v1.0 blobs and GGUF models
- * remain 100% binary compatible.
+ * Zero GPU SDK dependencies. On-disk "FTQ1" wire format constants keep
+ * binary compatibility with `.ftq` blobs and GGUF models.
  */
 
 #ifndef FTQ_FORMAT_H
@@ -37,19 +36,18 @@ extern "C" {
 #endif
 
 /* ========================================================================= */
-/* Runtime ABI Version vs Frozen FTQ1 Wire Constants                         */
+/* Runtime ABI & FTQ1 Wire Constants                                         */
 /* ========================================================================= */
 
-#define FTQ_ABI_VERSION              2u
+#define FTQ_ABI_VERSION              1u
 #define FTQ_FORMAT_VERSION           1u
-#define FTQ_VERSION_MAJOR            3u
-#define FTQ_VERSION_MINOR            0u
+#define FTQ_VERSION_MAJOR            0u
+#define FTQ_VERSION_MINOR            1u
 #define FTQ_VERSION_PATCH            0u
 
-/* Frozen on-disk FTQ1 wire header constants (never change with FTQ_ABI_VERSION) */
+/* On-disk FTQ1 wire header constants */
 #define FTQ1_WIRE_HEADER_SIZE        64u
 #define FTQ1_WIRE_FORMAT_SIZE        32u
-#define FTQ1_WIRE_FORMAT_ABI_VERSION 1u
 
 #define FTQ_TILE_DIM                 16u
 #define FTQ_TILE_WEIGHTS             256u
@@ -226,10 +224,10 @@ typedef struct ftq_rate_spec {
     float    default_delta;
 } ftq_rate_spec;
 
-/* Wire format descriptor (32 bytes, frozen FTQ1 layout: struct_size=32, abi_version=1). */
+/* Wire format descriptor (32 bytes, FTQ1 layout: struct_size=32, abi_version=1). */
 typedef struct ftq_format {
     uint32_t struct_size;     /* FTQ1_WIRE_FORMAT_SIZE (32) */
-    uint32_t abi_version;     /* FTQ1_WIRE_FORMAT_ABI_VERSION (1) */
+    uint32_t abi_version;     /* FTQ_ABI_VERSION (1) */
     uint32_t rows;
     uint32_t cols;
     uint32_t flags;

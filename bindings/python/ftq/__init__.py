@@ -26,14 +26,13 @@ import numpy as np
 # Constants matching include/ftq/ftq.h
 # ---------------------------------------------------------------------------
 
-FTQ_ABI_VERSION = 2
+FTQ_ABI_VERSION = 1
 FTQ_FORMAT_VERSION = 1
-FTQ_VERSION_MAJOR = 3
-FTQ_VERSION_MINOR = 0
+FTQ_VERSION_MAJOR = 0
+FTQ_VERSION_MINOR = 1
 FTQ_VERSION_PATCH = 0
 FTQ1_WIRE_HEADER_SIZE = 64
 FTQ1_WIRE_FORMAT_SIZE = 32
-FTQ1_WIRE_FORMAT_ABI_VERSION = 1
 
 FTQ_TILE_DIM = 16
 FTQ_TILE_WEIGHTS = 256
@@ -1757,7 +1756,7 @@ class Tensor:
 
 
 class Weight:
-    """Bound FTQ v2 weight handle owned by a `Context`."""
+    """Bound FTQ weight handle owned by a `Context`."""
 
     def __init__(self, ctx: "Context", raw_ptr: ctypes.c_void_p, owner_refs: Tuple[object, ...] = ()):
         self._ctx = ctx
@@ -1797,7 +1796,7 @@ class Weight:
 
 
 class Context:
-    """FTQ v2 execution context (`ftq_ctx`) for CPU inference and cold inspection."""
+    """FTQ execution context (`ftq_ctx`) for CPU inference and cold inspection."""
 
     def __init__(self, n_threads: int = 0):
         cfg = FtqCpuCfg(struct_size=ctypes.sizeof(FtqCpuCfg), n_threads=max(0, int(n_threads)), flags=0, reserved=0)
@@ -2062,7 +2061,7 @@ def inspect_span(
 ) -> Tuple[FtqSpanInfo, Optional[np.ndarray], Optional[np.ndarray]]:
     """Inspect a contiguous/strided span of `n_matrices` blobs via `ftq_inspect_span`.
 
-    Passes byte capacities (`offsets_cap_bytes` and `hdrs_cap_bytes`) per FTQ v2 C11 ABI.
+    Passes byte capacities (`offsets_cap_bytes` and `hdrs_cap_bytes`) per FTQ C11 ABI.
     """
     arr = np.frombuffer(data, dtype=np.uint8)
     rd = _FtqReaderC(
@@ -2439,7 +2438,7 @@ from .io import (  # noqa: E402
     open_reader,
 )
 
-__version__ = "3.0.0"
+__version__ = "0.1.0"
 
 __all__ = [
     "__version__",
@@ -2450,7 +2449,6 @@ __all__ = [
     "FTQ_VERSION_PATCH",
     "FTQ1_WIRE_HEADER_SIZE",
     "FTQ1_WIRE_FORMAT_SIZE",
-    "FTQ1_WIRE_FORMAT_ABI_VERSION",
     "FTQ_TILE_DIM",
     "FTQ_TILE_WEIGHTS",
     "FTQ_ROW_TILE_COLS",

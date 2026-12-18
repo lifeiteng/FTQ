@@ -1865,9 +1865,8 @@ ftq_status cuda_gemm_f32_device_with_epilogue(
     const bool w_unrot = !w->signs_in_ptr && !w->signs_out_ptr && w->fp16_mma_safe;
     const bool wg_unrot = (w_gate == nullptr) || (!w_gate->signs_in_ptr && !w_gate->signs_out_ptr && w_gate->fp16_mma_safe);
 
-    /* Fast Path A: batch == 1, ALLOW_FP16, bias or external-up GLU, unrotated, no x/y overlap */
-    if (allow_h2_fast && batch == 1u && !dual_or_packed_glu && w_unrot && !xy_overlap &&
-        !(rb.kind == FTQ_BIAS_FULL && rb.ptr == d_y)) {
+    /* Fast Path A: batch == 1, ALLOW_FP16, bias (incl. exact in-place residual) or external-up GLU, unrotated, no x/y overlap */
+    if (allow_h2_fast && batch == 1u && !dual_or_packed_glu && w_unrot && !xy_overlap) {
         return launch_dense_gemv_bias(
             ctx, w, d_x, rb.ptr,
             is_ext_up ? epilogue->glu_op : FTQ_GLU_NONE, glu_alpha, glu_limit,

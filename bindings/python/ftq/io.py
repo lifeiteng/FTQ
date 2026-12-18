@@ -5,8 +5,8 @@ FTQ — Multi-Writer (`.ftq` Blob & HuggingFace Safetensors v1) + Unified Reader
 
 Provides clean model-level serialization for inference engines:
   - `FtqBlobWriter`: writes self-contained `.ftq` single-tensor blobs (CRC32-protected).
-  - `SafetensorsWriter`: writes standard HuggingFace Safetensors v1 files with the frozen
-    FTQ v1 schema (`__metadata__["ftq.schema"] = "1"`, `__metadata__["ftq.manifest"]` JSON,
+  - `SafetensorsWriter`: writes standard HuggingFace Safetensors v1 files with the
+    FTQ schema (`__metadata__["ftq.schema"] = "1"`, `__metadata__["ftq.manifest"]` JSON,
     and canonical sub-tensors `<name>.ftq.{payload,scales,lut?,signs_in?,signs_out?,row_meta?}`).
   - `FtqReader` / `open_reader(path)`: unified zero-copy mmap reader transparently opening
     either `.ftq` files or FTQ `.safetensors` files and returning validated `ftq.Tensor` objects

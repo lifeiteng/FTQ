@@ -5,7 +5,7 @@
 FTQ — Triton CUDA & Pure-PyTorch Vectorized Batched 2-Pass Tail-Biting Viterbi Kernels
 
 Implements the exact state-reduced O(2^16) predecessor-group-min recurrence matching
-`src/core/ftq_encode.cpp` bit-for-bit across all 57 FTQ v1.0 rates (nc in 16..46, fb in 0..6)
+`src/core/ftq_encode.cpp` bit-for-bit across all 57 FTQ rates (nc in 16..46, fb in 0..6)
 and all 4 symmetric LUT kinds (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_FP16_1024, FTQ_LUT_FP16_512).
 
 Key optimizations:

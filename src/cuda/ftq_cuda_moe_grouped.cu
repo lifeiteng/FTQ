@@ -68,7 +68,7 @@ __device__ __forceinline__ uint32_t parse_and_check_ftq1_header(
     if (ld_le32_u8(base + 0u) != FTQ_MAGIC_U32) return FTQ_MOE_STATUS_BAD_HEADER;
     if (ld_le32_u8(base + 4u) != FTQ_FORMAT_VERSION) return FTQ_MOE_STATUS_BAD_HEADER;
     if (ld_le32_u8(base + 8u) != FTQ1_WIRE_FORMAT_SIZE) return FTQ_MOE_STATUS_BAD_HEADER;
-    if (ld_le32_u8(base + 12u) != FTQ1_WIRE_FORMAT_ABI_VERSION) return FTQ_MOE_STATUS_BAD_HEADER;
+    if (ld_le32_u8(base + 12u) != FTQ_ABI_VERSION) return FTQ_MOE_STATUS_BAD_HEADER;
 
     uint32_t rows = ld_le32_u8(base + 16u);
     uint32_t cols = ld_le32_u8(base + 20u);

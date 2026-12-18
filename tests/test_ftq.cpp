@@ -17,7 +17,7 @@ static_assert(sizeof(ftq_act_block_i8_desc) == 24u, "ftq_act_block_i8_desc ABI s
 
 extern int ftq_test_cpu_codec(void);
 extern int ftq_test_cpu_security_ldlq(void);
-extern int ftq_test_cpu_v1_wire(void);
+extern int ftq_test_cpu_wire(void);
 
 #if defined(FTQ_WITH_METAL)
 extern int ftq_test_metal_suite(void);
@@ -42,7 +42,7 @@ extern int ftq_test_vulkan_gemm(void);
 extern int ftq_test_vulkan_moe(void);
 #endif
 
-static int test_v2_top_level_abi_smoke(void) {
+static int test_top_level_abi_smoke(void) {
     if (ftq_abi_version() != FTQ_ABI_VERSION) {
         std::fprintf(stderr, "ABI version mismatch: got %u expected %u\n", ftq_abi_version(), FTQ_ABI_VERSION);
         return 1;
@@ -96,9 +96,9 @@ static int test_v2_top_level_abi_smoke(void) {
 }
 
 int main(void) {
-    if (test_v2_top_level_abi_smoke() != 0) return 1;
+    if (test_top_level_abi_smoke() != 0) return 1;
     if (ftq_test_cpu_codec() != 0) return 1;
-    if (ftq_test_cpu_v1_wire() != 0) return 1;
+    if (ftq_test_cpu_wire() != 0) return 1;
 #if defined(FTQ_WITH_METAL)
     if (ftq_test_metal_suite() != 0) return 1;
 #endif

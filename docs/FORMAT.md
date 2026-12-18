@@ -1,6 +1,6 @@
-# FTQ v1.0 Binary Format Specification (`.ftq`)
+# FTQ Binary Format Specification (`.ftq`)
 
-This document specifies the exact bit-level representation of **FTQ v1.0** (`FTQ_FORMAT_VERSION = 1`, `FTQ_ABI_VERSION = 1`) tensors so that any conforming decoder in C, C++, Rust, Python, Metal, or CUDA produces **bit-identical** decoded weights in the stored domain.
+This document specifies the exact bit-level representation of **FTQ** (`FTQ_FORMAT_VERSION = 1`, `FTQ_ABI_VERSION = 1`) tensors so that any conforming decoder in C, C++, Rust, Python, Metal, or CUDA produces **bit-identical** decoded weights in the stored domain.
 
 ---
 

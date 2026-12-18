@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 /*
- * FTQ — Apple Metal Backend Interop Header (v2.0)
+ * FTQ — Apple Metal Backend Interop Header
  */
 #ifndef FTQ_METAL_H
 #define FTQ_METAL_H

@@ -21,7 +21,7 @@ static inline size_t exact_worker_bytes(uint32_t quality) {
     return 65536u * ((3u + (closure_budget(quality) != 0u)) * sizeof(float) + 129u) + 4096u;
 }
 
-/* Wire constants decoupled from FTQ_ABI_VERSION */
+/* Extensible struct validator */
 static inline ftq_status validate_ext_struct(const void *p, uint32_t struct_size,
                                              uint32_t min_size, uint32_t max_size) {
     if (!p) return FTQ_ERROR_INVALID_ARG;
@@ -573,7 +573,7 @@ static inline ftq_status parse_blob_header_bounded(const uint8_t hdr64[64], uint
     std::memset(out, 0, sizeof(*out));
     deserialize_format_le(hdr64 + 8, out->fmt);
     if (out->fmt.struct_size != FTQ1_WIRE_FORMAT_SIZE ||
-        out->fmt.abi_version != FTQ1_WIRE_FORMAT_ABI_VERSION) {
+        out->fmt.abi_version != FTQ_ABI_VERSION) {
         return FTQ_ERROR_ABI_MISMATCH;
     }
     ftq_status st = ftq_format_validate(&out->fmt);

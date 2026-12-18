@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 /*
- * FTQ — Flexible Trellis Quantization (v2.0 Public C11 ABI)
+ * FTQ — Flexible Trellis Quantization (Public C11 ABI)
  *
  * Deep-module unified inference & host-codec header (zero vendor GPU SDK headers).
  * Includes ftq_format.h. Include backend interop headers (ftq_metal.h, ftq_cuda.h,

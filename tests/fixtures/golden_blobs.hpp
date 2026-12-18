@@ -1,4 +1,4 @@
-// Auto-generated immutable FTQ v1.0 wire compatibility golden fixtures.
+// Auto-generated FTQ1 wire format golden fixtures.
 #pragma once
 #include <stdint.h>
 

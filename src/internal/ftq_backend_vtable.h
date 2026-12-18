@@ -18,10 +18,10 @@
 extern "C" {
 #endif
 
-#define FTQ_INTERNAL_VTABLE_ABI 2u
+#define FTQ_INTERNAL_VTABLE_ABI 1u
 
 #ifndef FTQ_BUILD_ID_U64
-#  define FTQ_BUILD_ID_U64 0x4654513230303031ull
+#  define FTQ_BUILD_ID_U64 0x4654513030313030ull
 #endif
 
 #define FTQ_CTX_MAGIC       0x46545143u /* "FTQC" */

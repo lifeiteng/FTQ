@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 /*
- * FTQ — WebGPU Backend Interop Header (v2.0)
+ * FTQ — WebGPU Backend Interop Header
  */
 #ifndef FTQ_WEBGPU_H
 #define FTQ_WEBGPU_H

@@ -3,8 +3,8 @@
 ## 1. C11 Core & Format API ([include/ftq/ftq_format.h](../include/ftq/ftq_format.h), [include/ftq/ftq.h](../include/ftq/ftq.h))
 
 ### Introspection, Format & Container Inspection (`ftq_format.h`)
-- `uint32_t ftq_abi_version(void)` — Returns `FTQ_ABI_VERSION` (`2`). On-disk `"FTQ1"` wire artifacts remain frozen at `FTQ_FORMAT_VERSION` (`1`) with `FTQ1_WIRE_FORMAT_ABI_VERSION == 1`.
-- `const char *ftq_version_string(void)` — Returns `"3.0.0"`.
+- `uint32_t ftq_abi_version(void)` — Returns `FTQ_ABI_VERSION` (`1`). On-disk `"FTQ1"` wire artifacts use `FTQ_FORMAT_VERSION` (`1`).
+- `const char *ftq_version_string(void)` — Returns `"0.1.0"`.
 - `uint32_t ftq_cpu_features(void)` — Bitmask of active runtime CPU ISAs (`FTQ_CPU_SCALAR`, `FTQ_CPU_NEON`, `FTQ_CPU_AVX2`, `FTQ_CPU_AVX512`, `FTQ_CPU_F16C`).
 - `const char *ftq_strerror(ftq_status status)` — Human-readable error string for `FTQ_OK` and `FTQ_ERROR_*` codes.
 - `ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec)` — Decomposes any `rate_q3 ∈ [8, 64]` (`1.000..8.000 bpw` @ `0.125` step) into `(nc, fine_bits, coarse_words, fine_words, tile_bytes, default_delta)`.

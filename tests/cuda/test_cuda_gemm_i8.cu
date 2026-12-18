@@ -1091,6 +1091,6 @@ int ftq_test_cuda_gemm_i8(void) {
 
     cudaStreamDestroy(stream);
     ftq_ctx_destroy(ctx);
-    std::printf("[PASS] 10. FTQ v2.0 ftq_quantize_act & ftq_linear(I8/BLOCK_I8) verified\n");
+    std::printf("[PASS] 10. FTQ ftq_quantize_act & ftq_linear(I8/BLOCK_I8) verified\n");
     return 0;
 }

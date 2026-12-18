@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "ftq"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "ftq-sys",
 ]
 
 [[package]]
 name = "ftq-sys"
-version = "1.0.0"
+version = "0.1.0"

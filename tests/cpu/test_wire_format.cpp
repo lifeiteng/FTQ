@@ -3,7 +3,7 @@
 
 #include "ftq/ftq.h"
 #include "ftq_backend_vtable.h"
-#include "../fixtures/v1_golden_blobs.hpp"
+#include "../fixtures/golden_blobs.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -63,7 +63,7 @@ static int verify_golden_fixture(ftq_ctx *ctx, const char *name,
     CHECK(std::memcmp(hdr64, blob, 64) == 0, name);
     CHECK((uint64_t)lay.fmt.rows * lay.fmt.cols == expected_count, name);
 
-    /* 1. Verify v2 CPU context decode is bit-exact against v1 golden decoded bits */
+    /* 1. Verify CPU context decode is bit-exact against golden decoded bits */
     ftq_weight *w = nullptr;
     ftq_status st = ftq_weight_bind_blob(ctx, ftq_buf_ptr(blob, blob_bytes), nullptr, 1u, FTQ_BIND_VERIFY_CRC, &w);
     CHECK(st == FTQ_OK && w != nullptr, name);
@@ -103,7 +103,7 @@ static int verify_golden_fixture(ftq_ctx *ctx, const char *name,
     std::memcpy(&hdr_fmt_sz, rt.data() + 8, 4);
     std::memcpy(&hdr_fmt_abi, rt.data() + 12, 4);
     CHECK(hdr_fmt_sz == FTQ1_WIRE_FORMAT_SIZE, "wire format struct_size == 32");
-    CHECK(hdr_fmt_abi == FTQ1_WIRE_FORMAT_ABI_VERSION, "wire format abi_version == 1");
+    CHECK(hdr_fmt_abi == FTQ_ABI_VERSION, "wire format abi_version == 1");
 
     /* 3. Verify linear parity if matrix tile (not row tile) */
     if ((lay.fmt.flags & FTQ_FLAG_ROW_TILE) == 0u) {
@@ -133,8 +133,8 @@ static int verify_golden_fixture(ftq_ctx *ctx, const char *name,
 
 } // namespace
 
-int ftq_test_cpu_v1_wire(void) {
-    CHECK(ftq_abi_version() == FTQ_ABI_VERSION && FTQ_ABI_VERSION == 2u, "runtime ABI == 2");
+int ftq_test_cpu_wire(void) {
+    CHECK(ftq_abi_version() == FTQ_ABI_VERSION && FTQ_ABI_VERSION == 1u, "runtime ABI == 1");
 
     ftq_cpu_cfg cfg{};
     ftq_cpu_cfg_init(&cfg);
@@ -145,10 +145,10 @@ int ftq_test_cpu_v1_wire(void) {
     ftq_ctx_info cinfo{};
     ftq_ctx_info_init(&cinfo);
     CHECK(ftq_ctx_get_info(ctx, &cinfo) == FTQ_OK, "ctx_get_info");
-    CHECK(cinfo.abi_version == 2u && cinfo.backend == FTQ_BACKEND_CPU, "ctx info fields");
+    CHECK(cinfo.abi_version == FTQ_ABI_VERSION && cinfo.backend == FTQ_BACKEND_CPU, "ctx info fields");
     CHECK(ftq_ctx_warmup(ctx) == FTQ_OK, "ctx warmup");
 
-    /* 1. All 11 golden v1 fixtures */
+    /* 1. All 11 golden wire fixtures */
     if (verify_golden_fixture(ctx, "r8_static", kGoldenBlob_r8_static, sizeof(kGoldenBlob_r8_static),
                               kGoldenDecBits_r8_static, 256)) return 1;
     if (verify_golden_fixture(ctx, "r24_static", kGoldenBlob_r24_static, sizeof(kGoldenBlob_r24_static),
@@ -198,7 +198,7 @@ int ftq_test_cpu_v1_wire(void) {
     CHECK(ftq_inspect_bundle(&brd, 0u, 2u, shapes, 0x3u, FTQ_INSPECT_VERIFY_CRC, &bi, hdrs, sizeof(hdrs)) == FTQ_OK, "inspect_bundle");
     CHECK(bi.n_parts == 2u && (bi.uniform_class_mask & 0x3u) == 0x3u && bi.total_bytes == bundle.size(), "bundle info");
 
-    /* 3. Linear v2 features: BLOCK_I8, F16 in/out, beta (incl poisoned NaN for beta=0), [row_begin, row_end), scattered */
+    /* 3. Linear extended features: BLOCK_I8, F16 in/out, beta (incl poisoned NaN for beta=0), [row_begin, row_end), scattered */
     ftq_weight *w_rb = nullptr;
     CHECK(ftq_weight_bind_blob(ctx, ftq_buf_ptr(kGoldenBlob_rot_both, sizeof(kGoldenBlob_rot_both)),
                                nullptr, 7u, FTQ_BIND_COPY, &w_rb) == FTQ_OK, "bind rot_both copy");
@@ -430,6 +430,6 @@ int ftq_test_cpu_v1_wire(void) {
     ftq_moe_table_destroy(mtbl);
     ftq_weight_destroy(w_rb);
     ftq_ctx_destroy(ctx);
-    std::printf("[PASS] test_v1_wire_compat\n");
+    std::printf("[PASS] test_wire_format\n");
     return 0;
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
-//! Safe, zero-copy Rust wrapper over `libftq` (Flexible Trellis Quantization v2.0 C11 ABI).
+//! Safe, zero-copy Rust wrapper over `libftq` (Flexible Trellis Quantization C11 ABI).
 
 use core::ffi::{c_void, CStr};
 use core::fmt;
@@ -110,7 +110,7 @@ impl Default for EncodeOptions {
     }
 }
 
-/// Safe RAII wrapper over a v2 `ftq_ctx` execution context.
+/// Safe RAII wrapper over an `ftq_ctx` execution context.
 pub struct Context {
     raw: *mut sys::ftq_ctx,
 }
@@ -309,7 +309,7 @@ impl Context {
     }
 }
 
-/// Bound FTQ v2 weight handle owned by a `Context`.
+/// Bound FTQ weight handle owned by a `Context`.
 pub struct Weight<'a> {
     raw: *mut sys::ftq_weight,
     _marker: PhantomData<&'a ()>,
@@ -1067,7 +1067,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_abi_layout_sizes() {
+    fn abi_layout_sizes() {
         assert_eq!(std::mem::size_of::<sys::ftq_buf>(), 24);
         assert_eq!(std::mem::size_of::<sys::ftq_cmd>(), 72);
         assert_eq!(std::mem::size_of::<sys::ftq_reader>(), 40);
@@ -1076,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_context_weight_op_check_linear_get_rows_and_inspect_span() {
+    fn context_weight_op_check_linear_get_rows_and_inspect_span() {
         let w = gen_normal(32 * 128, 901);
         let opts0 = EncodeOptions {
             rate_q3: 16,

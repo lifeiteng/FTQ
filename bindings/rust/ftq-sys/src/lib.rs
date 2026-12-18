@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
-//! Raw C11 ABI bindings for `libftq` (FTQ v2.0 ABI / FTQ1 Wire Format v1).
+//! Raw C11 ABI bindings for `libftq` (FTQ C11 ABI / FTQ1 Wire Format).
 
 #![allow(non_camel_case_types)]
 
@@ -11,18 +11,17 @@ pub type ftq_status = i32;
 pub type ftq_rate_q3 = u16;
 
 /* ========================================================================= */
-/* Runtime ABI Version vs Frozen FTQ1 Wire Constants                         */
+/* Runtime ABI & FTQ1 Wire Constants                                         */
 /* ========================================================================= */
 
-pub const FTQ_ABI_VERSION: u32 = 2;
+pub const FTQ_ABI_VERSION: u32 = 1;
 pub const FTQ_FORMAT_VERSION: u32 = 1;
-pub const FTQ_VERSION_MAJOR: u32 = 3;
-pub const FTQ_VERSION_MINOR: u32 = 0;
+pub const FTQ_VERSION_MAJOR: u32 = 0;
+pub const FTQ_VERSION_MINOR: u32 = 1;
 pub const FTQ_VERSION_PATCH: u32 = 0;
 
 pub const FTQ1_WIRE_HEADER_SIZE: u32 = 64;
 pub const FTQ1_WIRE_FORMAT_SIZE: u32 = 32;
-pub const FTQ1_WIRE_FORMAT_ABI_VERSION: u32 = 1;
 
 pub const FTQ_TILE_DIM: u32 = 16;
 pub const FTQ_TILE_WEIGHTS: u32 = 256;

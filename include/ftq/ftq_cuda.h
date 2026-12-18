@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 /*
- * FTQ — NVIDIA CUDA Backend Interop Header (v2.0)
+ * FTQ — NVIDIA CUDA Backend Interop Header
  */
 #ifndef FTQ_CUDA_H
 #define FTQ_CUDA_H

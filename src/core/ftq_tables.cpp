@@ -141,13 +141,12 @@ float default_fine_delta_for(uint8_t nc, uint8_t fb) {
     return S / (float)(1u << fb);
 }
 
-/* Explicit field-by-field little-endian serialization for the 32-byte ftq_format header block.
- * Always writes frozen FTQ1 wire size (32) and wire ABI version (1) regardless of FTQ_ABI_VERSION. */
+/* Explicit field-by-field little-endian serialization for the 32-byte ftq_format header block. */
 void serialize_format_le(const ftq_format &fmt, uint8_t dst[32]) {
     uint32_t fd_bits = 0;
     std::memcpy(&fd_bits, &fmt.fine_delta, sizeof(fd_bits));
     ftq_internal::store_le32(dst + 0,  FTQ1_WIRE_FORMAT_SIZE);
-    ftq_internal::store_le32(dst + 4,  FTQ1_WIRE_FORMAT_ABI_VERSION);
+    ftq_internal::store_le32(dst + 4,  FTQ_ABI_VERSION);
     ftq_internal::store_le32(dst + 8,  fmt.rows);
     ftq_internal::store_le32(dst + 12, fmt.cols);
     ftq_internal::store_le32(dst + 16, fmt.flags);
@@ -184,7 +183,7 @@ void resolve_lut_i8(const ftq_tensor *t, int8_t out_a[FTQ_LUT_MAX_ENTRIES],
 extern "C" {
 
 #ifndef FTQ_VERSION_STRING
-#  define FTQ_VERSION_STRING "3.0.0"
+#  define FTQ_VERSION_STRING "0.1.0"
 #endif
 
 FTQ_API uint32_t ftq_abi_version(void) { return FTQ_ABI_VERSION; }
@@ -246,7 +245,7 @@ FTQ_API void ftq_format_init(ftq_format *fmt, uint32_t rows, uint32_t cols, uint
     if (!fmt) return;
     std::memset(fmt, 0, sizeof(*fmt));
     fmt->struct_size = FTQ1_WIRE_FORMAT_SIZE;
-    fmt->abi_version = FTQ1_WIRE_FORMAT_ABI_VERSION;
+    fmt->abi_version = FTQ_ABI_VERSION;
     fmt->rows = rows;
     fmt->cols = cols;
     fmt->flags = 0u;
@@ -275,7 +274,7 @@ FTQ_API ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec) {
 
 FTQ_API ftq_status ftq_format_validate(const ftq_format *fmt) {
     if (!fmt) return FTQ_ERROR_INVALID_ARG;
-    if (fmt->struct_size != FTQ1_WIRE_FORMAT_SIZE || fmt->abi_version != FTQ1_WIRE_FORMAT_ABI_VERSION)
+    if (fmt->struct_size != FTQ1_WIRE_FORMAT_SIZE || fmt->abi_version != FTQ_ABI_VERSION)
         return FTQ_ERROR_ABI_MISMATCH;
     if (fmt->rows == 0u || fmt->cols == 0u) return FTQ_ERROR_BAD_SHAPE;
     if ((fmt->flags & ~(FTQ_FLAG_ROT_BOTH_128 | FTQ_FLAG_VAR_RATE | FTQ_FLAG_CUSTOM_LUT | FTQ_FLAG_ROW_TILE)) != 0u)

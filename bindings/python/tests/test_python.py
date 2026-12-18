@@ -736,10 +736,10 @@ class BindingSafetyTests(unittest.TestCase):
                 sw_mut.write(Path(td) / "mut_fail.safetensors")
             gc.collect()
 
-    def test_v2_abi_struct_sizes_and_context_inspect(self):
+    def test_abi_struct_sizes_and_context_inspect(self):
         import ctypes
 
-        self.assertEqual(ftq.FTQ_ABI_VERSION, 2)
+        self.assertEqual(ftq.FTQ_ABI_VERSION, 1)
         self.assertEqual(ctypes.sizeof(ftq.FtqBuf), 24)
         self.assertEqual(ctypes.sizeof(ftq.FtqCmd), 72)
         self.assertEqual(ctypes.sizeof(ftq._FtqReaderC), 40)
