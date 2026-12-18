@@ -481,6 +481,8 @@ int ftq_test_cuda_gemm_i8(void) {
             std::vector<float> W(32u * 128u, 0.0f);
             for (uint32_t r = 0; r < 32u; ++r) W[r * 128u + (r % 16u)] = 1.0f;
             ftq_encode_opts eo_a = eo, eo_b = eo;
+            eo_a.refine_iters = 0u;
+            eo_b.refine_iters = 0u;
             eo_a.sign_seed = 0x1111111111111111ULL;
             eo_b.sign_seed = 0x2222222222222222ULL;
             auto e_a = ftq::encode_f32(W.data(), 32u, 128u, 32u, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo_a,
