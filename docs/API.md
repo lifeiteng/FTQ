@@ -36,12 +36,12 @@
 5. `ftq_decode(ctx, cmd, w, op)` — Tile-range dequantization to `FTQ_DTYPE_F32`, `FTQ_DTYPE_F16`, or `FTQ_DTYPE_I8` (with explicit `FTQ_DOMAIN_LOGICAL` or `FTQ_DOMAIN_STORED`, `FTQ_DECODE_KEEP_ROTATED`, `FTQ_DECODE_PADDED`, and `dst_scales` for `I8`). Grid rows use `stored_row_scale / 64` and saturate to `[-127, 127]` by default; with `FTQ_VERIFY_I8_OVERFLOW=ON`, overflowing rows use `absmax / 127` (off-grid rows use that fallback in both builds).
 6. `ftq_fwht128(ctx, cmd, op)` — Batched in-place 128-point FWHT (`FTQ_DTYPE_F32 | F16`, optional packed `signs` bits and `pre_sign`).
 7. `ftq_quantize_act(ctx, cmd, op)` — Dynamic per-token symmetric INT8 activation quantization (`FTQ_DTYPE_F32 | F16` to `out_qx` + `out_scales`, optional `w_rot_ref` stored-domain rotation, populates `ftq_act_i8_desc`).
-- `ftq_cpu_linear_view(w, w_gate, op, cmd)` — Zero-heap CPU linear/dual-GLU fast path directly over borrowed `ftq_tensor` views.
+- `ftq_cpu_linear_view(w, w_gate, op, cmd)` — Direct CPU linear/dual-GLU path over borrowed `ftq_tensor` views without binding an `ftq_weight` (uses `cmd->scratch` when large enough, otherwise falls back to temporary host allocation).
 
 ### Epilogue Semantics (`ftq_epilogue`)
 All backends enforce `Y = epilogue(W * X) + beta * Y_old` (`Y_old` is never read when `beta == 0.0f`).
 - Dense and MoE epilogues support `FTQ_GLU_SWIGLU`, `FTQ_GLU_GEGLU`, `FTQ_GLU_GEGLU_ERF`, `FTQ_GLU_SWIGLU_OAI`, `FTQ_GLU_SWIGLU_CLAMP`, and `FTQ_GLU_SITU` (requires `FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT`), plus `FTQ_EPI_PACKED_GATE_UP` / `FTQ_EPI_PACKED_SWAPPED`, `FTQ_BIAS_BCAST` / `FTQ_BIAS_FULL` / `FTQ_BIAS_EXPERT`, and `FTQ_EPI_EXT_UP`.
-- With `FTQ_EPI_EXT_UP`, the matrix computes the gate, `external_up` supplies the external up tensor (BCAST or FULL via `bias_kind`), `w_gate` is NULL, a GLU is selected, and packing is disabled. FULL can alias the output at the same offset and stride.
+- With `FTQ_EPI_EXT_UP`, the matrix computes the gate, `external_up` supplies the external up tensor (`bias_kind == FTQ_BIAS_NONE`, `gate_bias_kind == FTQ_BIAS_NONE`, `w_gate == NULL`, GLU enabled, and `FTQ_EPI_PACKED_GATE_UP` disabled). `external_up` uses FULL `[batch, rows]` layout and can alias the output at the same offset and stride.
 
 ### Host Codec, LUTs, Serialization & Thread Pool
 - `void ftq_encode_opts_init(ftq_encode_opts *opts)`

@@ -16,6 +16,9 @@ if(FTQ_ENABLE_METAL AND APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/
     set_target_properties(ftq_metal PROPERTIES
         VERSION ${PROJECT_VERSION}
         SOVERSION ${FTQ_SOVERSION}
+        OBJCXX_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
         INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH}"
     )
     target_include_directories(ftq_metal

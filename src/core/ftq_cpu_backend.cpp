@@ -92,14 +92,14 @@ static uint32_t compute_weight_caps(const ftq_format &fmt) {
 }
 
 static bool class_matches_format(const ftq_moe_class_desc &cls, const ftq_format &fmt, bool strict_all) {
-    if (cls.rows != 0u && cls.rows != fmt.rows) return false;
-    if (cls.cols != 0u && cls.cols != fmt.cols) return false;
-    if (strict_all || cls.rate_q3 != 0u || cls.flags != 0u) {
-        if (cls.flags != fmt.flags) return false;
-        if (cls.rate_q3 != 0u && cls.rate_q3 != fmt.rate_q3) return false;
-        if (cls.lut_kind != 0u && cls.lut_kind != fmt.lut_kind) return false;
-        if (cls.scale_kind != 0u && cls.scale_kind != fmt.scale_kind) return false;
-    }
+    if (!strict_all && cls.rows == 0u && cls.cols == 0u && cls.flags == 0u) return true;
+    if (cls.rows != fmt.rows || cls.cols != fmt.cols) return false;
+    if (cls.flags != fmt.flags) return false;
+    if (cls.rate_q3 != fmt.rate_q3) return false;
+    if (cls.lut_kind != fmt.lut_kind) return false;
+    if (cls.scale_kind != fmt.scale_kind) return false;
+    if (cls.lut_id != fmt.lut_id) return false;
+    if (cls.lut_version != fmt.lut_version) return false;
     return true;
 }
 
@@ -304,9 +304,14 @@ static ftq_status cpu_moe_table_create(void * /*ctx_impl*/, const ftq_moe_table_
 
     for (uint32_t p = 0u; p < desc->n_parts; ++p) {
         const ftq_moe_part_desc &pd = desc->parts[p];
-        ftq_status st = validate_ext_struct(&pd.cls, pd.cls.struct_size,
-                                            (uint32_t)sizeof(ftq_moe_class_desc), 4096u);
-        if (st != FTQ_OK) { delete tbl; return st; }
+        if (pd.cls.struct_size != (uint32_t)sizeof(ftq_moe_class_desc)) {
+            delete tbl;
+            return FTQ_ERROR_ABI_MISMATCH;
+        }
+        if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u) {
+            delete tbl;
+            return FTQ_ERROR_UNSUPPORTED;
+        }
         tbl->parts[p].cls = pd.cls;
         tbl->parts[p].caps = FTQ_MOE_CAP_PACKED_GLU_PREFILL | FTQ_MOE_CAP_WEIGHTED_REDUCE;
     }
@@ -427,23 +432,30 @@ static ftq_status cpu_moe_table_update_slot(void * /*ctx_impl*/, void *tbl_impl,
 
     for (uint32_t p = 0u; p < n_parts; ++p) {
         const ftq_slot_part_span &sp = parts[p];
-        ftq_status pst = FTQ_OK;
-        if (sp.chunk_index >= tbl->n_chunks) {
+        ftq_status pst = validate_ext_struct(&sp, sp.struct_size, (uint32_t)sizeof(ftq_slot_part_span), 4096u);
+        if (pst != FTQ_OK) {
+            /* Fall through to failure accounting & quarantine */
+        } else if (sp.chunk_index >= tbl->n_chunks) {
             pst = FTQ_ERROR_INVALID_ARG;
         } else {
             const CpuMoeChunk &ch = tbl->chunks[sp.chunk_index];
-            if (ch.size != FTQ_BUF_UNSIZED &&
-                (sp.byte_offset > ch.size || sp.max_blob_bytes > ch.size - sp.byte_offset)) {
+            const uintptr_t ch_base = reinterpret_cast<uintptr_t>(ch.base);
+            if (sp.byte_offset > (uint64_t)(UINTPTR_MAX - ch_base)) {
+                pst = FTQ_ERROR_BAD_SHAPE;
+            } else if (ch.size != FTQ_BUF_UNSIZED &&
+                       (sp.byte_offset > ch.size || sp.max_blob_bytes > ch.size - sp.byte_offset)) {
                 pst = FTQ_ERROR_BUFFER_TOO_SMALL;
             } else {
-                const uint8_t *blob = ch.base + sp.byte_offset;
+                const uint8_t *blob = ch.base + (size_t)sp.byte_offset;
+                const uint64_t ptr_rem = (uint64_t)(UINTPTR_MAX - reinterpret_cast<uintptr_t>(blob));
                 uint64_t avail = (sp.max_blob_bytes > 0u)
                     ? sp.max_blob_bytes
-                    : ((ch.size == FTQ_BUF_UNSIZED) ? UINT64_MAX : (ch.size - sp.byte_offset));
+                    : ((ch.size == FTQ_BUF_UNSIZED) ? ptr_rem : (ch.size - sp.byte_offset));
+                if (avail > ptr_rem) avail = ptr_rem;
                 ftq_blob_layout lay{};
                 pst = parse_blob_header_bounded(blob, avail, &lay);
                 if (pst == FTQ_OK) pst = ftq_blob_read_nocrc(blob, lay.blob_bytes, &parsed[p].tensor);
-                if (pst == FTQ_OK && !class_matches_format(tbl->parts[p].cls, parsed[p].tensor.fmt, false)) {
+                if (pst == FTQ_OK && !class_matches_format(tbl->parts[p].cls, parsed[p].tensor.fmt, true)) {
                     pst = FTQ_ERROR_INVALID_ARG;
                 }
                 if (pst == FTQ_OK) {
@@ -548,6 +560,10 @@ static ftq_status cpu_op_check(const void * /*ctx_impl*/, const ftq_op_check_arg
             return FTQ_OK;
         }
         if ((op->flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_MISSING_IS_ERROR)) != 0u) {
+            out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
+            return FTQ_OK;
+        }
+        if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE && (op->flags & FTQ_MOE_SKIP_MISSING) != 0u) {
             out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
             return FTQ_OK;
         }
@@ -676,6 +692,9 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
     if ((op->flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_MISSING_IS_ERROR)) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
+    if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE && (op->flags & FTQ_MOE_SKIP_MISSING) != 0u) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
     if (op->n_x_slots == 0u || (op->top_k % op->n_x_slots) != 0u) return FTQ_ERROR_INVALID_ARG;
     if (op->x_dtype != FTQ_DTYPE_BLOCK_I8 && op->act_block_i8 != nullptr) return FTQ_ERROR_INVALID_ARG;
     if (op->x_dtype == FTQ_DTYPE_BLOCK_I8) {
@@ -745,7 +764,7 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
         uint64_t e2s_bytes = 0u;
         if (!safe_mul_u64((uint64_t)op->n_logical_experts, sizeof(int32_t), &e2s_bytes)) return FTQ_ERROR_BAD_SHAPE;
         const void *p = nullptr;
-        st = resolve_cpu_buf_const(op->expert_to_slot, e2s_bytes, &p);
+        st = resolve_cpu_buf_const_aligned(op->expert_to_slot, e2s_bytes, sizeof(int32_t), &p);
         if (st != FTQ_OK) return st;
         e2s_p = static_cast<const int32_t *>(p);
     }
@@ -780,7 +799,12 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
     const uint32_t y_inner_cnt = (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) ? 1u : op->top_k;
     if (!span_2d(op->n_tokens, y_tok_s, y_inner_cnt, y_slot_s, y_row_bytes, &y_span)) return FTQ_ERROR_BAD_SHAPE;
     void *y_p = nullptr;
-    st = resolve_cpu_buf(op->y, y_span, &y_p);
+    if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE && (y_tok_s & (y_elem_bytes - 1u)) != 0u) {
+        return FTQ_ERROR_BAD_ALIGNMENT;
+    }
+    st = (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE)
+        ? resolve_cpu_buf_aligned(op->y, y_span, (size_t)y_elem_bytes, &y_p)
+        : resolve_cpu_buf(op->y, y_span, &y_p);
     if (st != FTQ_OK || !y_p) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
 
     const void *probs_p = nullptr;
@@ -795,11 +819,13 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
         st = resolve_cpu_buf_const(op->probs, p_span, &probs_p);
         if (st != FTQ_OK || !probs_p) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
         if (op->residual.handle != 0u) {
+            if (res_s < (uint64_t)n_slice * sizeof(float)) return FTQ_ERROR_INVALID_ARG;
+            if ((res_s & 3ull) != 0ull) return FTQ_ERROR_BAD_ALIGNMENT;
             uint64_t r_span = 0u;
             if (!span_2d(op->n_tokens, res_s, 1u, 0u, (uint64_t)n_slice * sizeof(float), &r_span)) {
                 return FTQ_ERROR_BAD_SHAPE;
             }
-            st = resolve_cpu_buf_const(op->residual, r_span, &res_p);
+            st = resolve_cpu_buf_const_aligned(op->residual, r_span, sizeof(float), &res_p);
             if (st != FTQ_OK) return st;
         }
     }
@@ -807,7 +833,7 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
     uint32_t *status_p = nullptr;
     if (op->status.handle != 0u) {
         void *sp = nullptr;
-        st = resolve_cpu_buf(op->status, sizeof(uint32_t), &sp);
+        st = resolve_cpu_buf_aligned(op->status, sizeof(uint32_t), sizeof(uint32_t), &sp);
         if (st != FTQ_OK) return st;
         status_p = static_cast<uint32_t *>(sp);
     }
@@ -867,16 +893,19 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
                 }
                 slot_id = e2s_p[raw_id];
             }
+            const bool zero_missing =
+                (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) ||
+                ((op->flags & FTQ_MOE_SKIP_MISSING) != 0u);
             if (slot_id < 0 || (uint32_t)slot_id >= tbl->n_slots) {
                 if (status_p && (op->flags & FTQ_MOE_MISSING_IS_ERROR)) *status_p |= FTQ_MOE_STATUS_MISSING_SLOT;
-                if (op->flags & FTQ_MOE_SKIP_MISSING) continue;
+                if (zero_missing) continue;
                 return FTQ_ERROR_INVALID_ARG;
             }
             const CpuMoeSlot &u_slot = get_slot(tbl, part, (uint32_t)slot_id);
             const CpuMoeSlot *g_slot = gate_tbl ? &get_slot(gate_tbl, gate_part, (uint32_t)slot_id) : nullptr;
             if (!u_slot.valid || (g_slot && !g_slot->valid)) {
                 if (status_p && (op->flags & FTQ_MOE_MISSING_IS_ERROR)) *status_p |= FTQ_MOE_STATUS_MISSING_SLOT;
-                if (op->flags & FTQ_MOE_SKIP_MISSING) continue;
+                if (zero_missing) continue;
                 return FTQ_ERROR_INVALID_ARG;
             }
 
@@ -1035,17 +1064,17 @@ static ftq_status cpu_moe_grouped(void *ctx_impl, const ftq_cmd *cmd,
         return FTQ_ERROR_BAD_SHAPE;
     }
     const void *gp_p = nullptr, *ggp_p = nullptr, *gs_p = nullptr, *et_p = nullptr, *ed_p = nullptr;
-    ftq_status st = resolve_cpu_buf_const(op->group_ptrs, gp_bytes, &gp_p);
+    ftq_status st = resolve_cpu_buf_const_aligned(op->group_ptrs, gp_bytes, sizeof(uint64_t), &gp_p);
     if (st != FTQ_OK || !gp_p) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
     if (op->gate_group_ptrs.handle != 0u) {
-        st = resolve_cpu_buf_const(op->gate_group_ptrs, gp_bytes, &ggp_p);
+        st = resolve_cpu_buf_const_aligned(op->gate_group_ptrs, gp_bytes, sizeof(uint64_t), &ggp_p);
         if (st != FTQ_OK) return st;
     }
-    st = resolve_cpu_buf_const(op->group_starts, gs_bytes, &gs_p);
+    st = resolve_cpu_buf_const_aligned(op->group_starts, gs_bytes, sizeof(uint32_t), &gs_p);
     if (st != FTQ_OK || !gs_p) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
-    st = resolve_cpu_buf_const(op->entry_tok, ent_bytes, &et_p);
+    st = resolve_cpu_buf_const_aligned(op->entry_tok, ent_bytes, sizeof(uint32_t), &et_p);
     if (st != FTQ_OK || !et_p) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
-    st = resolve_cpu_buf_const(op->entry_dst, ent_bytes, &ed_p);
+    st = resolve_cpu_buf_const_aligned(op->entry_dst, ent_bytes, sizeof(uint32_t), &ed_p);
     if (st != FTQ_OK || !ed_p) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
 
     const auto *group_ptrs = static_cast<const uint64_t *>(gp_p);
@@ -1076,9 +1105,14 @@ static ftq_status cpu_moe_grouped(void *ctx_impl, const ftq_cmd *cmd,
         if (b0 == b1) continue;
         if (group_ptrs[g] == 0u) continue;
 
-        const uint8_t *w_blob = reinterpret_cast<const uint8_t *>((uintptr_t)(group_ptrs[g] + op->blob_offset_bytes));
+        if (group_ptrs[g] > (uint64_t)UINTPTR_MAX ||
+            op->blob_offset_bytes > (uint64_t)(UINTPTR_MAX - (uintptr_t)group_ptrs[g])) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+        const uintptr_t w_addr = (uintptr_t)group_ptrs[g] + (uintptr_t)op->blob_offset_bytes;
+        const uint8_t *w_blob = reinterpret_cast<const uint8_t *>(w_addr);
         ftq_blob_layout lay{};
-        st = parse_blob_header_bounded(w_blob, UINT64_MAX, &lay);
+        st = parse_blob_header_bounded(w_blob, (uint64_t)(UINTPTR_MAX - w_addr), &lay);
         if (st != FTQ_OK) return st;
         ftq_tensor wt{};
         st = ftq_blob_read_nocrc(w_blob, lay.blob_bytes, &wt);
@@ -1087,9 +1121,14 @@ static ftq_status cpu_moe_grouped(void *ctx_impl, const ftq_cmd *cmd,
         ftq_tensor gt{};
         bool has_gt = false;
         if (gate_ptrs && gate_ptrs[g] != 0u) {
-            const uint8_t *g_blob = reinterpret_cast<const uint8_t *>((uintptr_t)(gate_ptrs[g] + op->gate_blob_offset_bytes));
+            if (gate_ptrs[g] > (uint64_t)UINTPTR_MAX ||
+                op->gate_blob_offset_bytes > (uint64_t)(UINTPTR_MAX - (uintptr_t)gate_ptrs[g])) {
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+            const uintptr_t g_addr = (uintptr_t)gate_ptrs[g] + (uintptr_t)op->gate_blob_offset_bytes;
+            const uint8_t *g_blob = reinterpret_cast<const uint8_t *>(g_addr);
             ftq_blob_layout glay{};
-            st = parse_blob_header_bounded(g_blob, UINT64_MAX, &glay);
+            st = parse_blob_header_bounded(g_blob, (uint64_t)(UINTPTR_MAX - g_addr), &glay);
             if (st != FTQ_OK) return st;
             st = ftq_blob_read_nocrc(g_blob, glay.blob_bytes, &gt);
             if (st != FTQ_OK) return st;

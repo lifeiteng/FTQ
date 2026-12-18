@@ -837,7 +837,7 @@ static ftq_status metal_ctx_get_info_cb(const void *impl, ftq_ctx_info *out_info
     if (!c || !out_info) return FTQ_ERROR_INVALID_ARG;
     out_info->backend = FTQ_BACKEND_METAL;
     uint32_t caps = FTQ_CAP_FP16_MMA | FTQ_CAP_UMA | FTQ_CAP_MOE_DYNAMIC |
-                    FTQ_CAP_MOE_GROUPED | FTQ_CAP_MOE_WEIGHTED_REDUCE | FTQ_CAP_EPILOGUE;
+                    FTQ_CAP_MOE_WEIGHTED_REDUCE | FTQ_CAP_EPILOGUE;
     if (c->hasTensor) caps |= FTQ_CAP_W8A8;
     out_info->caps = caps;
     out_info->cpu_simd = 0u;
@@ -980,19 +980,37 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
     const bool f32_gemm = (op->x_dtype == FTQ_DTYPE_F32 && op->y_dtype == FTQ_DTYPE_F32);
     if (!f16_gemv && !f32_gemm) return reject(FTQ_ERROR_UNSUPPORTED);
 
+    if (op->x_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX) ||
+        op->y_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX)) {
+        return reject(FTQ_ERROR_BAD_SHAPE);
+    }
+
     if (f16_gemv) {
         const ptrdiff_t xs = (op->x_row_stride_bytes == 0u) ? ptrdiff_t(size_t(w->fmt.cols) * 2u)
                                                             : ptrdiff_t(op->x_row_stride_bytes);
         const ptrdiff_t ys = (op->y_row_stride_bytes == 0u) ? ptrdiff_t(size_t(w->fmt.rows) * 2u)
                                                             : ptrdiff_t(op->y_row_stride_bytes);
-        if (op->x_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX) ||
-            op->y_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX)) {
-            return reject(FTQ_ERROR_BAD_SHAPE);
-        }
         ftq_status st_xs = ftq_internal::validate_row_stride_bytes(xs, 2u, w->fmt.cols, 1u);
         if (st_xs != FTQ_OK) return reject(st_xs);
         ftq_status st_ys = ftq_internal::validate_row_stride_bytes(ys, 2u, w->fmt.rows, 1u);
         if (st_ys != FTQ_OK) return reject(st_ys);
+    } else if (op->batch > 0u) {
+        const ptrdiff_t eff_xs = op->x_row_stride_bytes ? ptrdiff_t(op->x_row_stride_bytes)
+                                                        : ptrdiff_t(size_t(w->fmt.cols) * sizeof(float));
+        const ptrdiff_t eff_ys = op->y_row_stride_bytes ? ptrdiff_t(op->y_row_stride_bytes)
+                                                        : ptrdiff_t(size_t(out_rows) * sizeof(float));
+        ftq_status st_xs = ftq_internal::validate_row_stride_bytes(eff_xs, sizeof(float), w->fmt.cols, op->batch);
+        if (st_xs == FTQ_ERROR_BUFFER_TOO_SMALL) st_xs = FTQ_ERROR_INVALID_ARG;
+        if (st_xs != FTQ_OK) return reject(st_xs);
+        ftq_status st_ys = ftq_internal::validate_row_stride_bytes(eff_ys, sizeof(float), out_rows, op->batch);
+        if (st_ys == FTQ_ERROR_BUFFER_TOO_SMALL) st_ys = FTQ_ERROR_INVALID_ARG;
+        if (st_ys != FTQ_OK) return reject(st_ys);
+        if (op->batch > UINT32_MAX - 63u) return reject(FTQ_ERROR_BAD_SHAPE);
+        size_t span_x_chk = 0u, span_y_chk = 0u;
+        if (!compute_2d_span(op->batch, w->fmt.cols, sizeof(float), eff_xs, &span_x_chk) ||
+            !compute_2d_span(op->batch, out_rows, sizeof(float), eff_ys, &span_y_chk)) {
+            return reject(FTQ_ERROR_BAD_SHAPE);
+        }
     }
 
     if (out_req) {
@@ -1142,7 +1160,11 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
     }
 
     const ftq_metal_moe_part *tbl_gate = nullptr;
-    uint32_t out_rows = tbl->rows;
+    const bool keep_rot_out = (op->flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
+    if (keep_rot_out && !tbl->shared_rot_out) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    uint32_t out_rows = keep_rot_out ? tbl->pr_max : tbl->rows;
     if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
         if (op->epilogue != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
         if ((op->flags & (FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT)) != 0u) return reject(FTQ_ERROR_UNSUPPORTED);
@@ -1187,6 +1209,77 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
         return reject(FTQ_ERROR_UNSUPPORTED);
     }
 
+    auto moe_span2d = [](uint32_t outer, uint64_t os, uint32_t inner, uint64_t is,
+                         uint64_t eb, size_t *out) -> bool {
+        uint64_t o_sp = 0u, i_sp = 0u, tot = 0u;
+        if (outer > 1u && !ftq_internal::safe_mul_u64(outer - 1u, os, &o_sp)) return false;
+        if (inner > 1u && !ftq_internal::safe_mul_u64(inner - 1u, is, &i_sp)) return false;
+        if (!ftq_internal::safe_add_u64(o_sp, i_sp, &tot) ||
+            !ftq_internal::safe_add_u64(tot, eb, &tot) || tot > SIZE_MAX) return false;
+        *out = size_t(tot);
+        return true;
+    };
+    size_t ids_sp = 0u, x_sp = 0u, y_sp = 0u, p_sp = 0u, res_sp = 0u;
+    if (op->n_tokens > 0u && op->top_k > 0u) {
+        if (op->n_x_slots == 0u || (op->top_k % op->n_x_slots) != 0u) return reject(FTQ_ERROR_INVALID_ARG);
+        const uint64_t ids_ss = op->ids_slot_stride_bytes ? op->ids_slot_stride_bytes : sizeof(int32_t);
+        uint64_t ids_ts = op->ids_token_stride_bytes;
+        if (ids_ts == 0u && !ftq_internal::safe_mul_u64(op->top_k, ids_ss, &ids_ts)) {
+            return reject(FTQ_ERROR_BAD_SHAPE);
+        }
+        const uint64_t x_rb = uint64_t(tbl->cols) * sizeof(float);
+        const uint64_t x_ss = op->x_slot_stride_bytes ? op->x_slot_stride_bytes : x_rb;
+        uint64_t x_ts = op->x_token_stride_bytes;
+        if (x_ts == 0u && !ftq_internal::safe_mul_u64(op->n_x_slots, x_ss, &x_ts)) {
+            return reject(FTQ_ERROR_BAD_SHAPE);
+        }
+        const uint64_t y_rb = uint64_t(out_rows) * sizeof(float);
+        const uint64_t y_ss = op->y_slot_stride_bytes ? op->y_slot_stride_bytes : y_rb;
+        uint64_t y_ts = op->y_token_stride_bytes;
+        if (y_ts == 0u) {
+            if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) y_ts = y_rb;
+            else if (!ftq_internal::safe_mul_u64(op->top_k, y_ss, &y_ts)) return reject(FTQ_ERROR_BAD_SHAPE);
+        }
+        const uint32_t y_in = (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) ? 1u : op->top_k;
+        if (!moe_span2d(op->n_tokens, ids_ts, op->top_k, ids_ss, sizeof(int32_t), &ids_sp) ||
+            !moe_span2d(op->n_tokens, x_ts, op->n_x_slots, x_ss, x_rb, &x_sp) ||
+            !moe_span2d(op->n_tokens, y_ts, y_in, y_ss, y_rb, &y_sp)) {
+            return reject(FTQ_ERROR_BAD_SHAPE);
+        }
+        if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
+            const uint64_t p_ss = op->probs_slot_stride_bytes ? op->probs_slot_stride_bytes : sizeof(float);
+            uint64_t p_ts = op->probs_token_stride_bytes;
+            if (p_ts == 0u && !ftq_internal::safe_mul_u64(op->top_k, p_ss, &p_ts)) {
+                return reject(FTQ_ERROR_BAD_SHAPE);
+            }
+            if (!moe_span2d(op->n_tokens, p_ts, op->top_k, p_ss, sizeof(float), &p_sp)) {
+                return reject(FTQ_ERROR_BAD_SHAPE);
+            }
+            if (op->residual.handle != 0u) {
+                uint64_t res_rs = op->residual_row_stride_bytes ? op->residual_row_stride_bytes : y_rb;
+                if (!moe_span2d(op->n_tokens, res_rs, 1u, 0u, y_rb, &res_sp)) return reject(FTQ_ERROR_BAD_SHAPE);
+            }
+        }
+        if (ids_ss < sizeof(int32_t) || ids_ts < uint64_t(op->top_k) * ids_ss ||
+            x_ss < x_rb || x_ts < uint64_t(op->n_x_slots) * x_ss ||
+            (op->output_mode != FTQ_MOE_OUT_WEIGHTED_REDUCE &&
+             (y_ss < y_rb || y_ts < uint64_t(op->top_k) * y_ss)) ||
+            (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE && y_ts < y_rb)) {
+            return reject(FTQ_ERROR_INVALID_ARG);
+        }
+        if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
+            const uint64_t p_ss = op->probs_slot_stride_bytes ? op->probs_slot_stride_bytes : sizeof(float);
+            const uint64_t p_ts = op->probs_token_stride_bytes ? op->probs_token_stride_bytes : (uint64_t(op->top_k) * p_ss);
+            if (p_ss < sizeof(float) || p_ts < uint64_t(op->top_k) * p_ss) {
+                return reject(FTQ_ERROR_INVALID_ARG);
+            }
+            if (op->residual.handle != 0u) {
+                const uint64_t res_rs = op->residual_row_stride_bytes ? op->residual_row_stride_bytes : y_rb;
+                if (res_rs < y_rb) return reject(FTQ_ERROR_INVALID_ARG);
+            }
+        }
+    }
+
     if (out_req) {
         ftq_op_requirements_init(out_req);
         out_req->supported = 1u;
@@ -1210,42 +1303,7 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
     if (st != FTQ_OK) return st;
 
     if (op->n_tokens > 0u && op->top_k > 0u) {
-        if (op->n_x_slots == 0u || (op->top_k % op->n_x_slots) != 0u) return scope.end(FTQ_ERROR_INVALID_ARG);
-        auto moe_span2d = [](uint32_t outer, uint64_t os, uint32_t inner, uint64_t is,
-                             uint64_t eb, size_t *out) -> bool {
-            uint64_t o_sp = 0u, i_sp = 0u, tot = 0u;
-            if (outer > 1u && !ftq_internal::safe_mul_u64(outer - 1u, os, &o_sp)) return false;
-            if (inner > 1u && !ftq_internal::safe_mul_u64(inner - 1u, is, &i_sp)) return false;
-            if (!ftq_internal::safe_add_u64(o_sp, i_sp, &tot) ||
-                !ftq_internal::safe_add_u64(tot, eb, &tot) || tot > SIZE_MAX) return false;
-            *out = size_t(tot);
-            return true;
-        };
-        const uint64_t ids_ss = op->ids_slot_stride_bytes ? op->ids_slot_stride_bytes : sizeof(int32_t);
-        uint64_t ids_ts = op->ids_token_stride_bytes;
-        if (ids_ts == 0u && !ftq_internal::safe_mul_u64(op->top_k, ids_ss, &ids_ts)) {
-            return scope.end(FTQ_ERROR_BAD_SHAPE);
-        }
-        const uint64_t x_rb = uint64_t(tbl->cols) * sizeof(float);
-        const uint64_t x_ss = op->x_slot_stride_bytes ? op->x_slot_stride_bytes : x_rb;
-        uint64_t x_ts = op->x_token_stride_bytes;
-        if (x_ts == 0u && !ftq_internal::safe_mul_u64(op->n_x_slots, x_ss, &x_ts)) {
-            return scope.end(FTQ_ERROR_BAD_SHAPE);
-        }
         const uint64_t y_rb = uint64_t(out_rows) * sizeof(float);
-        const uint64_t y_ss = op->y_slot_stride_bytes ? op->y_slot_stride_bytes : y_rb;
-        uint64_t y_ts = op->y_token_stride_bytes;
-        if (y_ts == 0u) {
-            if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) y_ts = y_rb;
-            else if (!ftq_internal::safe_mul_u64(op->top_k, y_ss, &y_ts)) return scope.end(FTQ_ERROR_BAD_SHAPE);
-        }
-        size_t ids_sp = 0u, x_sp = 0u, y_sp = 0u;
-        const uint32_t y_in = (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) ? 1u : op->top_k;
-        if (!moe_span2d(op->n_tokens, ids_ts, op->top_k, ids_ss, sizeof(int32_t), &ids_sp) ||
-            !moe_span2d(op->n_tokens, x_ts, op->n_x_slots, x_ss, x_rb, &x_sp) ||
-            !moe_span2d(op->n_tokens, y_ts, y_in, y_ss, y_rb, &y_sp)) {
-            return scope.end(FTQ_ERROR_BAD_SHAPE);
-        }
         if ((st = check_mtl_ftq_buf(op->ids, mut_c->device, ids_sp, 4u)) != FTQ_OK ||
             (st = check_mtl_ftq_buf(op->x, mut_c->device, x_sp, 4u)) != FTQ_OK ||
             (st = check_mtl_ftq_buf(op->y, mut_c->device, y_sp, 4u)) != FTQ_OK) {
@@ -1260,21 +1318,9 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
             if (st != FTQ_OK) return scope.end(st);
         }
         if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
-            const uint64_t p_ss = op->probs_slot_stride_bytes ? op->probs_slot_stride_bytes : sizeof(float);
-            uint64_t p_ts = op->probs_token_stride_bytes;
-            if (p_ts == 0u && !ftq_internal::safe_mul_u64(op->top_k, p_ss, &p_ts)) {
-                return scope.end(FTQ_ERROR_BAD_SHAPE);
-            }
-            size_t p_sp = 0u;
-            if (!moe_span2d(op->n_tokens, p_ts, op->top_k, p_ss, sizeof(float), &p_sp)) {
-                return scope.end(FTQ_ERROR_BAD_SHAPE);
-            }
             st = check_mtl_ftq_buf(op->probs, mut_c->device, p_sp, 4u);
             if (st != FTQ_OK) return scope.end(st);
             if (op->residual.handle != 0u) {
-                uint64_t res_rs = op->residual_row_stride_bytes ? op->residual_row_stride_bytes : y_rb;
-                size_t res_sp = 0u;
-                if (!moe_span2d(op->n_tokens, res_rs, 1u, 0u, y_rb, &res_sp)) return scope.end(FTQ_ERROR_BAD_SHAPE);
                 st = check_mtl_ftq_buf(op->residual, mut_c->device, res_sp, 4u);
                 if (st != FTQ_OK) return scope.end(st);
             }
@@ -1404,6 +1450,16 @@ static ftq_status metal_op_check_cb(const void *ctx_impl, const ftq_op_check_arg
                                                               (uint32_t)sizeof(ftq_decode_op), 4096u);
             if (st != FTQ_OK) return st;
             const uint32_t expected_tr = w->is_row_tile ? w->fmt.rows : (w->pr / 16u);
+            if (op->domain > FTQ_DOMAIN_STORED) {
+                out_req->supported = 0u;
+                out_req->reject_reason = FTQ_ERROR_INVALID_ARG;
+                return FTQ_OK;
+            }
+            if ((op->flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) {
+                out_req->supported = 0u;
+                out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
+                return FTQ_OK;
+            }
             if ((op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16 && op->dst_dtype != FTQ_DTYPE_I8) ||
                 (op->dst_dtype == FTQ_DTYPE_I8 && (op->domain != FTQ_DOMAIN_STORED || w->is_row_tile)) ||
                 op->tile_row_begin != 0u || (op->tile_row_end != 0u && op->tile_row_end != expected_tr)) {
@@ -1425,6 +1481,11 @@ static ftq_status metal_op_check_cb(const void *ctx_impl, const ftq_op_check_arg
             if (op->dtype != FTQ_DTYPE_F32 && op->dtype != FTQ_DTYPE_F16) {
                 out_req->supported = 0u;
                 out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
+                return FTQ_OK;
+            }
+            if (op->padded_width == 0u || (op->padded_width % FTQ_FWHT_BLOCK) != 0u) {
+                out_req->supported = 0u;
+                out_req->reject_reason = FTQ_ERROR_INVALID_ARG;
                 return FTQ_OK;
             }
             out_req->supported = 1u;

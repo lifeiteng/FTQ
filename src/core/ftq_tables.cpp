@@ -946,6 +946,10 @@ FTQ_API ftq_status ftq_inspect_span(
         if (out_hdrs64) std::memcpy(out_hdrs64 + (size_t)i * 64u, hdr, 64u);
 
         const uint64_t step = (fixed_stride_bytes != 0u) ? fixed_stride_bytes : lay.blob_bytes;
+        if (fixed_stride_bytes != 0u && step > rem) {
+            clear_outputs_on_err();
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
+        }
         if (!ftq_internal::safe_add_u64(cur_rel, step, &cur_rel)) {
             clear_outputs_on_err();
             return FTQ_ERROR_BAD_SHAPE;

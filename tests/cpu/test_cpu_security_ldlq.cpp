@@ -470,6 +470,124 @@ int ftq_test_cpu_security_ldlq(void) {
                 CHECK(ftq_moe_table_create(cctx, &td, &mtbl) == FTQ_OK && mtbl != nullptr,
                       "static cpu moe table honors nonzero pd.offset");
 
+                /* Regression: embedded ftq_moe_class_desc must reject non-exact struct_size */
+                const uint8_t *blob_ptr = off_buf.data() + pad_off;
+                {
+                    uint8_t cls_buf[sizeof(ftq_moe_part_desc) + 64u]{};
+                    auto *bad_pd = reinterpret_cast<ftq_moe_part_desc *>(cls_buf);
+                    ftq_moe_part_desc_init(bad_pd);
+                    bad_pd->base = ftq_buf_ptr(off_buf.data(), off_buf.size());
+                    bad_pd->offset = pad_off;
+                    bad_pd->cls.struct_size = (uint32_t)(sizeof(ftq_moe_class_desc) + 16u);
+                    ftq_moe_table_desc bad_td{};
+                    ftq_moe_table_desc_init(&bad_td);
+                    bad_td.n_slots = 1u;
+                    bad_td.n_parts = 1u;
+                    bad_td.parts = bad_pd;
+                    ftq_moe_table *bad_tbl = nullptr;
+                    CHECK(ftq_moe_table_create(cctx, &bad_td, &bad_tbl) == FTQ_ERROR_ABI_MISMATCH && bad_tbl == nullptr,
+                          "embedded ftq_moe_class_desc rejects non-exact struct_size");
+                }
+
+                /* Regression: ftq_op_check validates nested epilogue->w_gate & gate_proj ownership */
+                {
+                    ftq_ctx *other_ctx = nullptr;
+                    CHECK(ftq_ctx_create_cpu(nullptr, &other_ctx) == FTQ_OK && other_ctx != nullptr, "other cpu ctx");
+                    ftq_weight *w_main = nullptr, *w_other = nullptr;
+                    CHECK(ftq_weight_bind_blob(cctx, ftq_buf_ptr(blob_ptr, blob_sz), nullptr, 1u,
+                                               FTQ_BIND_DEFAULT, &w_main) == FTQ_OK, "bind main w");
+                    CHECK(ftq_weight_bind_blob(other_ctx, ftq_buf_ptr(blob_ptr, blob_sz), nullptr, 1u,
+                                               FTQ_BIND_DEFAULT, &w_other) == FTQ_OK, "bind other w");
+                    ftq_epilogue bad_epi{};
+                    ftq_epilogue_init(&bad_epi);
+                    bad_epi.glu_op = FTQ_GLU_SWIGLU;
+                    bad_epi.w_gate = w_other;
+                    ftq_linear_op bad_lop{};
+                    ftq_linear_op_init(&bad_lop);
+                    bad_lop.batch = 1u;
+                    bad_lop.epilogue = &bad_epi;
+                    ftq_op_check_arg chk{};
+                    ftq_op_check_arg_init(&chk, FTQ_OP_LINEAR);
+                    chk.weight = w_main;
+                    chk.op_desc = &bad_lop;
+                    ftq_op_requirements oreq{};
+                    ftq_op_requirements_init(&oreq);
+                    CHECK(ftq_op_check(cctx, &chk, &oreq) == FTQ_OK &&
+                          oreq.supported == 0u && oreq.reject_reason == FTQ_ERROR_INVALID_ARG,
+                          "ftq_op_check rejects cross-context epilogue->w_gate");
+                    ftq_weight_destroy(w_other);
+                    ftq_weight_destroy(w_main);
+                    ftq_ctx_destroy(other_ctx);
+                }
+
+                /* Regression: ftq_inspect_span rejects fixed stride stepping past reader->byte_len */
+                {
+                    ftq_reader rd{};
+                    ftq_reader_init_mem(&rd, blob_ptr, blob_sz);
+                    ftq_span_info si{};
+                    ftq_span_info_init(&si);
+                    CHECK(ftq_inspect_span(&rd, 0u, 1u, 16u, 32u, blob_sz + 64u,
+                                           FTQ_INSPECT_DEFAULT, &si, nullptr, 0u, nullptr, 0u) == FTQ_ERROR_BUFFER_TOO_SMALL,
+                          "ftq_inspect_span rejects fixed_stride exceeding reader->byte_len");
+                }
+
+                /* Regression: dynamic CPU MoE slot ABI failure quarantines previously valid slot */
+                {
+                    std::vector<uint8_t> dyn_buf((size_t)blob_sz, 0u);
+                    std::memcpy(dyn_buf.data(), blob_ptr, (size_t)blob_sz);
+                    ftq_moe_class_desc dcls{};
+                    CHECK(ftq_moe_class_desc_from_header(blob_ptr, &dcls) == FTQ_OK, "dyn cls");
+                    ftq_moe_part_desc dparts[2]{};
+                    ftq_moe_part_desc_init(&dparts[0]);
+                    ftq_moe_part_desc_init(&dparts[1]);
+                    dparts[0].cls = dcls;
+                    dparts[1].cls = dcls;
+                    ftq_buf chunk = ftq_buf_ptr(dyn_buf.data(), dyn_buf.size());
+                    ftq_moe_table_desc dtd{};
+                    ftq_moe_table_desc_init(&dtd);
+                    dtd.mode = FTQ_MOE_TABLE_DYNAMIC;
+                    dtd.n_slots = 1u;
+                    dtd.n_parts = 2u;
+                    dtd.n_chunks = 1u;
+                    dtd.parts = dparts;
+                    dtd.chunks = &chunk;
+                    ftq_moe_table *dtbl = nullptr;
+                    CHECK(ftq_moe_table_create(cctx, &dtd, &dtbl) == FTQ_OK && dtbl != nullptr, "dyn cpu create");
+
+                    ftq_slot_part_span sps[2]{};
+                    ftq_slot_part_span_init(&sps[0]);
+                    ftq_slot_part_span_init(&sps[1]);
+                    sps[0].max_blob_bytes = blob_sz;
+                    sps[1].max_blob_bytes = blob_sz;
+                    ftq_slot_update_report rep{};
+                    ftq_slot_update_report_init(&rep);
+                    CHECK(ftq_moe_table_update_slot(dtbl, 0u, 1u, sps, 2u, &rep) == FTQ_OK && rep.slot_quarantined == 0u,
+                          "dyn cpu valid slot update");
+
+                    /* Now fail part 1 with bad struct_size and confirm slot 0 is quarantined */
+                    sps[1].struct_size = 4u;
+                    ftq_slot_update_report_init(&rep);
+                    CHECK(ftq_moe_table_update_slot(dtbl, 0u, 2u, sps, 2u, &rep) == FTQ_ERROR_ABI_MISMATCH &&
+                          rep.slot_quarantined == 1u && rep.failed_part_index == 1u &&
+                          rep.part_status[0] == FTQ_OK && rep.part_status[1] == FTQ_ERROR_ABI_MISMATCH,
+                          "dyn cpu slot update ABI failure triggers quarantine & report");
+
+                    std::vector<float> hx1(32u, 1.0f), hy1(16u, 0.0f);
+                    int32_t id0 = 0;
+                    ftq_moe_routed_op dmop{};
+                    ftq_moe_routed_op_init(&dmop);
+                    dmop.n_tokens = 1u;
+                    dmop.top_k = 1u;
+                    dmop.n_x_slots = 1u;
+                    dmop.ids = ftq_buf_ptr(&id0, sizeof(id0));
+                    dmop.x = ftq_buf_ptr(hx1.data(), hx1.size() * sizeof(float));
+                    dmop.y = ftq_buf_ptr(hy1.data(), hy1.size() * sizeof(float));
+                    ftq_cmd dcmd = ftq_cmd_cpu(nullptr, nullptr, 1u, ftq_buf_null());
+                    CHECK(ftq_moe_routed(cctx, &dcmd, ftq_proj(dtbl, 0u), &dmop) == FTQ_ERROR_INVALID_ARG,
+                          "quarantined slot rejects subsequent routed call");
+                    ftq_moe_table_destroy(dtbl);
+                }
+
                 std::vector<float> hx(2u * 32u, 0.0f);
                 for (uint32_t c = 0u; c < 32u; ++c) {
                     hx[c] = 1.0f;

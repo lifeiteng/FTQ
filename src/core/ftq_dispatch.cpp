@@ -246,11 +246,6 @@ FTQ_API ftq_status ftq_moe_table_update_slot(ftq_moe_table *tbl, uint32_t slot, 
     if (!parts || n_parts == 0u || n_parts != tbl->info.n_parts || slot >= tbl->info.n_slots) {
         return FTQ_ERROR_INVALID_ARG;
     }
-    for (uint32_t p = 0u; p < n_parts; ++p) {
-        ftq_status st = ftq_internal::validate_ext_struct(&parts[p], parts[p].struct_size,
-                                                          (uint32_t)sizeof(ftq_slot_part_span), 4096u);
-        if (st != FTQ_OK) return st;
-    }
     return tbl->owner_ctx->vtbl->moe_table_update_slot(
         tbl->owner_ctx->impl, tbl->impl, slot, generation, parts, n_parts, out_report, &tbl->info);
 }
@@ -322,6 +317,47 @@ FTQ_API ftq_status ftq_op_check(const ftq_ctx *ctx, const ftq_op_check_arg *arg,
         out_req->supported = 0u;
         out_req->reject_reason = FTQ_ERROR_INVALID_ARG;
         return FTQ_OK;
+    }
+    auto reject_req = [&](ftq_status reason) -> ftq_status {
+        ftq_op_requirements_init(out_req);
+        out_req->supported = 0u;
+        out_req->reject_reason = reason;
+        return FTQ_OK;
+    };
+    if (arg->op_desc != nullptr) {
+        if (arg->op_kind == FTQ_OP_LINEAR) {
+            const auto *op = static_cast<const ftq_linear_op *>(arg->op_desc);
+            st = ftq_internal::validate_ext_struct(op, op->struct_size, (uint32_t)sizeof(ftq_linear_op), 4096u);
+            if (st != FTQ_OK) return st;
+            if (op->epilogue != nullptr) {
+                st = ftq_internal::validate_ext_struct(op->epilogue, op->epilogue->struct_size,
+                                                       (uint32_t)sizeof(ftq_epilogue), 4096u);
+                if (st != FTQ_OK) return reject_req(st);
+                if (op->epilogue->w_gate != nullptr && !valid_weight(op->epilogue->w_gate, ctx)) {
+                    return reject_req(FTQ_ERROR_INVALID_ARG);
+                }
+            }
+        } else if (arg->op_kind == FTQ_OP_MOE_ROUTED) {
+            const auto *op = static_cast<const ftq_moe_routed_op *>(arg->op_desc);
+            st = ftq_internal::validate_ext_struct(op, op->struct_size, (uint32_t)sizeof(ftq_moe_routed_op), 4096u);
+            if (st != FTQ_OK) return st;
+            if (op->epilogue != nullptr) {
+                st = ftq_internal::validate_ext_struct(op->epilogue, op->epilogue->struct_size,
+                                                       (uint32_t)sizeof(ftq_epilogue), 4096u);
+                if (st != FTQ_OK) return reject_req(st);
+                if (op->epilogue->gate_proj.table != nullptr && !valid_moe_proj(op->epilogue->gate_proj, ctx)) {
+                    return reject_req(FTQ_ERROR_INVALID_ARG);
+                }
+            }
+        } else if (arg->op_kind == FTQ_OP_QUANTIZE_ACT) {
+            const auto *op = static_cast<const ftq_quantize_act_op *>(arg->op_desc);
+            st = ftq_internal::validate_ext_struct(op, op->struct_size,
+                                                   (uint32_t)sizeof(ftq_quantize_act_op), 4096u);
+            if (st != FTQ_OK) return st;
+            if (op->w_rot_ref != nullptr && !valid_weight(op->w_rot_ref, ctx)) {
+                return reject_req(FTQ_ERROR_INVALID_ARG);
+            }
+        }
     }
     return ctx->vtbl->op_check(ctx->impl, arg, out_req);
 }

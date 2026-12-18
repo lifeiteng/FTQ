@@ -1763,6 +1763,8 @@ class Weight:
         self._ctx = ctx
         self._ptr = raw_ptr
         self._owner_refs = owner_refs
+        if ctx is not None and hasattr(ctx, "_weights"):
+            ctx._weights.add(self)
 
     @property
     def raw(self) -> ctypes.c_void_p:
@@ -1780,6 +1782,9 @@ class Weight:
             _lib().ftq_weight_destroy(self._ptr)
             self._ptr = ctypes.c_void_p()
             self._owner_refs = ()
+        ctx = getattr(self, "_ctx", None)
+        if ctx is not None and hasattr(ctx, "_weights"):
+            ctx._weights.discard(self)
 
     def __del__(self) -> None:
         self.close()
@@ -1800,6 +1805,7 @@ class Context:
         _check(_lib().ftq_ctx_create_cpu(ctypes.byref(cfg), ctypes.byref(ptr)))
         self._ptr = ptr
         self._n_threads = max(1, int(n_threads)) if int(n_threads) > 0 else 1
+        self._weights: "weakref.WeakSet[Weight]" = weakref.WeakSet()
 
     @property
     def raw(self) -> ctypes.c_void_p:
@@ -2006,6 +2012,8 @@ class Context:
 
     def close(self) -> None:
         if getattr(self, "_ptr", None):
+            for w in list(getattr(self, "_weights", ())):
+                w.close()
             _lib().ftq_ctx_destroy(self._ptr)
             self._ptr = ctypes.c_void_p()
 

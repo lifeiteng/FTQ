@@ -392,6 +392,9 @@ int ftq_test_cpu_v1_wire(void) {
     mrop.probs = ftq_buf_ptr(m_probs, sizeof(m_probs));
     mrop.status = ftq_buf_ptr(&m_status, sizeof(m_status));
     mrop.epilogue = &mepi;
+    CHECK(ftq_moe_routed(ctx, nullptr, ftq_proj(mtbl, 1u), &mrop) == FTQ_ERROR_UNSUPPORTED,
+          "weighted reduce rejects FTQ_MOE_SKIP_MISSING");
+    mrop.flags = FTQ_MOE_MISSING_IS_ERROR;
     CHECK(ftq_moe_routed(ctx, nullptr, ftq_proj(mtbl, 1u), &mrop) == FTQ_OK, "moe_routed dynamic slot");
     CHECK((m_status & FTQ_MOE_STATUS_MISSING_SLOT) != 0u, "missing slot bit set");
 
@@ -401,7 +404,11 @@ int ftq_test_cpu_v1_wire(void) {
     ftq_slot_update_report_init(&rep);
     CHECK(ftq_moe_table_update_slot(mtbl, 1u, 11u, sps, 3u, &rep) != FTQ_OK, "corrupt part fails");
     CHECK(rep.failed_part_index == 1u && rep.slot_quarantined == 1u, "quarantine report fields");
+    std::vector<float> m_slots_out(2u * 128u, 0.0f);
+    mrop.output_mode = FTQ_MOE_OUT_SLOTS;
     mrop.flags = FTQ_MOE_DEFAULT;
+    mrop.probs = ftq_buf_null();
+    mrop.y = ftq_buf_ptr(m_slots_out.data(), m_slots_out.size() * sizeof(float));
     CHECK(ftq_moe_routed(ctx, nullptr, ftq_proj(mtbl, 1u), &mrop) == FTQ_ERROR_INVALID_ARG, "quarantined slot fails strictly");
 
     CHECK(ftq_moe_table_evict_slot(mtbl, 1u, 12u, &rep) == FTQ_OK, "evict slot");

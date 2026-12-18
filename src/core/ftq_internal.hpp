@@ -731,14 +731,35 @@ static inline ftq_status resolve_cpu_buf(const ftq_buf &b, uint64_t min_bytes, v
     if (b.size == 0u) return FTQ_ERROR_INVALID_ARG;
     if (b.size != FTQ_BUF_UNSIZED && b.size < min_bytes) return FTQ_ERROR_BUFFER_TOO_SMALL;
     uintptr_t base = (uintptr_t)b.handle;
-    if (b.offset > (uint64_t)(UINTPTR_MAX - base)) return FTQ_ERROR_INVALID_ARG;
-    *out_ptr = reinterpret_cast<void *>(base + (uintptr_t)b.offset);
+    if (b.offset > (uint64_t)(UINTPTR_MAX - base)) return FTQ_ERROR_BAD_SHAPE;
+    uintptr_t addr = base + (uintptr_t)b.offset;
+    if (min_bytes > (uint64_t)(UINTPTR_MAX - addr)) return FTQ_ERROR_BAD_SHAPE;
+    *out_ptr = reinterpret_cast<void *>(addr);
     return FTQ_OK;
 }
 
 static inline ftq_status resolve_cpu_buf_const(const ftq_buf &b, uint64_t min_bytes, const void **out_ptr) {
     void *p = nullptr;
     ftq_status st = resolve_cpu_buf(b, min_bytes, &p);
+    if (st == FTQ_OK && out_ptr) *out_ptr = p;
+    return st;
+}
+
+static inline ftq_status resolve_cpu_buf_aligned(const ftq_buf &b, uint64_t min_bytes, size_t align_bytes,
+                                                 void **out_ptr) {
+    ftq_status st = resolve_cpu_buf(b, min_bytes, out_ptr);
+    if (st != FTQ_OK || !*out_ptr) return st;
+    if (align_bytes > 1u && ((reinterpret_cast<uintptr_t>(*out_ptr) & (align_bytes - 1u)) != 0u)) {
+        *out_ptr = nullptr;
+        return FTQ_ERROR_BAD_ALIGNMENT;
+    }
+    return FTQ_OK;
+}
+
+static inline ftq_status resolve_cpu_buf_const_aligned(const ftq_buf &b, uint64_t min_bytes, size_t align_bytes,
+                                                       const void **out_ptr) {
+    void *p = nullptr;
+    ftq_status st = resolve_cpu_buf_aligned(b, min_bytes, align_bytes, &p);
     if (st == FTQ_OK && out_ptr) *out_ptr = p;
     return st;
 }

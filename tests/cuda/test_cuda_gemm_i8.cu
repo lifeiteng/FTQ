@@ -1016,10 +1016,10 @@ int ftq_test_cuda_gemm_i8(void) {
             CCHECK(bind_host_tensor(ctx, &tv2, &w2) == FTQ_OK, "bind w2 3f");
 
             const uint32_t B = 2u;
-            const uint64_t x_stride = 64u;
+            const uint64_t x_stride = 192u;
             std::vector<int8_t> hqx(size_t(B) * size_t(x_stride), 0);
             for (uint32_t b = 0; b < B; ++b) {
-                for (uint32_t c = 0; c < 32u; ++c) hqx[size_t(b) * size_t(x_stride) + c] = int8_t((b + 1u) * 3u);
+                for (uint32_t c = 0; c < 128u; ++c) hqx[size_t(b) * size_t(x_stride) + c] = int8_t((b + 1u) * 3u);
             }
             std::vector<float> hxs(B, 0.1f);
             int8_t *dqx = nullptr; float *dxs = nullptr, *dy_fb = nullptr, *dy_ex = nullptr;

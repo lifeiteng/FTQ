@@ -1607,6 +1607,7 @@ int ftq_test_vulkan_core(void) {
         CHECK(ftq_vulkan_decode_f32(vctx, vt, gpu_dec.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk dec");
         double max_diff = 0.0, norm = 0.0;
         for (size_t i = 0; i < cpu_dec.size(); ++i) {
+            CHECK(std::isfinite(gpu_dec[i]), "Vulkan unrotated decode_f32 output is finite");
             max_diff = std::max(max_diff, std::fabs((double)cpu_dec[i] - (double)gpu_dec[i]));
             norm = std::max(norm, std::fabs((double)cpu_dec[i]));
         }
@@ -1988,6 +1989,7 @@ int ftq_test_vulkan_core(void) {
             const auto *gpu_dec = reinterpret_cast<const float *>(static_cast<const uint8_t *>(dst_buf.mapped) + 32);
             double md = 0.0, nm = 0.0;
             for (size_t i = 0; i < cpu_dec.size(); ++i) {
+                CHECK(std::isfinite(gpu_dec[i]), "Vulkan from_blob_buffer decode_f32 output is finite");
                 md = std::max(md, std::fabs(double(cpu_dec[i]) - double(gpu_dec[i])));
                 nm = std::max(nm, std::fabs(double(cpu_dec[i])));
             }

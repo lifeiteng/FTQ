@@ -466,12 +466,8 @@ static ftq_status build_dynamic_moe_part(
     if (!out_table) return FTQ_ERROR_INVALID_ARG;
     *out_table = nullptr;
     if (!c || !weight_class || max_slots == 0u || !mtl_buf) return FTQ_ERROR_INVALID_ARG;
-    if (weight_class->struct_size < sizeof(ftq_moe_class_desc) || weight_class->struct_size > 4096u) {
+    if (weight_class->struct_size != sizeof(ftq_moe_class_desc)) {
         return FTQ_ERROR_ABI_MISMATCH;
-    }
-    const uint8_t *raw_cls = reinterpret_cast<const uint8_t *>(weight_class);
-    for (uint32_t i = sizeof(ftq_moe_class_desc); i < weight_class->struct_size; ++i) {
-        if (raw_cls[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     if (weight_class->reserved[0] != 0u || weight_class->reserved[1] != 0u) return FTQ_ERROR_UNSUPPORTED;
     if (weight_class->rows == 0u || weight_class->cols == 0u) return FTQ_ERROR_BAD_SHAPE;
@@ -800,6 +796,8 @@ ftq_status metal_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc 
         for (uint32_t p = 0u; p < desc->n_parts; ++p) {
             const ftq_moe_part_desc &pd = desc->parts[p];
             if (pd.base.handle != 0u || pd.offset != 0u || pd.stride_bytes != 0u) return FTQ_ERROR_INVALID_ARG;
+            if (pd.cls.struct_size != (uint32_t)sizeof(ftq_moe_class_desc)) return FTQ_ERROR_ABI_MISMATCH;
+            if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u) return FTQ_ERROR_UNSUPPORTED;
             ftq_status st = build_dynamic_moe_part(c, &pd.cls, desc->n_slots, (__bridge void *)buf0,
                                                    &bundle->parts[p]);
             if (st != FTQ_OK) return st;
@@ -817,7 +815,12 @@ ftq_status metal_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc 
             const uint8_t *hdrs = desc->host_headers64
                                       ? (desc->host_headers64 + (size_t(p) * size_t(desc->n_slots)) * 64u)
                                       : nullptr;
-            const ftq_moe_class_desc *exp_cls = (pd.cls.rows != 0u) ? &pd.cls : nullptr;
+            const ftq_moe_class_desc *exp_cls = nullptr;
+            if (pd.cls.rows != 0u) {
+                if (pd.cls.struct_size != (uint32_t)sizeof(ftq_moe_class_desc)) return FTQ_ERROR_ABI_MISMATCH;
+                if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u) return FTQ_ERROR_UNSUPPORTED;
+                exp_cls = &pd.cls;
+            }
             ftq_status st = build_static_moe_part(c, desc->n_slots, hdrs, (__bridge void *)bpart,
                                                   size_t(eff_off), logical_bound, pd.stride_bytes, exp_cls,
                                                   &bundle->parts[p]);
@@ -847,8 +850,11 @@ ftq_status metal_moe_table_update_slot_impl(void *ctx_impl, void *tbl_impl, uint
     uint32_t first_fail_part = UINT32_MAX;
 
     for (uint32_t p = 0u; p < n_parts; ++p) {
-        ftq_status ps = FTQ_OK;
-        if (parts[p].chunk_index >= b->dyn_chunks.size()) {
+        ftq_status ps = ftq_internal::validate_ext_struct(
+            &parts[p], parts[p].struct_size, (uint32_t)sizeof(ftq_slot_part_span), 4096u);
+        if (ps != FTQ_OK) {
+            /* Record per-part ABI failure and trigger slot quarantine below */
+        } else if (parts[p].chunk_index >= b->dyn_chunks.size()) {
             ps = FTQ_ERROR_INVALID_ARG;
         } else {
             ps = validate_dynamic_part_slot(b->parts[p].get(), slot, b->dyn_chunks[parts[p].chunk_index],

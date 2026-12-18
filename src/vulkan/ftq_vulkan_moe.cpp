@@ -865,11 +865,13 @@ ftq_status vulkan_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc
             return FTQ_ERROR_BUFFER_TOO_SMALL;
         }
         if (pd.cls.struct_size != 0u) {
-            st = ftq_internal::validate_ext_struct(
-                &pd.cls, pd.cls.struct_size, static_cast<uint32_t>(sizeof(ftq_moe_class_desc)), 4096u);
-            if (st != FTQ_OK) {
+            if (pd.cls.struct_size != static_cast<uint32_t>(sizeof(ftq_moe_class_desc))) {
                 cleanup_parts();
-                return st;
+                return FTQ_ERROR_ABI_MISMATCH;
+            }
+            if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u) {
+                cleanup_parts();
+                return FTQ_ERROR_UNSUPPORTED;
             }
         }
         uint64_t abs_off = 0ull;

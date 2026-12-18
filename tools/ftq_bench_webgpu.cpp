@@ -316,6 +316,42 @@ bool bind_host_weight(ftq_ctx *ctx, const ftq_tensor *t, ftq_weight **out_wt) {
     return ftq_weight_bind(ctx, &bd, out_wt) == FTQ_OK;
 }
 
+struct WgpuBufGuard {
+    WGPUBuffer buf = nullptr;
+    WgpuBufGuard() = default;
+    explicit WgpuBufGuard(WGPUBuffer b) : buf(b) {}
+    WgpuBufGuard(const WgpuBufGuard &) = delete;
+    WgpuBufGuard &operator=(const WgpuBufGuard &) = delete;
+    ~WgpuBufGuard() {
+        if (buf) wgpuBufferRelease(buf);
+    }
+};
+
+struct WgpuEncGuard {
+    WGPUCommandEncoder enc = nullptr;
+    explicit WgpuEncGuard(WGPUCommandEncoder e) : enc(e) {}
+    WgpuEncGuard(const WgpuEncGuard &) = delete;
+    WgpuEncGuard &operator=(const WgpuEncGuard &) = delete;
+    ~WgpuEncGuard() {
+        if (enc) wgpuCommandEncoderRelease(enc);
+    }
+    WGPUCommandEncoder release() {
+        WGPUCommandEncoder e = enc;
+        enc = nullptr;
+        return e;
+    }
+};
+
+struct FtqWeightGuard {
+    ftq_weight *w = nullptr;
+    explicit FtqWeightGuard(ftq_weight *wt) : w(wt) {}
+    FtqWeightGuard(const FtqWeightGuard &) = delete;
+    FtqWeightGuard &operator=(const FtqWeightGuard &) = delete;
+    ~FtqWeightGuard() {
+        if (w) ftq_weight_destroy(w);
+    }
+};
+
 bool ensure_wgpu_scratch(
     const ftq_ctx *ctx, WGPUDevice dev, uint32_t op_kind,
     const ftq_weight *wt, const void *op_desc,
@@ -366,6 +402,7 @@ int run_gemv_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
 
     WGPUBuffer scratch_buf = nullptr;
     uint64_t scratch_bytes = 0u;
+    WgpuBufGuard scratch_guard;
 
     for (const auto &cs : cases) {
         auto synth = ftq_bench::make_synth_ftq_tensor(
@@ -374,9 +411,9 @@ int run_gemv_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
         ftq_weight *wt = nullptr;
         if (!bind_host_weight(ctx, &synth.view, &wt)) {
             std::fprintf(stderr, "ftq_weight_bind failed\n");
-            if (scratch_buf) wgpuBufferRelease(scratch_buf);
             return 1;
         }
+        FtqWeightGuard wt_guard(wt);
         const uint64_t bytes_moved =
             uint64_t(synth.payload.size()) + uint64_t(synth.scales_f16.size()) * 2u +
             uint64_t(synth.signs_in.size()) + uint64_t(synth.signs_out.size()) +
@@ -393,8 +430,10 @@ int run_gemv_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
             const uint64_t y_bytes = uint64_t(cs.rows) * sizeof(float);
             WGPUBuffer bx = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                                           x_bytes, x.data());
+            WgpuBufGuard bx_guard(bx);
             WGPUBuffer by = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc,
                                           y_bytes, nullptr);
+            WgpuBufGuard by_guard(by);
             ftq_linear_op op{};
             ftq_linear_op_init(&op);
             op.batch = 1u;
@@ -403,7 +442,10 @@ int run_gemv_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
             op.prec_flags = FTQ_PREC_F32;
             op.x = ftq_buf_wgpu(bx, 0u, x_bytes);
             op.y = ftq_buf_wgpu(by, 0u, y_bytes);
-            if (!ensure_wgpu_scratch(ctx, dev, FTQ_OP_LINEAR, wt, &op, scratch_buf, scratch_bytes)) return 1;
+            scratch_guard.buf = nullptr;
+            const bool sc_ok = ensure_wgpu_scratch(ctx, dev, FTQ_OP_LINEAR, wt, &op, scratch_buf, scratch_bytes);
+            scratch_guard.buf = scratch_buf;
+            if (!sc_ok) return 1;
             const ftq_buf scratch = scratch_buf ? ftq_buf_wgpu(scratch_buf, 0u, scratch_bytes) : ftq_buf_null();
 
             double w_us = 0.0, wall_us = 0.0;
@@ -418,18 +460,16 @@ int run_gemv_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
             std::vector<float> y_wgpu(cs.rows);
             // Single clean run to check exact output
             {
-                WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, nullptr);
-                ftq_cmd cmd = ftq_cmd_webgpu(enc, scratch);
+                WgpuEncGuard enc_guard(wgpuDeviceCreateCommandEncoder(dev, nullptr));
+                ftq_cmd cmd = ftq_cmd_webgpu(enc_guard.enc, scratch);
                 if (ftq_linear(ctx, &cmd, wt, &op) != FTQ_OK) return 1;
-                WGPUCommandBuffer cmd_buf = wgpuCommandEncoderFinish(enc, nullptr);
-                wgpuCommandEncoderRelease(enc);
+                WGPUCommandBuffer cmd_buf = wgpuCommandEncoderFinish(enc_guard.enc, nullptr);
+                wgpuCommandEncoderRelease(enc_guard.release());
                 wgpuQueueSubmit(queue, 1u, &cmd_buf);
                 wgpuCommandBufferRelease(cmd_buf);
                 if (!wait_queue_done(dev, queue)) return 1;
                 if (!read_wgpu_buf(dev, queue, by, y_bytes, y_wgpu.data())) return 1;
             }
-            wgpuBufferRelease(bx);
-            wgpuBufferRelease(by);
 
             double err = 0.0;
             ftq_bench_wgpu::NativeStats ns{};
@@ -473,8 +513,10 @@ int run_gemv_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
             const uint64_t y_bytes = uint64_t(cs.rows) * sizeof(uint16_t);
             WGPUBuffer bx = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                                           x_bytes, x16.data());
+            WgpuBufGuard bx_guard(bx);
             WGPUBuffer by = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc,
                                           y_bytes, nullptr);
+            WgpuBufGuard by_guard(by);
             ftq_linear_op op{};
             ftq_linear_op_init(&op);
             op.batch = 1u;
@@ -483,7 +525,10 @@ int run_gemv_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
             op.prec_flags = FTQ_PREC_F32;
             op.x = ftq_buf_wgpu(bx, 0u, x_bytes);
             op.y = ftq_buf_wgpu(by, 0u, y_bytes);
-            if (!ensure_wgpu_scratch(ctx, dev, FTQ_OP_LINEAR, wt, &op, scratch_buf, scratch_bytes)) return 1;
+            scratch_guard.buf = nullptr;
+            const bool sc_ok = ensure_wgpu_scratch(ctx, dev, FTQ_OP_LINEAR, wt, &op, scratch_buf, scratch_bytes);
+            scratch_guard.buf = scratch_buf;
+            if (!sc_ok) return 1;
             const ftq_buf scratch = scratch_buf ? ftq_buf_wgpu(scratch_buf, 0u, scratch_bytes) : ftq_buf_null();
 
             double w_us = 0.0, wall_us = 0.0;
@@ -497,18 +542,16 @@ int run_gemv_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
             }
             std::vector<uint16_t> y16_wgpu(cs.rows);
             {
-                WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, nullptr);
-                ftq_cmd cmd = ftq_cmd_webgpu(enc, scratch);
+                WgpuEncGuard enc_guard(wgpuDeviceCreateCommandEncoder(dev, nullptr));
+                ftq_cmd cmd = ftq_cmd_webgpu(enc_guard.enc, scratch);
                 if (ftq_linear(ctx, &cmd, wt, &op) != FTQ_OK) return 1;
-                WGPUCommandBuffer cmd_buf = wgpuCommandEncoderFinish(enc, nullptr);
-                wgpuCommandEncoderRelease(enc);
+                WGPUCommandBuffer cmd_buf = wgpuCommandEncoderFinish(enc_guard.enc, nullptr);
+                wgpuCommandEncoderRelease(enc_guard.release());
                 wgpuQueueSubmit(queue, 1u, &cmd_buf);
                 wgpuCommandBufferRelease(cmd_buf);
                 if (!wait_queue_done(dev, queue)) return 1;
                 if (!read_wgpu_buf(dev, queue, by, y_bytes, y16_wgpu.data())) return 1;
             }
-            wgpuBufferRelease(bx);
-            wgpuBufferRelease(by);
 
             double err = 0.0;
             ftq_bench_wgpu::NativeStats ns{};
@@ -544,10 +587,7 @@ int run_gemv_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
                         w_us, wall_us, ftq_bench::effective_gbps(bytes_moved_f16, w_us),
                         ns.supported ? ns.gpu_us : 0.0, pct, err);
         }
-
-        ftq_weight_destroy(wt);
     }
-    if (scratch_buf) wgpuBufferRelease(scratch_buf);
     return 0;
 }
 
@@ -563,8 +603,10 @@ int run_gemm_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
     const uint64_t y_all_bytes = uint64_t(max_m) * R * sizeof(float);
     WGPUBuffer bx = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                                   x_all_bytes, x_all.data());
+    WgpuBufGuard bx_guard(bx);
     WGPUBuffer by = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc,
                                   y_all_bytes, nullptr);
+    WgpuBufGuard by_guard(by);
 
     std::printf("\n================================================================================\n");
     std::printf("[WebGPU M>1 Prefill GEMM] device=\"%s\" shape=%ux%u warmup=%u iters=%u\n",
@@ -575,15 +617,16 @@ int run_gemm_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
 
     WGPUBuffer scratch_buf = nullptr;
     uint64_t scratch_bytes = 0u;
+    WgpuBufGuard scratch_guard;
 
     for (uint32_t fl : {uint32_t(0u), uint32_t(FTQ_FLAG_ROT_BOTH_128)}) {
         for (uint32_t q3 : {16u, 32u}) {
             auto synth = ftq_bench::make_synth_ftq_tensor(R, C, uint16_t(q3), fl, 0x40000ULL + q3, 0x50000ULL, 0x60000ULL);
             ftq_weight *wt = nullptr;
             if (!bind_host_weight(ctx, &synth.view, &wt)) {
-                if (scratch_buf) wgpuBufferRelease(scratch_buf);
                 return 1;
             }
+            FtqWeightGuard wt_guard(wt);
 
             for (uint32_t pflag : {uint32_t(FTQ_PREC_F32), uint32_t(FTQ_PREC_ALLOW_FP16)}) {
                 const char *mname = (pflag == FTQ_PREC_F32) ? "f32" : "fp16";
@@ -597,7 +640,10 @@ int run_gemm_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
                     op.prec_flags = pflag;
                     op.x = ftq_buf_wgpu(bx, 0u, x_all_bytes);
                     op.y = ftq_buf_wgpu(by, 0u, y_all_bytes);
-                    if (!ensure_wgpu_scratch(ctx, dev, FTQ_OP_LINEAR, wt, &op, scratch_buf, scratch_bytes)) return 1;
+                    scratch_guard.buf = nullptr;
+                    const bool sc_ok = ensure_wgpu_scratch(ctx, dev, FTQ_OP_LINEAR, wt, &op, scratch_buf, scratch_bytes);
+                    scratch_guard.buf = scratch_buf;
+                    if (!sc_ok) return 1;
                     const ftq_buf scratch = scratch_buf ? ftq_buf_wgpu(scratch_buf, 0u, scratch_bytes) : ftq_buf_null();
 
                     double w_us = 0.0, wall_us = 0.0;
@@ -652,12 +698,8 @@ int run_gemm_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
                                 err >= 0.0 ? err : 0.0);
                 }
             }
-            ftq_weight_destroy(wt);
         }
     }
-    if (scratch_buf) wgpuBufferRelease(scratch_buf);
-    wgpuBufferRelease(bx);
-    wgpuBufferRelease(by);
     return 0;
 }
 
@@ -672,8 +714,10 @@ int run_fwht_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
     const uint64_t data_bytes = uint64_t(data.size()) * sizeof(float);
     WGPUBuffer bd = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst,
                                   data_bytes, data.data());
+    WgpuBufGuard bd_guard(bd);
     WGPUBuffer bs = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                                   signs.size(), signs.data());
+    WgpuBufGuard bs_guard(bs);
 
     ftq_fwht128_op op{};
     ftq_fwht128_op_init(&op);
@@ -686,16 +730,19 @@ int run_fwht_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
 
     WGPUBuffer scratch_buf = nullptr;
     uint64_t scratch_bytes = 0u;
-    if (!ensure_wgpu_scratch(ctx, dev, FTQ_OP_FWHT128, nullptr, &op, scratch_buf, scratch_bytes)) return 1;
+    WgpuBufGuard scratch_guard;
+    const bool sc_ok = ensure_wgpu_scratch(ctx, dev, FTQ_OP_FWHT128, nullptr, &op, scratch_buf, scratch_bytes);
+    scratch_guard.buf = scratch_buf;
+    if (!sc_ok) return 1;
     const ftq_buf scratch = scratch_buf ? ftq_buf_wgpu(scratch_buf, 0u, scratch_bytes) : ftq_buf_null();
 
     // Reference check on initial copy first
     {
-        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, nullptr);
-        ftq_cmd cmd = ftq_cmd_webgpu(enc, scratch);
+        WgpuEncGuard enc_guard(wgpuDeviceCreateCommandEncoder(dev, nullptr));
+        ftq_cmd cmd = ftq_cmd_webgpu(enc_guard.enc, scratch);
         if (ftq_fwht128(ctx, &cmd, &op) != FTQ_OK) return 1;
-        WGPUCommandBuffer cmd_buf = wgpuCommandEncoderFinish(enc, nullptr);
-        wgpuCommandEncoderRelease(enc);
+        WGPUCommandBuffer cmd_buf = wgpuCommandEncoderFinish(enc_guard.enc, nullptr);
+        wgpuCommandEncoderRelease(enc_guard.release());
         wgpuQueueSubmit(queue, 1u, &cmd_buf);
         wgpuCommandBufferRelease(cmd_buf);
         if (!wait_queue_done(dev, queue)) return 1;
@@ -709,12 +756,8 @@ int run_fwht_suite(ftq_ctx *ctx, ftq_bench_wgpu::NativeRunner *native, const Wgp
                             ftq_cmd cmd = ftq_cmd_webgpu(enc, scratch);
                             return ftq_fwht128(ctx, &cmd, &op);
                         }, w_us, wall_us)) {
-        if (scratch_buf) wgpuBufferRelease(scratch_buf);
         return 1;
     }
-    if (scratch_buf) wgpuBufferRelease(scratch_buf);
-    wgpuBufferRelease(bd);
-    wgpuBufferRelease(bs);
 
     double err = 0.0;
     ftq_bench_wgpu::NativeStats ns{};

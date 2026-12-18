@@ -1721,7 +1721,7 @@ static ftq_status validate_linear_op(
                       align256_up(size_t(op->batch) * sizeof(float));
             } else if (wt_f16 && op->batch > 1u) {
                 ws += align256_up(size_t(op->batch) * size_t(wt->pc) * sizeof(uint16_t)) +
-                      align256_up(size_t(op->batch) * 2u * sizeof(float));
+                      2u * align256_up(size_t(op->batch) * sizeof(float));
             }
             return ws;
         };
@@ -1746,10 +1746,11 @@ static ftq_status validate_linear_op(
                 out->extra_launches += 1u;
             }
         }
-        if (check_ptrs && (direct_f16 || (op->x_dtype == FTQ_DTYPE_F32 && op->y_dtype == FTQ_DTYPE_F32 && !out->has_epi)) &&
+        if ((direct_f16 || (op->x_dtype == FTQ_DTYPE_F32 && op->y_dtype == FTQ_DTYPE_F32 && !out->has_epi)) &&
+            op->x.handle != 0u && op->y.handle != 0u &&
             ftq_internal::ranges_overlap(cuda_buf_ptr<const void>(op->x), out->span_x_bytes,
                                          cuda_buf_ptr<const void>(op->y), out->span_y_bytes)) {
-            est_ws += align256_up(size_t(op->batch) * size_t(out_rows) * sizeof(float));
+            est_ws += align256_up(size_t(op->batch) * size_t(w->pr) * sizeof(float));
         }
         (void)direct_i8;
         out->scratch_bytes = est_ws;

@@ -812,6 +812,15 @@ class BindingSafetyTests(unittest.TestCase):
                 self.assertEqual(y_situ.shape, (4, 32))
                 self.assertTrue(np.isfinite(y_situ).all())
 
+        # Regression: closing Context before Weight must not trigger UAF in Weight.close()
+        with ftq.Context() as ctx_early:
+            w_dangling = ctx_early.bind_tensor(t0)
+            w_dangling_blob = ctx_early.bind_blob(b0, verify_crc=True)
+        w_dangling.close()
+        w_dangling_blob.close()
+        with self.assertRaises(RuntimeError):
+            _ = w_dangling.info()
+
 
 if __name__ == "__main__":
     main()
