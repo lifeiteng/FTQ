@@ -41,7 +41,7 @@ bool native_bench_gemv_f16(
 
 bool native_bench_gemm_f32(
     NativeRunner &r, const ftq_tensor *w, uint32_t batch,
-    const std::vector<float> &x, uint32_t gemm_flags,
+    const std::vector<float> &x, uint32_t prec_flags,
     uint32_t batch_submit, uint32_t warmup, uint32_t iters,
     std::vector<float> &out_y, NativeStats &stats);
 

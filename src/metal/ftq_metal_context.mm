@@ -9,33 +9,22 @@
 @implementation FTQCmdScratchBatch
 @end
 
-@implementation FTQEncoderRegistry
-- (instancetype)init {
-    self = [super init];
-    if (self) count.store(0u, std::memory_order_relaxed);
-    return self;
-}
-@end
-
-__attribute__((visibility("hidden")))
-@interface FTQBorrowedEncoder : NSObject {
-@public
-    // Keep the association key unique as long as the command buffer can look it up.
-    FTQEncoderRegistry *registry;
-    id<MTLComputeCommandEncoder> encoder;
-    bool concurrent;
-}
-@end
-
-@implementation FTQBorrowedEncoder
-- (void)dealloc {
-    if (registry) registry->count.fetch_sub(1u, std::memory_order_release);
-}
-@end
-
 using namespace ftq_metal_internal;
 
 namespace ftq_metal_internal {
+
+namespace {
+thread_local BorrowedEncoderState g_borrowed_encoder{};
+} // namespace
+
+ScopedMetalCmdEncoder::ScopedMetalCmdEncoder(Command cmd, Encoder enc, bool concurrent) {
+    prev = g_borrowed_encoder;
+    g_borrowed_encoder = BorrowedEncoderState{cmd, enc, concurrent};
+}
+
+ScopedMetalCmdEncoder::~ScopedMetalCmdEncoder() {
+    g_borrowed_encoder = prev;
+}
 
 Pipeline pipeline(ftq_metal_ctx *c, id<MTLLibrary> library, NSString *name, MTLFunctionConstantValues *constants) {
     NSError *error = nil;
@@ -82,15 +71,11 @@ Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes) {
 }
 
 Encoder acquire_encoder(const ftq_metal_ctx *c, Command cmd, bool *out_owned, bool *out_concurrent) {
-    FTQEncoderRegistry *registry = c ? c->borrowed_encoders : nil;
-    if (cmd && registry && registry->count.load(std::memory_order_acquire) != 0u) {
-        const void *key = (__bridge const void *)registry;
-        FTQBorrowedEncoder *binding = objc_getAssociatedObject(cmd, key);
-        if (binding) {
-            *out_owned = false;
-            *out_concurrent = binding->concurrent;
-            return binding->encoder;
-        }
+    (void)c;
+    if (cmd && g_borrowed_encoder.cmd == cmd && g_borrowed_encoder.enc != nil) {
+        *out_owned = false;
+        *out_concurrent = g_borrowed_encoder.concurrent;
+        return g_borrowed_encoder.enc;
     }
     *out_owned = true;
     *out_concurrent = false;
@@ -622,36 +607,8 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
     }
 }
 
-ftq_status ftq_metal_create(ftq_metal_ctx **out) {
-    if (!out)
-        return FTQ_ERROR_INVALID_ARG;
-    *out = nullptr;
-    @autoreleasepool {
-        return create_ctx_for_device(MTLCreateSystemDefaultDevice(), out);
-    }
-}
-
-ftq_status ftq_metal_create_with_device(void *mtl_device, ftq_metal_ctx **out) {
-    if (!out)
-        return FTQ_ERROR_INVALID_ARG;
-    *out = nullptr;
-    if (!mtl_device)
-        return FTQ_ERROR_INVALID_ARG;
-    @autoreleasepool {
-        id<NSObject> obj = (__bridge id<NSObject>)mtl_device;
-        if (![obj conformsToProtocol:@protocol(MTLDevice)])
-            return FTQ_ERROR_INVALID_ARG;
-        return create_ctx_for_device((id<MTLDevice>)obj, out);
-    }
-}
-
-void ftq_metal_destroy(ftq_metal_ctx *c) { delete c; }
-const char *ftq_metal_device_name(const ftq_metal_ctx *c) { return c ? c->name.UTF8String : nullptr; }
-void *ftq_metal_device(const ftq_metal_ctx *c) { return c ? (__bridge void *)c->device : nullptr; }
-void ftq_metal_tensor_destroy(ftq_metal_tensor *w) { delete w; }
-int ftq_metal_tensor_is_w8a8_eligible(const ftq_metal_tensor *w) { return (w && w->w8a8_eligible) ? 1 : 0; }
-
-ftq_status ftq_metal_tensor_create(ftq_metal_ctx *c, const ftq_tensor *t, ftq_metal_tensor **out) {
+static ftq_status create_metal_tensor_from_host(ftq_metal_ctx *c, const ftq_tensor *t,
+                                                 ftq_metal_tensor **out) {
     if (!out)
         return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
@@ -690,14 +647,14 @@ ftq_status ftq_metal_tensor_create(ftq_metal_ctx *c, const ftq_tensor *t, ftq_me
     }
 }
 
-ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr64[64],
-                                             void *mtl_buf, size_t byte_offset,
-                                             uint64_t blob_bytes,
-                                             ftq_metal_tensor **out) {
+static ftq_status create_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t *hdr64_opt,
+                                                        void *mtl_buf, size_t byte_offset,
+                                                        uint64_t blob_bytes, bool verify_crc,
+                                                        bool copy_buffers, ftq_metal_tensor **out) {
     if (!out)
         return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
-    if (!c || !hdr64 || !mtl_buf)
+    if (!c || !mtl_buf)
         return FTQ_ERROR_INVALID_ARG;
     if ((byte_offset & 7u) != 0u)
         return FTQ_ERROR_BAD_ALIGNMENT;
@@ -705,33 +662,43 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mtl_buf;
         if (buf.device != c->device)
             return FTQ_ERROR_INVALID_ARG;
-        if (blob_bytes > buf.length || byte_offset > buf.length - blob_bytes)
+        if (byte_offset > buf.length || blob_bytes < FTQ1_WIRE_HEADER_SIZE ||
+            blob_bytes > buf.length - byte_offset)
             return FTQ_ERROR_CORRUPT;
         if (buf.storageMode != MTLStorageModeShared)
-            return FTQ_ERROR_UNSUPPORTED; /* Requires shared/unified storage for CPU metadata parse */
+            return FTQ_ERROR_UNSUPPORTED;
         const uint8_t *base = static_cast<const uint8_t *>(buf.contents);
         if (!base)
             return FTQ_ERROR_UNSUPPORTED;
+        const uint8_t *bp = base + byte_offset;
+        const uint8_t *hdr64 = hdr64_opt ? hdr64_opt : bp;
+
+        ftq_tensor tv{};
         ftq_blob_layout lay{};
-        ftq_status st = ftq_blob_parse_header(hdr64, blob_bytes, &lay);
+        ftq_status st = ftq_internal::parse_blob_header_bounded(hdr64, blob_bytes, &lay);
         if (st != FTQ_OK)
             return st;
 
-        /* Build borrowed host view to reuse full validation (scales, custom LUT, var-rate offsets) */
-        const uint8_t *bp = base + byte_offset;
-        ftq_section_spans sp{};
-        sp.payload = bp + lay.payload_offset;
-        sp.payload_bytes = lay.payload_bytes;
-        sp.scales = bp + lay.scales_offset;
-        sp.scales_bytes = lay.scales_bytes;
-        if (lay.lut_bytes) { sp.lut = bp + lay.lut_offset; sp.lut_bytes = lay.lut_bytes; }
-        if (lay.signs_in_bytes) { sp.signs_in = bp + lay.signs_in_offset; sp.signs_in_bytes = lay.signs_in_bytes; }
-        if (lay.signs_out_bytes) { sp.signs_out = bp + lay.signs_out_offset; sp.signs_out_bytes = lay.signs_out_bytes; }
-        if (lay.row_meta_bytes) { sp.row_meta = bp + lay.row_meta_offset; sp.row_meta_bytes = lay.row_meta_bytes; }
-        ftq_tensor tv{};
-        st = ftq_tensor_from_sections(&lay.fmt, &sp, &tv);
-        if (st != FTQ_OK)
-            return st;
+        if (verify_crc) {
+            st = ftq_blob_read(bp, lay.blob_bytes, &tv);
+            if (st != FTQ_OK) return st;
+        } else {
+            ftq_section_spans sp{};
+            sp.payload = bp + lay.payload_offset;
+            sp.payload_bytes = lay.payload_bytes;
+            sp.scales = bp + lay.scales_offset;
+            sp.scales_bytes = lay.scales_bytes;
+            if (lay.lut_bytes) { sp.lut = bp + lay.lut_offset; sp.lut_bytes = lay.lut_bytes; }
+            if (lay.signs_in_bytes) { sp.signs_in = bp + lay.signs_in_offset; sp.signs_in_bytes = lay.signs_in_bytes; }
+            if (lay.signs_out_bytes) { sp.signs_out = bp + lay.signs_out_offset; sp.signs_out_bytes = lay.signs_out_bytes; }
+            if (lay.row_meta_bytes) { sp.row_meta = bp + lay.row_meta_offset; sp.row_meta_bytes = lay.row_meta_bytes; }
+            st = ftq_tensor_from_sections(&lay.fmt, &sp, &tv);
+            if (st != FTQ_OK) return st;
+        }
+
+        if (copy_buffers) {
+            return create_metal_tensor_from_host(c, &tv, out);
+        }
 
         uint32_t pr = ftq_internal::padded_rows_for(tv.fmt), pc = ftq_internal::padded_cols_for(tv.fmt);
         std::unique_ptr<ftq_metal_tensor> w(new (std::nothrow) ftq_metal_tensor{});
@@ -741,7 +708,6 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
         w->fmt = tv.fmt;
         w->pr = pr;
         w->pc = pc;
-        /* Zero-copy retain of caller's MTLBuffer for payload & rotation signs! */
         w->payload = buf;
         w->payload_offset_bytes = byte_offset + size_t(lay.payload_offset);
         if (lay.signs_in_bytes) {
@@ -763,29 +729,832 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
     }
 }
 
-ftq_status ftq_metal_set_encoder(ftq_metal_ctx *c, void *mtl_cmd_buf, void *mtl_compute_encoder, uint32_t is_concurrent) {
-    if (!c || !mtl_cmd_buf)
-        return FTQ_ERROR_INVALID_ARG;
-    Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
-    Encoder enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_encoder;
-    if (cmd.device != c->device || (enc && enc.device != c->device))
-        return FTQ_ERROR_INVALID_ARG;
+namespace {
 
-    FTQEncoderRegistry *registry = c->borrowed_encoders;
-    if (!registry) return FTQ_ERROR_OUT_OF_MEMORY;
-    FTQBorrowedEncoder *binding = nil;
-    if (enc) {
-        binding = [FTQBorrowedEncoder new];
-        if (!binding) return FTQ_ERROR_OUT_OF_MEMORY;
-        registry->count.fetch_add(1u, std::memory_order_release);
-        binding->registry = registry;
-        binding->encoder = enc;
-        binding->concurrent = is_concurrent != 0u;
+struct MetalCmdScope {
+    ftq_metal_ctx *c = nullptr;
+    Command cmd = nil;
+    bool sync_owned = false;
+    bool has_enc = false;
+    alignas(ScopedMetalCmdEncoder) unsigned char enc_storage[sizeof(ScopedMetalCmdEncoder)]{};
+
+    ~MetalCmdScope() {
+        if (has_enc) {
+            reinterpret_cast<ScopedMetalCmdEncoder *>(enc_storage)->~ScopedMetalCmdEncoder();
+            has_enc = false;
+        }
     }
-    const void *key = (__bridge const void *)registry;
-    objc_setAssociatedObject(cmd, key, binding, OBJC_ASSOCIATION_RETAIN);
+
+    ftq_status begin(ftq_metal_ctx *ctx_ptr, const ftq_cmd *in_cmd) {
+        c = ctx_ptr;
+        if (!c || !in_cmd) return FTQ_ERROR_INVALID_ARG;
+        if ((in_cmd->flags & ~FTQ_CMD_MTL_CONCURRENT) != 0u) return FTQ_ERROR_UNSUPPORTED;
+        if (in_cmd->stream == 0u) {
+            if (in_cmd->encoder != 0u || (in_cmd->flags & FTQ_CMD_MTL_CONCURRENT) != 0u) {
+                return FTQ_ERROR_INVALID_ARG;
+            }
+            cmd = [c->queue commandBuffer];
+            if (!cmd) return FTQ_ERROR_BACKEND;
+            sync_owned = true;
+            return FTQ_OK;
+        }
+        cmd = (__bridge id<MTLCommandBuffer>)(void *)(uintptr_t)in_cmd->stream;
+        if (!cmd || cmd.device != c->device || !cmd.retainedReferences ||
+            cmd.status > MTLCommandBufferStatusEnqueued) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+        if (in_cmd->encoder != 0u) {
+            Encoder enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)in_cmd->encoder;
+            if (!enc || enc.device != c->device) return FTQ_ERROR_INVALID_ARG;
+            new (enc_storage) ScopedMetalCmdEncoder(cmd, enc, (in_cmd->flags & FTQ_CMD_MTL_CONCURRENT) != 0u);
+            has_enc = true;
+        }
+        return FTQ_OK;
+    }
+
+    ftq_status end(ftq_status body_status) {
+        if (has_enc) {
+            reinterpret_cast<ScopedMetalCmdEncoder *>(enc_storage)->~ScopedMetalCmdEncoder();
+            has_enc = false;
+        }
+        if (body_status != FTQ_OK) {
+            if (sync_owned) {
+                cmd = nil;
+                sync_owned = false;
+            }
+            return body_status;
+        }
+        if (sync_owned && cmd != nil) {
+            return finish(cmd);
+        }
+        return FTQ_OK;
+    }
+};
+
+static ftq_status resolve_shared_sec_buf(const ftq_metal_ctx *c, const ftq_buf &b,
+                                         const void **out_ptr, uint64_t *out_bytes) {
+    *out_ptr = nullptr;
+    *out_bytes = 0u;
+    if (b.handle == 0u) {
+        if (b.offset != 0u || b.size != 0u) return FTQ_ERROR_INVALID_ARG;
+        return FTQ_OK;
+    }
+    if (b.size == 0u) return FTQ_ERROR_INVALID_ARG;
+    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)(void *)(uintptr_t)b.handle;
+    if (!mb || mb.device != c->device) return FTQ_ERROR_INVALID_ARG;
+    if (mb.storageMode != MTLStorageModeShared || !mb.contents) return FTQ_ERROR_UNSUPPORTED;
+    if (b.offset > mb.length || b.size > mb.length - b.offset) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    *out_ptr = static_cast<const uint8_t *>(mb.contents) + b.offset;
+    *out_bytes = b.size;
     return FTQ_OK;
 }
+
+static void fill_weight_info_metal(const ftq_metal_tensor *w, ftq_weight_info *out_info) {
+    ftq_weight_info_init(out_info);
+    out_info->backend = FTQ_BACKEND_METAL;
+    out_info->padded_rows = w->pr;
+    out_info->padded_cols = w->pc;
+    uint32_t caps = 0u;
+    if (w->w8a8_eligible) caps |= FTQ_WEIGHT_CAP_W8A8_ELIGIBLE;
+    if (w->fp16_mma_safe) caps |= FTQ_WEIGHT_CAP_FP16_SAFE;
+    if (w->is_row_tile)   caps |= FTQ_WEIGHT_CAP_ROW_TILE;
+    out_info->caps = caps;
+    out_info->fmt = w->fmt;
+    if (w->inSigns) {
+        out_info->signs_in = ftq_buf_mtl((__bridge void *)w->inSigns, w->inSignsOffset, uint64_t(w->pc / 8u));
+    }
+    if (w->outSigns) {
+        out_info->signs_out = ftq_buf_mtl((__bridge void *)w->outSigns, w->outSignsOffset, uint64_t(w->pr / 8u));
+    }
+}
+
+static void metal_ctx_destroy_cb(void *impl) {
+    delete static_cast<ftq_metal_ctx *>(impl);
+}
+
+static ftq_status metal_ctx_get_info_cb(const void *impl, ftq_ctx_info *out_info) {
+    const auto *c = static_cast<const ftq_metal_ctx *>(impl);
+    if (!c || !out_info) return FTQ_ERROR_INVALID_ARG;
+    out_info->backend = FTQ_BACKEND_METAL;
+    uint32_t caps = FTQ_CAP_FP16_MMA | FTQ_CAP_UMA | FTQ_CAP_MOE_DYNAMIC |
+                    FTQ_CAP_MOE_GROUPED | FTQ_CAP_MOE_WEIGHTED_REDUCE | FTQ_CAP_EPILOGUE;
+    if (c->hasTensor) caps |= FTQ_CAP_W8A8;
+    out_info->caps = caps;
+    out_info->cpu_simd = 0u;
+    out_info->min_buf_align = 4u;
+    out_info->max_buf_range = (uint64_t)c->device.maxBufferLength;
+    const char *nm = c->name ? c->name.UTF8String : "Apple Metal";
+    if (nm) {
+        std::snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", nm);
+    }
+    return FTQ_OK;
+}
+
+static ftq_status metal_ctx_warmup_cb(void *impl) {
+    auto *c = static_cast<ftq_metal_ctx *>(impl);
+    return (c && c->device && c->queue && c->librarySafe && c->libraryFast) ? FTQ_OK : FTQ_ERROR_BACKEND;
+}
+
+static ftq_status metal_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *desc,
+                                       void **out_w_impl, ftq_weight_info *out_info) {
+    @autoreleasepool {
+    auto *c = static_cast<ftq_metal_ctx *>(ctx_impl);
+    if (!c || !desc || !out_w_impl || !out_info) return FTQ_ERROR_INVALID_ARG;
+    *out_w_impl = nullptr;
+
+    ftq_metal_tensor *w = nullptr;
+    ftq_status st = FTQ_OK;
+    const bool verify_crc = (desc->flags & FTQ_BIND_VERIFY_CRC) != 0u;
+    const bool copy_bufs  = (desc->flags & FTQ_BIND_COPY) != 0u;
+
+    if (desc->flags & FTQ_BIND_FROM_HOST_TENSOR) {
+        if (!desc->host_tensor) return FTQ_ERROR_INVALID_ARG;
+        if (verify_crc) {
+            st = ftq_tensor_validate(desc->host_tensor);
+            if (st != FTQ_OK) return st;
+        }
+        st = create_metal_tensor_from_host(c, desc->host_tensor, &w);
+    } else if (desc->flags & FTQ_BIND_FROM_SECTIONS) {
+        const ftq_sections *sec = desc->sections;
+        if (!desc->fmt || !sec) return FTQ_ERROR_INVALID_ARG;
+        if (sec->tile_row_pitch_bytes != 0u) return FTQ_ERROR_UNSUPPORTED;
+        ftq_section_spans sp{};
+        @autoreleasepool {
+            st = resolve_shared_sec_buf(c, sec->payload, &sp.payload, &sp.payload_bytes);
+            if (st == FTQ_OK) st = resolve_shared_sec_buf(c, sec->scales, &sp.scales, &sp.scales_bytes);
+            if (st == FTQ_OK) st = resolve_shared_sec_buf(c, sec->lut, &sp.lut, &sp.lut_bytes);
+            if (st == FTQ_OK) st = resolve_shared_sec_buf(c, sec->signs_in, &sp.signs_in, &sp.signs_in_bytes);
+            if (st == FTQ_OK) st = resolve_shared_sec_buf(c, sec->signs_out, &sp.signs_out, &sp.signs_out_bytes);
+            if (st == FTQ_OK) st = resolve_shared_sec_buf(c, sec->row_meta, &sp.row_meta, &sp.row_meta_bytes);
+            if (st != FTQ_OK) return st;
+            ftq_tensor tv{};
+            st = ftq_tensor_from_sections(desc->fmt, &sp, &tv);
+            if (st != FTQ_OK) return st;
+            st = create_metal_tensor_from_host(c, &tv, &w);
+        }
+    } else {
+        if (desc->blob.handle == 0u || desc->blob.size == 0u || desc->blob.size > SIZE_MAX) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+        st = create_metal_tensor_from_blob_buffer(
+            c, desc->host_hdr64, (void *)(uintptr_t)desc->blob.handle,
+            (size_t)desc->blob.offset, desc->blob.size, verify_crc, copy_bufs, &w);
+    }
+    if (st != FTQ_OK || !w) return (st != FTQ_OK) ? st : FTQ_ERROR_BACKEND;
+    fill_weight_info_metal(w, out_info);
+    *out_w_impl = w;
+    return FTQ_OK;
+    }
+}
+
+static void metal_weight_destroy_cb(void *ctx_impl, void *w_impl) {
+    (void)ctx_impl;
+    delete static_cast<ftq_metal_tensor *>(w_impl);
+}
+
+static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_weight *w_handle,
+                                             const ftq_linear_op *op, ftq_op_requirements *out_req,
+                                             bool execute, ftq_metal_ctx *mut_c, const ftq_cmd *cmd) {
+    if (!c || !w_handle || !w_handle->impl || !op) return FTQ_ERROR_INVALID_ARG;
+    const auto *w = static_cast<const ftq_metal_tensor *>(w_handle->impl);
+    if (w->owner != c) return FTQ_ERROR_INVALID_ARG;
+
+    auto reject = [&](ftq_status err) -> ftq_status {
+        if (out_req) {
+            ftq_op_requirements_init(out_req);
+            out_req->supported = 0u;
+            out_req->reject_reason = err;
+        }
+        return execute ? err : FTQ_OK;
+    };
+
+    if (op->x_dtype < FTQ_DTYPE_F32 || op->x_dtype > FTQ_DTYPE_BLOCK_I8 ||
+        (op->y_dtype != FTQ_DTYPE_F32 && op->y_dtype != FTQ_DTYPE_F16)) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if (op->is_scattered != 0u || op->beta != 0.0f) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (w->is_row_tile) return reject(FTQ_ERROR_UNSUPPORTED);
+    if ((op->prec_flags & ~(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8)) != 0u) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if (op->x_dtype != FTQ_DTYPE_I8 && op->act_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->x_dtype != FTQ_DTYPE_BLOCK_I8 && op->act_block_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->x_scales.handle != 0u && op->x_dtype != FTQ_DTYPE_I8) return reject(FTQ_ERROR_INVALID_ARG);
+
+    const ftq_metal_tensor *w_gate = nullptr;
+    uint32_t out_rows = w->fmt.rows;
+    if (op->epilogue != nullptr) {
+        ftq_status es = ftq_internal::validate_ext_struct(op->epilogue, op->epilogue->struct_size,
+                                                          (uint32_t)sizeof(ftq_epilogue), 4096u);
+        if (es != FTQ_OK) return reject(es);
+        if (op->x_dtype != FTQ_DTYPE_F32 || op->y_dtype != FTQ_DTYPE_F32) return reject(FTQ_ERROR_UNSUPPORTED);
+        es = metal_validate_epilogue_header(op->epilogue, false);
+        if (es != FTQ_OK) return reject(es);
+        if (op->epilogue->gate_proj.table != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+        const bool is_packed = (op->epilogue->flags & FTQ_EPI_PACKED_GATE_UP) != 0u;
+        const bool is_ext_up = (op->epilogue->flags & FTQ_EPI_EXT_UP) != 0u;
+        if (op->epilogue->glu_op == FTQ_GLU_NONE && is_packed) return reject(FTQ_ERROR_UNSUPPORTED);
+        if ((op->epilogue->glu_op == FTQ_GLU_NONE || is_packed || is_ext_up) &&
+            op->epilogue->w_gate != nullptr) {
+            return reject(FTQ_ERROR_INVALID_ARG);
+        }
+        if (op->epilogue->glu_op != FTQ_GLU_NONE && is_packed) {
+            if ((w->fmt.rows & 1u) != 0u || w->fmt.rows < 2u) return reject(FTQ_ERROR_BAD_SHAPE);
+            out_rows = w->fmt.rows / 2u;
+        } else if (op->epilogue->glu_op != FTQ_GLU_NONE && !is_ext_up) {
+            if (!op->epilogue->w_gate || op->epilogue->w_gate->owner_ctx != w_handle->owner_ctx ||
+                !op->epilogue->w_gate->impl) {
+                return reject(FTQ_ERROR_INVALID_ARG);
+            }
+            w_gate = static_cast<const ftq_metal_tensor *>(op->epilogue->w_gate->impl);
+            if (w_gate->owner != c) return reject(FTQ_ERROR_INVALID_ARG);
+        }
+    }
+
+    if (op->row_begin != 0u || (op->row_end != 0u && op->row_end != out_rows)) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+
+    const bool f16_gemv = (op->x_dtype == FTQ_DTYPE_F16 && op->y_dtype == FTQ_DTYPE_F16 &&
+                           op->batch == 1u && op->epilogue == nullptr);
+    const bool f32_gemm = (op->x_dtype == FTQ_DTYPE_F32 && op->y_dtype == FTQ_DTYPE_F32);
+    if (!f16_gemv && !f32_gemm) return reject(FTQ_ERROR_UNSUPPORTED);
+
+    if (f16_gemv) {
+        const ptrdiff_t xs = (op->x_row_stride_bytes == 0u) ? ptrdiff_t(size_t(w->fmt.cols) * 2u)
+                                                            : ptrdiff_t(op->x_row_stride_bytes);
+        const ptrdiff_t ys = (op->y_row_stride_bytes == 0u) ? ptrdiff_t(size_t(w->fmt.rows) * 2u)
+                                                            : ptrdiff_t(op->y_row_stride_bytes);
+        if (op->x_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX) ||
+            op->y_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX)) {
+            return reject(FTQ_ERROR_BAD_SHAPE);
+        }
+        ftq_status st_xs = ftq_internal::validate_row_stride_bytes(xs, 2u, w->fmt.cols, 1u);
+        if (st_xs != FTQ_OK) return reject(st_xs);
+        ftq_status st_ys = ftq_internal::validate_row_stride_bytes(ys, 2u, w->fmt.rows, 1u);
+        if (st_ys != FTQ_OK) return reject(st_ys);
+    }
+
+    if (out_req) {
+        if (op->batch > UINT32_MAX - 63u) return reject(FTQ_ERROR_BAD_SHAPE);
+        ftq_op_requirements_init(out_req);
+        out_req->supported = 1u;
+        out_req->reject_reason = FTQ_OK;
+        out_req->capturable = 0u;
+        if (f16_gemv) {
+            out_req->selected_path = ((op->prec_flags & FTQ_PREC_ALLOW_FP16) && w->gemv_f16_fast != nil &&
+                                      !w->inSigns && !w->outSigns)
+                                         ? FTQ_PATH_FP16_MMA
+                                         : FTQ_PATH_F32;
+        } else {
+            const bool can_w8 = ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && op->batch >= 16u &&
+                                c->hasTensor && w->w8a8_eligible && (!w_gate || w_gate->w8a8_eligible) &&
+                                w->pc <= kMaxMetalW8A8K;
+            const bool can_f16 = ((op->prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && op->batch > 8u &&
+                                 w->fp16_mma_safe && (!w_gate || w_gate->fp16_mma_safe);
+            out_req->selected_path = can_w8 ? FTQ_PATH_W8A8_MMA : (can_f16 ? FTQ_PATH_FP16_MMA : FTQ_PATH_F32);
+        }
+        return FTQ_OK;
+    }
+
+    MetalCmdScope scope;
+    ftq_status st = scope.begin(mut_c, cmd);
+    if (st != FTQ_OK) return st;
+
+    if (f16_gemv) {
+        st = check_mtl_ftq_buf(op->x, mut_c->device, size_t(w->fmt.cols) * 2u, 2u);
+        if (st != FTQ_OK) return scope.end(st);
+        st = check_mtl_ftq_buf(op->y, mut_c->device, size_t(w->fmt.rows) * 2u, 2u);
+        if (st != FTQ_OK) return scope.end(st);
+        Buffer bx = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->x.handle;
+        Buffer by = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->y.handle;
+        st = metal_encode_gemv_f16(mut_c, w, scope.cmd, bx, (size_t)op->x.offset,
+                                   by, (size_t)op->y.offset, op->prec_flags);
+        return scope.end(st);
+    }
+
+    if (op->batch == 0u && op->epilogue == nullptr) {
+        return scope.end(FTQ_OK);
+    }
+    if (op->x_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX) ||
+        op->y_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX)) {
+        return scope.end(FTQ_ERROR_BAD_SHAPE);
+    }
+    if (op->batch > 0u) {
+        const ptrdiff_t eff_xs = op->x_row_stride_bytes ? ptrdiff_t(op->x_row_stride_bytes)
+                                                        : ptrdiff_t(size_t(w->fmt.cols) * sizeof(float));
+        const ptrdiff_t eff_ys = op->y_row_stride_bytes ? ptrdiff_t(op->y_row_stride_bytes)
+                                                        : ptrdiff_t(size_t(out_rows) * sizeof(float));
+        st = ftq_internal::validate_row_stride_bytes(eff_xs, sizeof(float), w->fmt.cols, op->batch);
+        if (st == FTQ_ERROR_BUFFER_TOO_SMALL) st = FTQ_ERROR_INVALID_ARG;
+        if (st != FTQ_OK) return scope.end(st);
+        st = ftq_internal::validate_row_stride_bytes(eff_ys, sizeof(float), out_rows, op->batch);
+        if (st == FTQ_ERROR_BUFFER_TOO_SMALL) st = FTQ_ERROR_INVALID_ARG;
+        if (st != FTQ_OK) return scope.end(st);
+        if (op->batch > UINT32_MAX - 63u) return scope.end(FTQ_ERROR_BAD_SHAPE);
+        size_t span_x = 0u, span_y = 0u;
+        if (!compute_2d_span(op->batch, w->fmt.cols, sizeof(float), eff_xs, &span_x) ||
+            !compute_2d_span(op->batch, out_rows, sizeof(float), eff_ys, &span_y)) {
+            return scope.end(FTQ_ERROR_BAD_SHAPE);
+        }
+        st = check_mtl_ftq_buf(op->x, mut_c->device, span_x, 4u);
+        if (st != FTQ_OK) return scope.end(st);
+        st = check_mtl_ftq_buf(op->y, mut_c->device, span_y, 4u);
+        if (st != FTQ_OK) return scope.end(st);
+    }
+    if (op->epilogue != nullptr) {
+        const uint32_t eff_b = op->batch ? op->batch : 1u;
+        auto check_epi_buf = [&](uint32_t kind, const ftq_buf &buf, uint64_t rstride) -> ftq_status {
+            if (kind == FTQ_BIAS_NONE) return check_mtl_ftq_buf(buf, mut_c->device, 0u, 1u, true);
+            const uint64_t row_b = uint64_t(out_rows) * sizeof(float);
+            uint64_t span = row_b;
+            if (kind == FTQ_BIAS_FULL) {
+                uint64_t rs = rstride ? rstride : row_b;
+                size_t sp = 0u;
+                if (rs > static_cast<uint64_t>(PTRDIFF_MAX) ||
+                    !compute_2d_span(eff_b, out_rows, sizeof(float), ptrdiff_t(rs), &sp)) {
+                    return FTQ_ERROR_BAD_SHAPE;
+                }
+                span = sp;
+            }
+            return check_mtl_ftq_buf(buf, mut_c->device, size_t(span), 4u);
+        };
+        if ((op->epilogue->flags & FTQ_EPI_EXT_UP) != 0u) {
+            st = check_epi_buf(FTQ_BIAS_FULL, op->epilogue->external_up, op->epilogue->external_up_row_stride_bytes);
+            if (st != FTQ_OK) return scope.end(st);
+        } else {
+            st = check_epi_buf(op->epilogue->bias_kind, op->epilogue->bias, op->epilogue->bias_row_stride_bytes);
+            if (st != FTQ_OK) return scope.end(st);
+            st = check_epi_buf(op->epilogue->gate_bias_kind, op->epilogue->gate_bias,
+                               op->epilogue->gate_bias_row_stride_bytes);
+            if (st != FTQ_OK) return scope.end(st);
+        }
+    }
+    Buffer bx = op->x.handle ? (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->x.handle : nil;
+    Buffer by = op->y.handle ? (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->y.handle : nil;
+    if (op->epilogue != nullptr) {
+        st = metal_encode_gemm_f32_with_epilogue(
+            mut_c, w, w_gate, scope.cmd, op->batch,
+            bx, (size_t)op->x.offset, (ptrdiff_t)op->x_row_stride_bytes,
+            by, (size_t)op->y.offset, (ptrdiff_t)op->y_row_stride_bytes,
+            op->prec_flags, op->epilogue);
+    } else {
+        st = metal_encode_gemm_f32(
+            mut_c, w, scope.cmd, op->batch,
+            bx, (size_t)op->x.offset, (ptrdiff_t)op->x_row_stride_bytes,
+            by, (size_t)op->y.offset, (ptrdiff_t)op->y_row_stride_bytes,
+            op->prec_flags);
+    }
+    return scope.end(st);
+}
+
+static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection proj,
+                                          const ftq_moe_routed_op *op, ftq_op_requirements *out_req,
+                                          bool execute, ftq_metal_ctx *mut_c, const ftq_cmd *cmd) {
+    if (!c || !proj.table || !proj.table->impl || !op) return FTQ_ERROR_INVALID_ARG;
+    const auto *b = static_cast<const ftq_metal_moe_table *>(proj.table->impl);
+    if (b->owner != c || proj.part >= b->n_parts) return FTQ_ERROR_INVALID_ARG;
+    const ftq_metal_moe_part *tbl = b->parts[proj.part].get();
+
+    auto reject = [&](ftq_status err) -> ftq_status {
+        if (out_req) {
+            ftq_op_requirements_init(out_req);
+            out_req->supported = 0u;
+            out_req->reject_reason = err;
+        }
+        return execute ? err : FTQ_OK;
+    };
+
+    if (op->x_dtype != FTQ_DTYPE_F32 || op->y_dtype != FTQ_DTYPE_F32) return reject(FTQ_ERROR_UNSUPPORTED);
+    if ((op->prec_flags & ~(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8)) != 0u) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if (op->act_block_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->beta != 0.0f) return reject(FTQ_ERROR_UNSUPPORTED);
+    if ((op->flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT | FTQ_MOE_MISSING_IS_ERROR)) != 0u) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if ((op->flags & FTQ_MOE_MISSING_IS_ERROR) != 0u || op->status.handle != 0u) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if (op->output_mode != FTQ_MOE_OUT_SLOTS && op->output_mode != FTQ_MOE_OUT_WEIGHTED_REDUCE) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+
+    const ftq_metal_moe_part *tbl_gate = nullptr;
+    uint32_t out_rows = tbl->rows;
+    if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
+        if (op->epilogue != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+        if ((op->flags & (FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT)) != 0u) return reject(FTQ_ERROR_UNSUPPORTED);
+        if (op->y_slot_stride_bytes != 0u) return reject(FTQ_ERROR_INVALID_ARG);
+        if (op->residual.handle == 0u &&
+            (op->residual.offset != 0u || op->residual.size != 0u || op->residual_row_stride_bytes != 0u)) {
+            return reject(FTQ_ERROR_INVALID_ARG);
+        }
+        if (op->probs.handle == 0u) return reject(FTQ_ERROR_INVALID_ARG);
+    } else {
+        if (op->probs.handle != 0u || op->residual.handle != 0u) return reject(FTQ_ERROR_INVALID_ARG);
+        if (op->epilogue != nullptr) {
+            if ((op->flags & FTQ_MOE_KEEP_ROT_OUT) != 0u) return reject(FTQ_ERROR_UNSUPPORTED);
+            ftq_status es = ftq_internal::validate_ext_struct(op->epilogue, op->epilogue->struct_size,
+                                                              (uint32_t)sizeof(ftq_epilogue), 4096u);
+            if (es != FTQ_OK) return reject(es);
+            es = metal_validate_epilogue_header(op->epilogue, true);
+            if (es != FTQ_OK) return reject(es);
+            if (op->epilogue->w_gate != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+            const bool is_packed = (op->epilogue->flags & FTQ_EPI_PACKED_GATE_UP) != 0u;
+            if (op->epilogue->glu_op == FTQ_GLU_NONE && is_packed) return reject(FTQ_ERROR_UNSUPPORTED);
+            if ((op->epilogue->glu_op == FTQ_GLU_NONE || is_packed) &&
+                op->epilogue->gate_proj.table != nullptr) {
+                return reject(FTQ_ERROR_INVALID_ARG);
+            }
+            if (op->epilogue->glu_op != FTQ_GLU_NONE && is_packed) {
+                if ((tbl->rows & 1u) != 0u || tbl->rows < 2u) return reject(FTQ_ERROR_BAD_SHAPE);
+                out_rows = tbl->rows / 2u;
+            } else if (op->epilogue->glu_op != FTQ_GLU_NONE) {
+                const ftq_projection &gp = op->epilogue->gate_proj;
+                if (!gp.table || gp.table->owner_ctx != proj.table->owner_ctx || !gp.table->impl) {
+                    return reject(FTQ_ERROR_INVALID_ARG);
+                }
+                const auto *bg = static_cast<const ftq_metal_moe_table *>(gp.table->impl);
+                if (bg->owner != c || gp.part >= bg->n_parts) return reject(FTQ_ERROR_INVALID_ARG);
+                tbl_gate = bg->parts[gp.part].get();
+            }
+        }
+    }
+
+    if (op->row_begin != 0u || (op->row_end != 0u && op->row_end != out_rows)) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+
+    if (out_req) {
+        ftq_op_requirements_init(out_req);
+        out_req->supported = 1u;
+        out_req->reject_reason = FTQ_OK;
+        out_req->capturable = 0u;
+        if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
+            out_req->selected_path = FTQ_PATH_WEIGHTED_REDUCE;
+        } else {
+            uint64_t np64 = uint64_t(op->n_tokens) * uint64_t(op->top_k);
+            uint32_t np = (np64 > UINT32_MAX) ? UINT32_MAX : uint32_t(np64);
+            ftq_metal_bridge::MoeGroupedPlan gp = ftq_metal_bridge::resolve_moe_grouped_plan(
+                c, tbl, op->prec_flags & (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8), op->n_tokens, np);
+            out_req->selected_path = gp.grouped ? (gp.use_w8a8 ? FTQ_PATH_W8A8_MMA : FTQ_PATH_FP16_MMA)
+                                                : FTQ_PATH_F32;
+        }
+        return FTQ_OK;
+    }
+
+    MetalCmdScope scope;
+    ftq_status st = scope.begin(mut_c, cmd);
+    if (st != FTQ_OK) return st;
+
+    if (op->n_tokens > 0u && op->top_k > 0u) {
+        if (op->n_x_slots == 0u || (op->top_k % op->n_x_slots) != 0u) return scope.end(FTQ_ERROR_INVALID_ARG);
+        auto moe_span2d = [](uint32_t outer, uint64_t os, uint32_t inner, uint64_t is,
+                             uint64_t eb, size_t *out) -> bool {
+            uint64_t o_sp = 0u, i_sp = 0u, tot = 0u;
+            if (outer > 1u && !ftq_internal::safe_mul_u64(outer - 1u, os, &o_sp)) return false;
+            if (inner > 1u && !ftq_internal::safe_mul_u64(inner - 1u, is, &i_sp)) return false;
+            if (!ftq_internal::safe_add_u64(o_sp, i_sp, &tot) ||
+                !ftq_internal::safe_add_u64(tot, eb, &tot) || tot > SIZE_MAX) return false;
+            *out = size_t(tot);
+            return true;
+        };
+        const uint64_t ids_ss = op->ids_slot_stride_bytes ? op->ids_slot_stride_bytes : sizeof(int32_t);
+        uint64_t ids_ts = op->ids_token_stride_bytes;
+        if (ids_ts == 0u && !ftq_internal::safe_mul_u64(op->top_k, ids_ss, &ids_ts)) {
+            return scope.end(FTQ_ERROR_BAD_SHAPE);
+        }
+        const uint64_t x_rb = uint64_t(tbl->cols) * sizeof(float);
+        const uint64_t x_ss = op->x_slot_stride_bytes ? op->x_slot_stride_bytes : x_rb;
+        uint64_t x_ts = op->x_token_stride_bytes;
+        if (x_ts == 0u && !ftq_internal::safe_mul_u64(op->n_x_slots, x_ss, &x_ts)) {
+            return scope.end(FTQ_ERROR_BAD_SHAPE);
+        }
+        const uint64_t y_rb = uint64_t(out_rows) * sizeof(float);
+        const uint64_t y_ss = op->y_slot_stride_bytes ? op->y_slot_stride_bytes : y_rb;
+        uint64_t y_ts = op->y_token_stride_bytes;
+        if (y_ts == 0u) {
+            if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) y_ts = y_rb;
+            else if (!ftq_internal::safe_mul_u64(op->top_k, y_ss, &y_ts)) return scope.end(FTQ_ERROR_BAD_SHAPE);
+        }
+        size_t ids_sp = 0u, x_sp = 0u, y_sp = 0u;
+        const uint32_t y_in = (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) ? 1u : op->top_k;
+        if (!moe_span2d(op->n_tokens, ids_ts, op->top_k, ids_ss, sizeof(int32_t), &ids_sp) ||
+            !moe_span2d(op->n_tokens, x_ts, op->n_x_slots, x_ss, x_rb, &x_sp) ||
+            !moe_span2d(op->n_tokens, y_ts, y_in, y_ss, y_rb, &y_sp)) {
+            return scope.end(FTQ_ERROR_BAD_SHAPE);
+        }
+        if ((st = check_mtl_ftq_buf(op->ids, mut_c->device, ids_sp, 4u)) != FTQ_OK ||
+            (st = check_mtl_ftq_buf(op->x, mut_c->device, x_sp, 4u)) != FTQ_OK ||
+            (st = check_mtl_ftq_buf(op->y, mut_c->device, y_sp, 4u)) != FTQ_OK) {
+            return scope.end(st);
+        }
+        if (op->expert_to_slot.handle != 0u) {
+            size_t e2s_b = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(op->n_logical_experts), sizeof(int32_t), &e2s_b)) {
+                return scope.end(FTQ_ERROR_BAD_SHAPE);
+            }
+            st = check_mtl_ftq_buf(op->expert_to_slot, mut_c->device, e2s_b, 4u);
+            if (st != FTQ_OK) return scope.end(st);
+        }
+        if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
+            const uint64_t p_ss = op->probs_slot_stride_bytes ? op->probs_slot_stride_bytes : sizeof(float);
+            uint64_t p_ts = op->probs_token_stride_bytes;
+            if (p_ts == 0u && !ftq_internal::safe_mul_u64(op->top_k, p_ss, &p_ts)) {
+                return scope.end(FTQ_ERROR_BAD_SHAPE);
+            }
+            size_t p_sp = 0u;
+            if (!moe_span2d(op->n_tokens, p_ts, op->top_k, p_ss, sizeof(float), &p_sp)) {
+                return scope.end(FTQ_ERROR_BAD_SHAPE);
+            }
+            st = check_mtl_ftq_buf(op->probs, mut_c->device, p_sp, 4u);
+            if (st != FTQ_OK) return scope.end(st);
+            if (op->residual.handle != 0u) {
+                uint64_t res_rs = op->residual_row_stride_bytes ? op->residual_row_stride_bytes : y_rb;
+                size_t res_sp = 0u;
+                if (!moe_span2d(op->n_tokens, res_rs, 1u, 0u, y_rb, &res_sp)) return scope.end(FTQ_ERROR_BAD_SHAPE);
+                st = check_mtl_ftq_buf(op->residual, mut_c->device, res_sp, 4u);
+                if (st != FTQ_OK) return scope.end(st);
+            }
+        }
+        if (op->epilogue != nullptr) {
+            auto check_moe_bias = [&](uint32_t kind, const ftq_buf &buf, uint64_t rs, uint64_t ts) -> ftq_status {
+                if (kind == FTQ_BIAS_NONE) return check_mtl_ftq_buf(buf, mut_c->device, 0u, 1u, true);
+                size_t bsp = size_t(y_rb);
+                if (kind == FTQ_BIAS_FULL) {
+                    uint64_t rrb = rs ? rs : y_rb;
+                    uint64_t rtb = ts;
+                    if (rtb == 0u && !ftq_internal::safe_mul_u64(op->top_k, rrb, &rtb)) return FTQ_ERROR_BAD_SHAPE;
+                    if (!moe_span2d(op->n_tokens, rtb, op->top_k, rrb, y_rb, &bsp)) return FTQ_ERROR_BAD_SHAPE;
+                }
+                return check_mtl_ftq_buf(buf, mut_c->device, bsp, 4u);
+            };
+            if ((st = check_moe_bias(op->epilogue->bias_kind, op->epilogue->bias,
+                                     op->epilogue->bias_row_stride_bytes,
+                                     op->epilogue->bias_token_stride_bytes)) != FTQ_OK ||
+                (st = check_moe_bias(op->epilogue->gate_bias_kind, op->epilogue->gate_bias,
+                                     op->epilogue->gate_bias_row_stride_bytes,
+                                     op->epilogue->gate_bias_token_stride_bytes)) != FTQ_OK) {
+                return scope.end(st);
+            }
+        }
+    }
+
+    MetalMoeDesc desc{};
+    desc.struct_size = sizeof(MetalMoeDesc);
+    desc.flags = op->flags;
+    desc.prec_flags = op->prec_flags;
+    desc.n_tokens = op->n_tokens;
+    desc.top_k = op->top_k;
+    desc.n_x_slots = op->n_x_slots;
+    desc.n_logical_experts = op->n_logical_experts;
+    desc.ids_slot_stride_bytes = op->ids_slot_stride_bytes;
+    desc.ids_token_stride_bytes = op->ids_token_stride_bytes;
+    desc.x_slot_stride_bytes = op->x_slot_stride_bytes;
+    desc.x_token_stride_bytes = op->x_token_stride_bytes;
+    desc.y_slot_stride_bytes = (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) ? 0u : op->y_slot_stride_bytes;
+    desc.y_token_stride_bytes = (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) ? 0u : op->y_token_stride_bytes;
+
+    Buffer bids = op->ids.handle ? (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->ids.handle : nil;
+    Buffer be2s = op->expert_to_slot.handle ? (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->expert_to_slot.handle : nil;
+    Buffer bx   = op->x.handle ? (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->x.handle : nil;
+    Buffer by   = op->y.handle ? (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->y.handle : nil;
+
+    if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
+        Buffer bprobs = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->probs.handle;
+        Buffer bres   = op->residual.handle ? (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->residual.handle : nil;
+        st = metal_encode_moe_gemm_f32_weighted_reduce(
+            mut_c, tbl, scope.cmd, &desc,
+            bids, (size_t)op->ids.offset,
+            be2s, (size_t)op->expert_to_slot.offset,
+            bx, (size_t)op->x.offset,
+            bprobs, (size_t)op->probs.offset,
+            op->probs_slot_stride_bytes, op->probs_token_stride_bytes,
+            bres, (size_t)op->residual.offset,
+            op->residual_row_stride_bytes,
+            by, (size_t)op->y.offset,
+            op->y_token_stride_bytes);
+    } else if (op->epilogue != nullptr) {
+        st = metal_encode_moe_gemm_f32_with_epilogue(
+            mut_c, tbl, tbl_gate, scope.cmd, &desc,
+            bids, (size_t)op->ids.offset,
+            be2s, (size_t)op->expert_to_slot.offset,
+            bx, (size_t)op->x.offset,
+            by, (size_t)op->y.offset,
+            op->epilogue);
+    } else {
+        st = metal_encode_moe_gemm_f32(
+            mut_c, tbl, scope.cmd, &desc,
+            bids, (size_t)op->ids.offset,
+            be2s, (size_t)op->expert_to_slot.offset,
+            bx, (size_t)op->x.offset,
+            by, (size_t)op->y.offset);
+    }
+    return scope.end(st);
+}
+
+static ftq_status metal_op_check_cb(const void *ctx_impl, const ftq_op_check_arg *arg,
+                                    ftq_op_requirements *out_req) {
+    const auto *c = static_cast<const ftq_metal_ctx *>(ctx_impl);
+    if (!c || !arg || !out_req) return FTQ_ERROR_INVALID_ARG;
+    ftq_op_requirements_init(out_req);
+    switch (arg->op_kind) {
+        case FTQ_OP_LINEAR: {
+            if (!arg->weight || !arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *op = static_cast<const ftq_linear_op *>(arg->op_desc);
+            ftq_status st = ftq_internal::validate_ext_struct(op, op->struct_size,
+                                                              (uint32_t)sizeof(ftq_linear_op), 4096u);
+            if (st != FTQ_OK) return st;
+            return metal_linear_check_and_run(c, arg->weight, op, out_req, false, nullptr, nullptr);
+        }
+        case FTQ_OP_MOE_ROUTED: {
+            if (!arg->moe_proj.table || !arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *op = static_cast<const ftq_moe_routed_op *>(arg->op_desc);
+            ftq_status st = ftq_internal::validate_ext_struct(op, op->struct_size,
+                                                              (uint32_t)sizeof(ftq_moe_routed_op), 4096u);
+            if (st != FTQ_OK) return st;
+            return metal_moe_check_and_run(c, arg->moe_proj, op, out_req, false, nullptr, nullptr);
+        }
+        case FTQ_OP_GET_ROWS: {
+            if (!arg->weight || !arg->weight->impl || !arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *w = static_cast<const ftq_metal_tensor *>(arg->weight->impl);
+            const auto *op = static_cast<const ftq_get_rows_op *>(arg->op_desc);
+            ftq_status st = ftq_internal::validate_ext_struct(op, op->struct_size,
+                                                              (uint32_t)sizeof(ftq_get_rows_op), 4096u);
+            if (st != FTQ_OK) return st;
+            if (op->dst_dtype != FTQ_DTYPE_F32 || (!w->is_row_tile && w->outSigns) ||
+                (op->flags & FTQ_GET_ROWS_STRICT_OOB) != 0u || op->flags > FTQ_GET_ROWS_STRICT_OOB ||
+                op->status.handle != 0u) {
+                out_req->supported = 0u;
+                out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
+                return FTQ_OK;
+            }
+            out_req->supported = 1u;
+            out_req->reject_reason = FTQ_OK;
+            out_req->selected_path = w->is_row_tile ? FTQ_PATH_ROW_TILE : FTQ_PATH_F32;
+            return FTQ_OK;
+        }
+        case FTQ_OP_DECODE: {
+            if (!arg->weight || !arg->weight->impl || !arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *w = static_cast<const ftq_metal_tensor *>(arg->weight->impl);
+            const auto *op = static_cast<const ftq_decode_op *>(arg->op_desc);
+            ftq_status st = ftq_internal::validate_ext_struct(op, op->struct_size,
+                                                              (uint32_t)sizeof(ftq_decode_op), 4096u);
+            if (st != FTQ_OK) return st;
+            const uint32_t expected_tr = w->is_row_tile ? w->fmt.rows : (w->pr / 16u);
+            if ((op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16 && op->dst_dtype != FTQ_DTYPE_I8) ||
+                (op->dst_dtype == FTQ_DTYPE_I8 && (op->domain != FTQ_DOMAIN_STORED || w->is_row_tile)) ||
+                op->tile_row_begin != 0u || (op->tile_row_end != 0u && op->tile_row_end != expected_tr)) {
+                out_req->supported = 0u;
+                out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
+                return FTQ_OK;
+            }
+            out_req->supported = 1u;
+            out_req->reject_reason = FTQ_OK;
+            out_req->selected_path = w->is_row_tile ? FTQ_PATH_ROW_TILE : FTQ_PATH_F32;
+            return FTQ_OK;
+        }
+        case FTQ_OP_FWHT128: {
+            if (!arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *op = static_cast<const ftq_fwht128_op *>(arg->op_desc);
+            ftq_status st = ftq_internal::validate_ext_struct(op, op->struct_size,
+                                                              (uint32_t)sizeof(ftq_fwht128_op), 4096u);
+            if (st != FTQ_OK) return st;
+            if (op->dtype != FTQ_DTYPE_F32 && op->dtype != FTQ_DTYPE_F16) {
+                out_req->supported = 0u;
+                out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
+                return FTQ_OK;
+            }
+            out_req->supported = 1u;
+            out_req->reject_reason = FTQ_OK;
+            out_req->selected_path = FTQ_PATH_F32;
+            return FTQ_OK;
+        }
+        default:
+            out_req->supported = 0u;
+            out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
+            return FTQ_OK;
+    }
+}
+
+static ftq_status metal_linear_cb(void *ctx_impl, const ftq_cmd *cmd, const ftq_weight *w, const ftq_linear_op *op) {
+    @autoreleasepool {
+        auto *c = static_cast<ftq_metal_ctx *>(ctx_impl);
+        return metal_linear_check_and_run(c, w, op, nullptr, true, c, cmd);
+    }
+}
+
+static ftq_status metal_moe_routed_cb(void *ctx_impl, const ftq_cmd *cmd, ftq_projection proj,
+                                      const ftq_moe_routed_op *op) {
+    @autoreleasepool {
+        auto *c = static_cast<ftq_metal_ctx *>(ctx_impl);
+        return metal_moe_check_and_run(c, proj, op, nullptr, true, c, cmd);
+    }
+}
+
+static ftq_status metal_get_rows_cb(void *ctx_impl, const ftq_cmd *cmd, const ftq_weight *w_handle,
+                                    const ftq_get_rows_op *op) {
+    @autoreleasepool {
+        auto *c = static_cast<ftq_metal_ctx *>(ctx_impl);
+        if (!c || !w_handle || !w_handle->impl || !op) return FTQ_ERROR_INVALID_ARG;
+        const auto *w = static_cast<const ftq_metal_tensor *>(w_handle->impl);
+        MetalCmdScope scope;
+        ftq_status st = scope.begin(c, cmd);
+        if (st != FTQ_OK) return st;
+        return scope.end(metal_get_rows_exec(c, w, scope.cmd, op));
+    }
+}
+
+static ftq_status metal_decode_cb(void *ctx_impl, const ftq_cmd *cmd, const ftq_weight *w_handle,
+                                  const ftq_decode_op *op) {
+    @autoreleasepool {
+        auto *c = static_cast<ftq_metal_ctx *>(ctx_impl);
+        if (!c || !w_handle || !w_handle->impl || !op) return FTQ_ERROR_INVALID_ARG;
+        const auto *w = static_cast<const ftq_metal_tensor *>(w_handle->impl);
+        MetalCmdScope scope;
+        ftq_status st = scope.begin(c, cmd);
+        if (st != FTQ_OK) return st;
+        return scope.end(metal_decode_exec(c, w, scope.cmd, op));
+    }
+}
+
+static ftq_status metal_fwht128_cb(void *ctx_impl, const ftq_cmd *cmd, const ftq_fwht128_op *op) {
+    @autoreleasepool {
+        auto *c = static_cast<ftq_metal_ctx *>(ctx_impl);
+        if (!c || !op) return FTQ_ERROR_INVALID_ARG;
+        MetalCmdScope scope;
+        ftq_status st = scope.begin(c, cmd);
+        if (st != FTQ_OK) return st;
+        return scope.end(metal_fwht128_exec(c, scope.cmd, op));
+    }
+}
+
+const ftq_backend_vtable g_metal_vtable = {
+    (uint32_t)sizeof(ftq_backend_vtable),
+    FTQ_INTERNAL_VTABLE_ABI,
+    FTQ_BUILD_ID_U64,
+    FTQ_BACKEND_METAL,
+    0u,
+    metal_ctx_destroy_cb,
+    metal_ctx_get_info_cb,
+    metal_ctx_warmup_cb,
+    metal_weight_bind_cb,
+    metal_weight_destroy_cb,
+    metal_moe_table_create_impl,
+    metal_moe_table_update_slot_impl,
+    metal_moe_table_evict_slot_impl,
+    metal_moe_table_get_info_impl,
+    metal_moe_table_destroy_impl,
+    metal_op_check_cb,
+    metal_linear_cb,
+    metal_moe_routed_cb,
+    nullptr,
+    metal_get_rows_cb,
+    metal_decode_cb,
+    metal_fwht128_cb,
+    nullptr,
+};
+
+} // namespace
+
+extern "C" {
+
+FTQ_METAL_API ftq_status ftq_ctx_create_metal(void *mtl_device, ftq_ctx **out_ctx) {
+    if (!out_ctx) return FTQ_ERROR_INVALID_ARG;
+    *out_ctx = nullptr;
+    @autoreleasepool {
+        id<MTLDevice> dev = nil;
+        if (mtl_device != nullptr) {
+            id<NSObject> obj = (__bridge id<NSObject>)mtl_device;
+            if (![obj conformsToProtocol:@protocol(MTLDevice)]) return FTQ_ERROR_INVALID_ARG;
+            dev = (id<MTLDevice>)obj;
+        } else {
+            dev = MTLCreateSystemDefaultDevice();
+        }
+        ftq_metal_ctx *impl = nullptr;
+        ftq_status st = create_ctx_for_device(dev, &impl);
+        if (st != FTQ_OK) return st;
+        st = ftq_internal_wrap_ctx(FTQ_INTERNAL_VTABLE_ABI, FTQ_BUILD_ID_U64,
+                                   &g_metal_vtable, impl, out_ctx);
+        if (st != FTQ_OK) {
+            delete impl;
+            return st;
+        }
+        return FTQ_OK;
+    }
+}
+
+FTQ_METAL_API void *ftq_metal_device(const ftq_ctx *ctx) {
+    if (!ctx || ctx->magic != FTQ_CTX_MAGIC || ctx->backend != FTQ_BACKEND_METAL || !ctx->impl) {
+        return nullptr;
+    }
+    const auto *c = static_cast<const ftq_metal_ctx *>(ctx->impl);
+    return (__bridge void *)c->device;
+}
+
+} // extern "C"
 
 /* ---------- Internal bridge accessors for the fused epilogue TU (ftq_metal_epilogue.mm) ---------- */
 namespace ftq_metal_bridge {
@@ -861,7 +1630,7 @@ bool tensor_view(const ftq_metal_ctx *c, const ftq_metal_tensor *w, TensorView *
     return true;
 }
 
-bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, MoeTableView *out) {
+bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, MoeTableView *out) {
     if (!c || !tbl || tbl->owner != c || !out) return false;
     out->blob = tbl->blob_buf;
     out->slots = tbl->slots_buf;
@@ -918,7 +1687,7 @@ const char *shader_source(ShaderPart part) {
     return nullptr;
 }
 
-MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, uint32_t flags,
+MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, uint32_t flags,
                                         uint32_t n_tokens, uint32_t n_pairs) {
     MoeGroupedPlan out{};
     if (!c || !tbl || tbl->owner != c || tbl->max_slots == 0u) return out;
@@ -926,11 +1695,11 @@ MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c, const ftq_metal_
     id<MTLComputePipelineState> w8a8_pipe =
         tbl->uniform_rate ? tbl->moe_grouped_w8a8_tensor_uniform : c->moeGroupedW8A8Tensor;
     const bool use_w8a8 =
-        ((flags & FTQ_GEMM_ALLOW_W8A8) != 0u) && c->hasTensor && (w8a8_pipe != nil) &&
+        ((flags & FTQ_PREC_ALLOW_W8A8) != 0u) && c->hasTensor && (w8a8_pipe != nil) &&
         tbl->all_w8a8_eligible && (tbl->pc_max <= ftq_metal_internal::kMaxMetalW8A8K) &&
         (c->moePrepSortedI8 != nil);
     const bool use_fp16_grouped =
-        (!use_w8a8) && ((flags & FTQ_GEMM_ALLOW_FP16) != 0u) && tbl->all_fp16_mma_safe;
+        (!use_w8a8) && ((flags & FTQ_PREC_ALLOW_FP16) != 0u) && tbl->all_fp16_mma_safe;
     id<MTLComputePipelineState> grouped_pipe = nil;
     bool use_tensor_grouped = false;
     if (use_w8a8) {

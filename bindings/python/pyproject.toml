@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ftq"
-version = "1.0.0"
+version = "3.0.0"
 description = "Flexible Trellis Quantization (FTQ) — Zero-copy Python bindings for 1-8 bpw trellis quantization"
 readme = "README.md"
 license = "AGPL-3.0-only"

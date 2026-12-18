@@ -10,6 +10,7 @@
 #else
 #  include "../core/ftq_internal.hpp"
 #endif
+#include "../internal/ftq_backend_vtable.h"
 
 #include <algorithm>
 #include <atomic>
@@ -22,7 +23,14 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef FTQ_WEBGPU_RETURN_IF_ERR
+#define FTQ_WEBGPU_RETURN_IF_ERR(expr) do { ftq_status st_ = (expr); if (st_ != FTQ_OK) return st_; } while (0)
+#endif
+
 #pragma GCC visibility push(hidden)
+
+struct ftq_webgpu_ctx;
+struct ftq_webgpu_tensor;
 
 namespace ftq_webgpu_internal {
 
@@ -483,6 +491,59 @@ ftq_status encode_gemm_f32_slice(
     WGPUBuffer buf_y, size_t off_y, ptrdiff_t y_row_stride_bytes,
     uint32_t gemm_flags, bool raw_rot_out);
 
+ftq_status encode_webgpu_decode_f32(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, WGPUCommandEncoder enc,
+    WGPUBuffer buf_dst, size_t off_dst, ptrdiff_t dst_row_stride_bytes,
+    uint32_t decode_flags);
+ftq_status encode_webgpu_decode_f16(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, WGPUCommandEncoder enc,
+    WGPUBuffer buf_dst, size_t off_dst, ptrdiff_t dst_row_stride_bytes,
+    uint32_t decode_flags);
+ftq_status encode_webgpu_fwht128_batch_f32(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+    WGPUBuffer buf_data, size_t off_data,
+    uint32_t batch, uint32_t padded_width,
+    WGPUBuffer buf_signs, size_t off_signs, int pre_sign);
+ftq_status encode_webgpu_fwht128_batch_f16(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+    WGPUBuffer buf_data, size_t off_data,
+    uint32_t batch, uint32_t padded_width,
+    WGPUBuffer buf_signs, size_t off_signs, int pre_sign);
+ftq_status encode_webgpu_get_rows_f32(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, WGPUCommandEncoder enc,
+    WGPUBuffer buf_row_ids, size_t off_row_ids, uint32_t n_rows,
+    WGPUBuffer buf_dst, size_t off_dst, ptrdiff_t dst_row_stride_bytes);
+ftq_status encode_webgpu_gemv_f16(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, WGPUCommandEncoder enc,
+    WGPUBuffer buf_x, size_t off_x,
+    WGPUBuffer buf_y, size_t off_y);
+ftq_status encode_webgpu_gemm_f32(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, WGPUCommandEncoder enc,
+    uint32_t batch,
+    WGPUBuffer buf_x, size_t off_x, ptrdiff_t x_row_stride_bytes,
+    WGPUBuffer buf_y, size_t off_y, ptrdiff_t y_row_stride_bytes,
+    uint32_t gemm_flags);
+
+// Shared v2 check-and-run dispatchers (enc == nullptr && !execute -> op_check)
+ftq_status webgpu_linear_check_and_run(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc, const ftq_webgpu_tensor *w,
+    const ftq_linear_op *op, ftq_op_requirements *out_req, bool execute);
+ftq_status webgpu_epilogue_linear_check_and_run(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc, const ftq_webgpu_tensor *w,
+    const ftq_linear_op *op, ftq_op_requirements *out_req, bool execute);
+ftq_status webgpu_get_rows_check_and_run(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc, const ftq_webgpu_tensor *w,
+    const ftq_get_rows_op *op, ftq_op_requirements *out_req, bool execute);
+ftq_status webgpu_decode_check_and_run(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc, const ftq_webgpu_tensor *w,
+    const ftq_decode_op *op, ftq_op_requirements *out_req, bool execute);
+ftq_status webgpu_fwht128_check_and_run(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+    const ftq_fwht128_op *op, ftq_op_requirements *out_req, bool execute);
+
+void webgpu_ctx_destroy(void *impl);
+void webgpu_tensor_destroy(void *ctx_impl, void *tensor_impl);
+
 } // namespace ftq_webgpu_internal
 
 struct ftq_webgpu_ctx {
@@ -577,6 +638,7 @@ inline ftq_status dispatch_compute(
 
 struct ftq_webgpu_tensor {
     ftq_webgpu_ctx *owner = nullptr;
+    uint64_t        generation = 0;
     ftq_format      fmt{};
     uint32_t        pr = 0u;
     uint32_t        pc = 0u;

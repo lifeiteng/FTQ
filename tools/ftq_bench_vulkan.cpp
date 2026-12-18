@@ -63,7 +63,7 @@ struct VkBuf {
         size = 0;
     }
     ~VkBuf() { destroy(); }
-    ftq_vulkan_buffer slice() const { return ftq_vulkan_buffer_make(buf, 0u, size); }
+    ftq_buf slice() const { return ftq_buf_vk(buf, 0u, size); }
 };
 
 struct VkBenchEnv {
@@ -79,8 +79,8 @@ struct VkBenchEnv {
     double timestamp_period_ns = 0.0;
     bool use_gpu_timestamps = false;
     VkPhysicalDeviceMemoryProperties mp{};
-    ftq_vulkan_ctx *ctx = nullptr;
-    ftq_vulkan_encoder *enc = nullptr;
+    ftq_ctx *ctx = nullptr;
+    ftq_vk_encoder *enc = nullptr;
     ftq_vulkan_device_info dinfo{};
     VkBuf flush_buf;
     VkBuf scratch_buf;
@@ -88,8 +88,8 @@ struct VkBenchEnv {
     ~VkBenchEnv() {
         flush_buf.destroy();
         scratch_buf.destroy();
-        if (enc) ftq_vulkan_encoder_destroy(enc);
-        if (ctx) ftq_vulkan_destroy(ctx);
+        if (enc) ftq_vk_encoder_destroy(enc);
+        if (ctx) ftq_ctx_destroy(ctx);
         if (dev != VK_NULL_HANDLE) {
             if (fence != VK_NULL_HANDLE) vkDestroyFence(dev, fence, nullptr);
             if (qpool != VK_NULL_HANDLE) vkDestroyQueryPool(dev, qpool, nullptr);
@@ -350,9 +350,9 @@ bool init_vulkan_env(const ftq_bench::BenchConfig &cfg, VkBenchEnv &env) {
     ed.enabled_features.subgroup_shuffle = 1u;
     ed.enabled_features.subgroup_arithmetic = 1u;
     ed.enabled_features.push_descriptor = has_de(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) ? 1u : 0u;
-    if (ftq_vulkan_create_with_device(&ed, &env.ctx) != FTQ_OK) return false;
-    if (ftq_vulkan_encoder_create(env.ctx, &env.enc) != FTQ_OK) return false;
-    env.dinfo.struct_size = sizeof(env.dinfo);
+    if (ftq_ctx_create_vulkan_with_device(&ed, &env.ctx) != FTQ_OK) return false;
+    if (ftq_vk_encoder_create(env.ctx, &env.enc) != FTQ_OK) return false;
+    ftq_vulkan_device_info_init(&env.dinfo);
     ftq_vulkan_get_device_info(env.ctx, &env.dinfo);
 
     if (cfg.cold_mb > 0u) {
@@ -403,12 +403,14 @@ ftq_bench::TimingStats bench_vk_op(VkBenchEnv &env, const ftq_bench::BenchConfig
             vkCmdResetQueryPool(env.cmd, env.qpool, 0u, 2u);
             vkCmdWriteTimestamp(env.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, env.qpool, 0u);
         }
-        if (ftq_vulkan_encoder_begin(env.enc, env.cmd) != FTQ_OK) return false;
-        if (env.scratch_buf.buf != VK_NULL_HANDLE) {
-            ftq_vulkan_encoder_set_scratch(env.enc, env.scratch_buf.slice());
+        if (ftq_vk_encoder_begin(env.enc, env.cmd) != FTQ_OK) return false;
+        ftq_buf scratch = (env.scratch_buf.buf != VK_NULL_HANDLE) ? env.scratch_buf.slice() : ftq_buf_null();
+        if (scratch.size > 0u) {
+            ftq_vk_encoder_set_scratch(env.enc, scratch);
         }
-        if (fn(env.enc) != FTQ_OK) return false;
-        ftq_vulkan_encoder_end(env.enc);
+        ftq_cmd cmd = ftq_cmd_vulkan(env.enc, scratch);
+        if (fn(cmd) != FTQ_OK) return false;
+        ftq_vk_encoder_end(env.enc);
         if (env.use_gpu_timestamps) {
             vkCmdWriteTimestamp(env.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, env.qpool, 1u);
         }
@@ -423,7 +425,7 @@ ftq_bench::TimingStats bench_vk_op(VkBenchEnv &env, const ftq_bench::BenchConfig
         if (vkQueueSubmit(env.queue, 1u, &si, env.fence) != VK_SUCCESS) return false;
         if (vkWaitForFences(env.dev, 1u, &env.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
         auto t1 = std::chrono::steady_clock::now();
-        ftq_vulkan_encoder_retire(env.enc);
+        ftq_vk_encoder_retire(env.enc);
 
         double measured_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
         if (env.use_gpu_timestamps) {
@@ -470,9 +472,12 @@ int run_vk_row_tile(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
         VkBuf bv16, bvrt;
         if (!env.upload(raw16.data(), b16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, bv16)) return 1;
         if (!env.upload(rawrt.data(), brt, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, bvrt)) return 1;
-        ftq_vulkan_tensor *vt16 = nullptr, *vtrt = nullptr;
-        if (ftq_vulkan_tensor_from_blob_buffer(env.ctx, raw16.data(), bv16.slice(), &vt16) != FTQ_OK) return 1;
-        if (ftq_vulkan_tensor_from_blob_buffer(env.ctx, rawrt.data(), bvrt.slice(), &vtrt) != FTQ_OK) return 1;
+        ftq_weight *wt16 = nullptr, *wtrt = nullptr;
+        if (ftq_weight_bind_blob(env.ctx, bv16.slice(), raw16.data(), 0u, FTQ_BIND_DEFAULT, &wt16) != FTQ_OK) return 1;
+        if (ftq_weight_bind_blob(env.ctx, bvrt.slice(), rawrt.data(), 0u, FTQ_BIND_DEFAULT, &wtrt) != FTQ_OK) {
+            ftq_weight_destroy(wt16);
+            return 1;
+        }
 
         std::printf("\n  rate_q3=%u (%.2f bpw) | 16x16=%.2f MiB | ROW_TILE=%.2f MiB\n",
                     q3, double(q3) / 8.0, ftq_bench::payload_mib(b16), ftq_bench::payload_mib(brt));
@@ -482,20 +487,36 @@ int run_vk_row_tile(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
             auto ids = ftq_bench::make_row_ids(cfg.vocab, nb, 0xCAFE0000ULL + nb);
             VkBuf ids_buf;
             if (!env.upload(ids.data(), ids.size() * sizeof(int32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ids_buf)) return 1;
-            auto s16 = bench_vk_op(env, cfg, [&](ftq_vulkan_encoder *e) {
-                return ftq_vulkan_encode_get_rows_f32(e, vt16, ids_buf.slice(), nb, dst_buf.slice(), 0);
-            });
-            auto srt = bench_vk_op(env, cfg, [&](ftq_vulkan_encoder *e) {
-                return ftq_vulkan_encode_get_rows_f32(e, vtrt, ids_buf.slice(), nb, dst_buf.slice(), 0);
-            });
+            auto run_rows = [&](const ftq_weight *wt) {
+                ftq_get_rows_op op{};
+                ftq_get_rows_op_init(&op);
+                op.n_rows = nb;
+                op.dst_dtype = FTQ_DTYPE_F32;
+                op.row_ids = ids_buf.slice();
+                op.dst = dst_buf.slice();
+                ftq_op_check_arg chk{};
+                ftq_op_check_arg_init(&chk, FTQ_OP_GET_ROWS);
+                chk.weight = wt;
+                chk.op_desc = &op;
+                ftq_op_requirements req{};
+                ftq_op_requirements_init(&req);
+                if (ftq_op_check(env.ctx, &chk, &req) == FTQ_OK && req.scratch_bytes > 0u) {
+                    env.ensure_scratch(size_t(req.scratch_bytes));
+                }
+                return bench_vk_op(env, cfg, [&](const ftq_cmd &cmd) {
+                    return ftq_get_rows(env.ctx, &cmd, wt, &op);
+                });
+            };
+            auto s16 = run_rows(wt16);
+            auto srt = run_rows(wtrt);
             uint64_t rb = uint64_t(nb) * ((uint64_t(cfg.dim) * q3) / 8u + sizeof(uint16_t) + uint64_t(cfg.dim) * sizeof(float));
             std::printf("  %7u | %8.1fus | %8.1fus | %7.2fx  | %9.1f\n",
                         nb, s16.min_us, srt.min_us,
                         s16.min_us / std::max(1e-6, srt.min_us),
                         ftq_bench::effective_gbps(rb, srt.min_us));
         }
-        ftq_vulkan_tensor_destroy(vt16);
-        ftq_vulkan_tensor_destroy(vtrt);
+        ftq_weight_destroy(wt16);
+        ftq_weight_destroy(wtrt);
     }
     return 0;
 }
@@ -520,25 +541,52 @@ int run_vk_dense(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
             uint64_t bsz = blob.size();
             VkBuf w_buf;
             if (!env.upload(blob.data(), bsz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, w_buf)) return 1;
-            ftq_vulkan_tensor *wt = nullptr;
-            if (ftq_vulkan_tensor_from_blob_buffer(env.ctx, blob.data(), w_buf.slice(), &wt) != FTQ_OK) return 1;
+            ftq_weight *wt = nullptr;
+            if (ftq_weight_bind_blob(env.ctx, w_buf.slice(), blob.data(), 0u, FTQ_BIND_DEFAULT, &wt) != FTQ_OK) return 1;
 
-            size_t ws_b = 0, ws_a = 64;
-            ftq_vulkan_workspace_size(env.ctx, FTQ_VULKAN_OP_GEMM, wt, max_b, 0u, &ws_b, &ws_a);
-            if (!env.ensure_scratch(ws_b)) return 1;
+            {
+                ftq_linear_op probe{};
+                ftq_linear_op_init(&probe);
+                probe.batch = max_b;
+                probe.x_dtype = FTQ_DTYPE_F32;
+                probe.y_dtype = FTQ_DTYPE_F32;
+                probe.prec_flags = FTQ_PREC_F32;
+                probe.x = x_buf.slice();
+                probe.y = y_buf.slice();
+                ftq_op_check_arg chk{};
+                ftq_op_check_arg_init(&chk, FTQ_OP_LINEAR);
+                chk.weight = wt;
+                chk.op_desc = &probe;
+                ftq_op_requirements req{};
+                ftq_op_requirements_init(&req);
+                if (ftq_op_check(env.ctx, &chk, &req) == FTQ_OK && req.scratch_bytes > 0u) {
+                    if (!env.ensure_scratch(size_t(req.scratch_bytes))) {
+                        ftq_weight_destroy(wt);
+                        return 1;
+                    }
+                }
+            }
 
             std::printf("\n  rate_q3=%u %s (blob=%.2f MiB)\n",
                         q3, (flg & FTQ_FLAG_ROT_IN_128) ? "ROT_IN_128" : "UNROT", ftq_bench::payload_mib(bsz));
             std::printf("  batch |   min_us   |  med_us   | Eff GB/s\n");
             std::printf("  ------+------------+-----------+----------\n");
             for (uint32_t m : dense_batches) {
-                auto st = bench_vk_op(env, cfg, [&](ftq_vulkan_encoder *e) {
-                    return ftq_vulkan_encode_gemm_f32(e, wt, m, x_buf.slice(), 0, y_buf.slice(), 0, 0u);
+                ftq_linear_op op{};
+                ftq_linear_op_init(&op);
+                op.batch = m;
+                op.x_dtype = FTQ_DTYPE_F32;
+                op.y_dtype = FTQ_DTYPE_F32;
+                op.prec_flags = FTQ_PREC_F32;
+                op.x = x_buf.slice();
+                op.y = y_buf.slice();
+                auto st = bench_vk_op(env, cfg, [&](const ftq_cmd &cmd) {
+                    return ftq_linear(env.ctx, &cmd, wt, &op);
                 });
                 std::printf("  %5u | %10.1f | %9.1f | %8.1f\n",
                             m, st.min_us, st.median_us, ftq_bench::effective_gbps(bsz, st.min_us));
             }
-            ftq_vulkan_tensor_destroy(wt);
+            ftq_weight_destroy(wt);
         }
     }
     return 0;
@@ -563,9 +611,25 @@ int run_vk_moe_rot(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
         VkBuf bu, bs;
         if (!env.upload(pack_u.blobs.data(), pack_u.blobs.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, bu)) return 1;
         if (!env.upload(pack_s.blobs.data(), pack_s.blobs.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, bs)) return 1;
-        ftq_vulkan_moe_table *tu = nullptr, *ts = nullptr;
-        if (ftq_vulkan_moe_table_from_blob_buffer(env.ctx, cfg.experts, pack_u.headers64.data(), bu.slice(), 0u, &tu) != FTQ_OK) return 1;
-        if (ftq_vulkan_moe_table_from_blob_buffer(env.ctx, cfg.experts, pack_s.headers64.data(), bs.slice(), 0u, &ts) != FTQ_OK) return 1;
+        auto create_tbl = [&](const ftq_bench::MoeBlobPack &pk, VkBuf &buf, ftq_moe_table **out_tbl) -> bool {
+            ftq_moe_part_desc pd{};
+            ftq_moe_part_desc_init(&pd);
+            pd.base = buf.slice();
+            ftq_moe_table_desc td{};
+            ftq_moe_table_desc_init(&td);
+            td.mode = FTQ_MOE_TABLE_STATIC;
+            td.n_slots = cfg.experts;
+            td.n_parts = 1u;
+            td.parts = &pd;
+            td.host_headers64 = pk.headers64.data();
+            return ftq_moe_table_create(env.ctx, &td, out_tbl) == FTQ_OK;
+        };
+        ftq_moe_table *tu = nullptr, *ts = nullptr;
+        if (!create_tbl(pack_u, bu, &tu)) return 1;
+        if (!create_tbl(pack_s, bs, &ts)) {
+            ftq_moe_table_destroy(tu);
+            return 1;
+        }
 
         std::printf("\n  moe_rate_q3=%u\n", q3);
         std::printf("  n_tok |   unrot    | rot_in_sh  | overhead\n");
@@ -574,28 +638,45 @@ int run_vk_moe_rot(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
             auto ids = ftq_bench::make_moe_ids(nt, cfg.top_k, cfg.experts, 0xFACE0000ULL + nt);
             VkBuf ids_buf;
             if (!env.upload(ids.data(), ids.size() * sizeof(int32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ids_buf)) return 1;
-            ftq_moe_gemm_desc d{};
-            ftq_moe_gemm_desc_init(&d);
-            d.n_tokens = nt;
-            d.top_k = cfg.top_k;
-            d.n_x_slots = 1u;
+            ftq_moe_routed_op op{};
+            ftq_moe_routed_op_init(&op);
+            op.n_tokens = nt;
+            op.top_k = cfg.top_k;
+            op.n_x_slots = 1u;
+            op.x_dtype = FTQ_DTYPE_F32;
+            op.y_dtype = FTQ_DTYPE_F32;
+            op.prec_flags = FTQ_PREC_F32;
+            op.output_mode = FTQ_MOE_OUT_SLOTS;
+            op.ids = ids_buf.slice();
+            op.x = x_buf.slice();
+            op.y = y_buf.slice();
 
-            size_t wb = 0, wa = 64;
-            ftq_vulkan_moe_workspace_size(env.ctx, ts, &d, &wb, &wa);
-            if (!env.ensure_scratch(wb)) return 1;
+            ftq_op_check_arg chk{};
+            ftq_op_check_arg_init(&chk, FTQ_OP_MOE_ROUTED);
+            chk.moe_proj = ftq_proj(ts, 0u);
+            chk.op_desc = &op;
+            ftq_op_requirements req{};
+            ftq_op_requirements_init(&req);
+            if (ftq_op_check(env.ctx, &chk, &req) == FTQ_OK && req.scratch_bytes > 0u) {
+                if (!env.ensure_scratch(size_t(req.scratch_bytes))) {
+                    ftq_moe_table_destroy(tu);
+                    ftq_moe_table_destroy(ts);
+                    return 1;
+                }
+            }
 
-            auto su = bench_vk_op(env, cfg, [&](ftq_vulkan_encoder *e) {
-                return ftq_vulkan_encode_moe_gemm_f32(e, tu, &d, ids_buf.slice(), ftq_vulkan_buffer_null(), x_buf.slice(), y_buf.slice());
+            auto su = bench_vk_op(env, cfg, [&](const ftq_cmd &cmd) {
+                return ftq_moe_routed(env.ctx, &cmd, ftq_proj(tu, 0u), &op);
             });
-            auto ss = bench_vk_op(env, cfg, [&](ftq_vulkan_encoder *e) {
-                return ftq_vulkan_encode_moe_gemm_f32(e, ts, &d, ids_buf.slice(), ftq_vulkan_buffer_null(), x_buf.slice(), y_buf.slice());
+            auto ss = bench_vk_op(env, cfg, [&](const ftq_cmd &cmd) {
+                return ftq_moe_routed(env.ctx, &cmd, ftq_proj(ts, 0u), &op);
             });
             std::printf("  %5u | %8.1fus | %8.1fus | %+6.1f%%\n",
                         nt, su.min_us, ss.min_us,
                         (ss.min_us - su.min_us) * 100.0 / std::max(1e-6, su.min_us));
         }
-        ftq_vulkan_moe_table_destroy(tu);
-        ftq_vulkan_moe_table_destroy(ts);
+        ftq_moe_table_destroy(tu);
+        ftq_moe_table_destroy(ts);
     }
     return 0;
 }

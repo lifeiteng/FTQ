@@ -2,9 +2,10 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "test_common.hpp"
-#include "ftq/ftq_vulkan.h"
-#include "../../src/vulkan/ftq_vulkan_internal.hpp"
+#include "test_vulkan_v2_helpers.hpp"
 #include <vulkan/vulkan.h>
+
+using namespace ftq_vulkan_test;
 
 #include <algorithm>
 #include <cmath>
@@ -462,7 +463,7 @@ struct CoreExtEnv {
     uint32_t qfi = 0;
     VkCommandPool cpool = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mp{};
-    ftq_vulkan_ctx *ctx = nullptr;
+    ftq_ctx *ctx = nullptr;
 
     ~CoreExtEnv() {
         if (ctx) ftq_vulkan_destroy(ctx);
@@ -609,7 +610,7 @@ struct CoreExtEnv {
     }
 
     template <typename Fn>
-    ftq_status submit(ftq_vulkan_encoder *enc, Fn &&fn) {
+    ftq_status submit(ftq_vk_encoder *enc, Fn &&fn) {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkCommandBufferAllocateInfo cbai{};
         cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -637,14 +638,14 @@ struct CoreExtEnv {
     }
 };
 
-int test_vk01_custom_lut_w8a8_and_var_rate_blob(ftq_vulkan_ctx *vctx, const ftq_vulkan_device_info &dinfo) {
+int test_vk01_custom_lut_w8a8_and_var_rate_blob(ftq_ctx *vctx, const ftq_vulkan_device_info &dinfo) {
     ftq::OwnedTensor off_t = make_synthetic_tensor(16u, 128u, 24u, FTQ_FLAG_CUSTOM_LUT, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32, 101u);
     off_t.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
     off_t.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
     off_t.fmt.fine_delta = 0.01f;
     off_t.custom_lut.assign(2048u, 3u);
     auto off_v = off_t.view();
-    ftq_vulkan_tensor *vt_off = nullptr;
+    ftq_weight *vt_off = nullptr;
     CHECK(ftq_vulkan_tensor_create(vctx, &off_v, &vt_off) == FTQ_OK, "vk01 create off-grid custom lut");
     CHECK(ftq_vulkan_tensor_is_w8a8_eligible(vt_off) == 0, "vk01 off-grid custom_lut tensor_create not w8a8");
     ftq_vulkan_tensor_destroy(vt_off);
@@ -655,7 +656,7 @@ int test_vk01_custom_lut_w8a8_and_var_rate_blob(ftq_vulkan_ctx *vctx, const ftq_
     on_t.fmt.fine_delta = 2.0f / 64.0f;
     on_t.custom_lut.assign(2048u, 3u);
     auto on_v = on_t.view();
-    ftq_vulkan_tensor *vt_on = nullptr;
+    ftq_weight *vt_on = nullptr;
     CHECK(ftq_vulkan_tensor_create(vctx, &on_v, &vt_on) == FTQ_OK, "vk01 create on-grid custom lut");
     CHECK(ftq_vulkan_tensor_is_w8a8_eligible(vt_on) == 1, "vk01 on-grid custom_lut tensor_create is w8a8");
     ftq_vulkan_tensor_destroy(vt_on);
@@ -664,7 +665,7 @@ int test_vk01_custom_lut_w8a8_and_var_rate_blob(ftq_vulkan_ctx *vctx, const ftq_
     CHECK(env.init_device(dinfo), "vk01 init_device");
     CHECK(env.attach(false, false) == FTQ_OK, "vk01 attach pure encoder");
 
-    auto serialize_and_wrap = [&](const ftq_tensor &tv, ExtHostBuf &buf, ftq_vulkan_tensor **out_t) -> int {
+    auto serialize_and_wrap = [&](const ftq_tensor &tv, ExtHostBuf &buf, ftq_weight **out_t) -> int {
         uint64_t bsz = 0u, bw = 0u;
         CHECK(ftq_blob_size(&tv, &bsz) == FTQ_OK, "vk01 blob_size");
         std::vector<uint8_t> blob(bsz);
@@ -677,7 +678,7 @@ int test_vk01_custom_lut_w8a8_and_var_rate_blob(ftq_vulkan_ctx *vctx, const ftq_
     };
 
     ExtHostBuf b_off, b_on, b_vr;
-    ftq_vulkan_tensor *wt_off = nullptr, *wt_on = nullptr, *wt_vr = nullptr;
+    ftq_weight *wt_off = nullptr, *wt_on = nullptr, *wt_vr = nullptr;
     if (serialize_and_wrap(off_v, b_off, &wt_off) != 0) return 1;
     CHECK(ftq_vulkan_tensor_is_w8a8_eligible(wt_off) == 0, "vk01 off-grid from_blob_buffer not w8a8");
     ftq_vulkan_tensor_destroy(wt_off);
@@ -697,7 +698,12 @@ int test_vk01_custom_lut_w8a8_and_var_rate_blob(ftq_vulkan_ctx *vctx, const ftq_
     vr_t.row_meta[1].byte_offset = 8u * 4u * 16u;
     auto vr_v = vr_t.view();
     if (serialize_and_wrap(vr_v, b_vr, &wt_vr) != 0) return 1;
-    CHECK(!wt_vr->fp16_mma_safe, "vk01 var-rate from_blob_buffer disables fp16_mma_safe");
+    {
+        ftq_weight_info wi_vr{};
+        ftq_weight_info_init(&wi_vr);
+        CHECK(ftq_weight_get_info(wt_vr, &wi_vr) == FTQ_OK && (wi_vr.caps & FTQ_WEIGHT_CAP_FP16_SAFE) == 0u,
+              "vk01 var-rate from_blob_buffer disables fp16_mma_safe");
+    }
     CHECK(ftq_vulkan_tensor_is_w8a8_eligible(wt_vr) == 0, "vk01 var-rate from_blob_buffer disables w8a8");
     ftq_vulkan_tensor_destroy(wt_vr);
     return 0;
@@ -712,10 +718,10 @@ int test_vk02_props2_null_and_nosg_fallback(const ftq_vulkan_device_info &dinfo)
         CoreMockScope scope(&hooks);
         CHECK(env.attach(true, true) == FTQ_OK, "vk02 attach with null Properties2");
     }
-    CHECK(env.ctx->info.subgroup_size == 0u, "vk02 subgroup_size == 0 when Properties2 == NULL");
-    CHECK(env.ctx->info.active_features.subgroup_shuffle == 0u, "vk02 subgroup_shuffle == 0 when Properties2 == NULL");
-    CHECK(env.ctx->info.active_features.subgroup_arithmetic == 0u, "vk02 subgroup_arithmetic == 0 when Properties2 == NULL");
-    CHECK(!env.ctx->sg32_verified, "vk02 sg32_verified == false when Properties2 == NULL");
+    CHECK(vk_test_ctx_impl(env.ctx)->info.subgroup_size == 0u, "vk02 subgroup_size == 0 when Properties2 == NULL");
+    CHECK(vk_test_ctx_impl(env.ctx)->info.active_features.subgroup_shuffle == 0u, "vk02 subgroup_shuffle == 0 when Properties2 == NULL");
+    CHECK(vk_test_ctx_impl(env.ctx)->info.active_features.subgroup_arithmetic == 0u, "vk02 subgroup_arithmetic == 0 when Properties2 == NULL");
+    CHECK(!vk_test_ctx_sg32_verified(env.ctx), "vk02 sg32_verified == false when Properties2 == NULL");
 
     ftq::OwnedTensor t = make_synthetic_tensor(16u, 128u, 24u, FTQ_FLAG_ROT_BOTH_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 202u);
     auto tv = t.view();
@@ -729,16 +735,16 @@ int test_vk02_props2_null_and_nosg_fallback(const ftq_vulkan_device_info &dinfo)
     CHECK(bscr.init(env.pd, env.dev, 64u * 128u * sizeof(float), env.mp), "vk02 bscr");
     std::memcpy(bblob.mapped, blob.data(), size_t(bsz));
 
-    ftq_vulkan_tensor *wt = nullptr;
+    ftq_weight *wt = nullptr;
     CHECK(ftq_vulkan_tensor_from_blob_buffer(env.ctx, blob.data(), ftq_vulkan_buffer_make(bblob.buf, 0u, bsz), &wt) == FTQ_OK, "vk02 wrap");
-    ftq_vulkan_encoder *enc = nullptr;
+    ftq_vk_encoder *enc = nullptr;
     CHECK(ftq_vulkan_encoder_create(env.ctx, &enc) == FTQ_OK, "vk02 enc");
-    CHECK(env.submit(enc, [&](ftq_vulkan_encoder *e) -> ftq_status {
+    CHECK(env.submit(enc, [&](ftq_vk_encoder *e) -> ftq_status {
         FTQ_VK_RETURN_IF_ERR(ftq_vulkan_encoder_set_scratch(e, ftq_vulkan_buffer_make(bscr.buf, 0u, bscr.size)));
         return ftq_vulkan_encode_decode_f32(e, wt, ftq_vulkan_buffer_make(bdst.buf, 0u, bdst.size), 0, FTQ_DECODE_DEFAULT);
     }) == FTQ_OK, "vk02 decode_f32 via _nosg fallback");
     std::vector<float> cpu_dec(16u * 128u);
-    CHECK(ftq_decode_f32(&tv, 0, 0, cpu_dec.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk02 cpu dec");
+    CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_dec.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk02 cpu dec");
     const auto *gpu_dec = static_cast<const float *>(bdst.mapped);
     for (size_t i = 0; i < cpu_dec.size(); ++i) {
         CHECK(std::fabs(cpu_dec[i] - gpu_dec[i]) <= 1e-5f * (1.0f + std::fabs(cpu_dec[i])), "vk02 _nosg decode matches CPU");
@@ -753,7 +759,7 @@ int test_vk02_props2_null_and_nosg_fallback(const ftq_vulkan_device_info &dinfo)
     for (int i = 0; i < 16; ++i) s16[i] = uint8_t(0x37u + i * 7u);
     std::memcpy(bsigns.mapped, s16, 16u);
     for (uint32_t b = 0; b < 4u; ++b) ref_fwht128_f32(fref.data() + b * 128u, s16, true);
-    CHECK(env.submit(enc, [&](ftq_vulkan_encoder *e) -> ftq_status {
+    CHECK(env.submit(enc, [&](ftq_vk_encoder *e) -> ftq_status {
         return ftq_vulkan_encode_fwht128_batch_f32(
             e, ftq_vulkan_buffer_make(bfwht.buf, 0u, 4u * 128u * sizeof(float)),
             4u, 128u, ftq_vulkan_buffer_make(bsigns.buf, 0u, 16u), 1);
@@ -765,10 +771,10 @@ int test_vk02_props2_null_and_nosg_fallback(const ftq_vulkan_device_info &dinfo)
     ftq_vulkan_tensor_destroy(wt);
 
     EnvVarGuard nosg_guard("FTQ_VULKAN_NO_SUBGROUPS", "1");
-    ftq_vulkan_ctx *nosg_ctx = nullptr;
+    ftq_ctx *nosg_ctx = nullptr;
     CHECK(ftq_vulkan_create(-1, &nosg_ctx) == FTQ_OK && nosg_ctx != nullptr, "vk02 NO_SUBGROUPS=1 create");
-    CHECK(!nosg_ctx->sg32_verified, "vk02 NO_SUBGROUPS=1 disables sg32_verified");
-    ftq_vulkan_tensor *nt = nullptr;
+    CHECK(!vk_test_ctx_sg32_verified(nosg_ctx), "vk02 NO_SUBGROUPS=1 disables sg32_verified");
+    ftq_weight *nt = nullptr;
     CHECK(ftq_vulkan_tensor_create(nosg_ctx, &tv, &nt) == FTQ_OK, "vk02 nosg tensor");
     std::vector<float> nosg_dec(16u * 128u);
     CHECK(ftq_vulkan_decode_f32(nosg_ctx, nt, nosg_dec.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk02 nosg decode_f32");
@@ -777,10 +783,10 @@ int test_vk02_props2_null_and_nosg_fallback(const ftq_vulkan_device_info &dinfo)
     }
     ftq::OwnedTensor t_gr = make_synthetic_tensor(16u, 128u, 24u, FTQ_FLAG_ROT_IN_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 203u);
     auto tv_gr = t_gr.view();
-    ftq_vulkan_tensor *nt_gr = nullptr;
+    ftq_weight *nt_gr = nullptr;
     CHECK(ftq_vulkan_tensor_create(nosg_ctx, &tv_gr, &nt_gr) == FTQ_OK, "vk02 nosg get_rows tensor");
     std::vector<float> cpu_gr(16u * 128u);
-    CHECK(ftq_decode_f32(&tv_gr, 0, 0, cpu_gr.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk02 cpu dec gr");
+    CHECK(ftq_test::cpu_decode_f32(&tv_gr, 0, 0, cpu_gr.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk02 cpu dec gr");
     std::vector<int32_t> ids = {0, 5, -1, 15};
     std::vector<float> gr_got(4u * 128u, 77.0f);
     CHECK(ftq_vulkan_get_rows_f32(nosg_ctx, nt_gr, ids.data(), 4u, gr_got.data(), 0) == FTQ_OK, "vk02 nosg get_rows");
@@ -795,7 +801,7 @@ int test_vk02_props2_null_and_nosg_fallback(const ftq_vulkan_device_info &dinfo)
     return 0;
 }
 
-int test_vk03_grid_stride_workgroup_clamping(ftq_vulkan_ctx *vctx, const ftq_vulkan_device_info &dinfo) {
+int test_vk03_grid_stride_workgroup_clamping(ftq_ctx *vctx, const ftq_vulkan_device_info &dinfo) {
     /* 1. Mock maxComputeWorkGroupCount[1] = 4 to exercise grid-stride Y loops in decode/get_rows/fwht/dequant_i8 */
     CoreExtEnv env;
     CHECK(env.init_device(dinfo), "vk03 init_device");
@@ -805,7 +811,7 @@ int test_vk03_grid_stride_workgroup_clamping(ftq_vulkan_ctx *vctx, const ftq_vul
         CoreMockScope scope(&hooks);
         CHECK(env.attach(true, true) == FTQ_OK, "vk03 attach clamped max_wg_y=4");
     }
-    CHECK(env.ctx->max_workgroup_count[1] == 4u, "vk03 cached max_workgroup_count[1] == 4");
+    CHECK(vk_test_ctx_max_wg_y(env.ctx) == 4u, "vk03 cached max_workgroup_count[1] == 4");
 
     ftq::OwnedTensor t = make_synthetic_tensor(20u, 128u, 24u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32, 303u);
     auto tv = t.view();
@@ -824,11 +830,11 @@ int test_vk03_grid_stride_workgroup_clamping(ftq_vulkan_ctx *vctx, const ftq_vul
     auto *pids = static_cast<int32_t *>(bids.mapped);
     for (int i = 0; i < 10; ++i) pids[i] = (i * 2) % 20;
 
-    ftq_vulkan_tensor *wt = nullptr;
+    ftq_weight *wt = nullptr;
     CHECK(ftq_vulkan_tensor_from_blob_buffer(env.ctx, blob.data(), ftq_vulkan_buffer_make(bblob.buf, 0u, bsz), &wt) == FTQ_OK, "vk03 wrap");
-    ftq_vulkan_encoder *enc = nullptr;
+    ftq_vk_encoder *enc = nullptr;
     CHECK(ftq_vulkan_encoder_create(env.ctx, &enc) == FTQ_OK, "vk03 enc");
-    CHECK(env.submit(enc, [&](ftq_vulkan_encoder *e) -> ftq_status {
+    CHECK(env.submit(enc, [&](ftq_vk_encoder *e) -> ftq_status {
         /* Reject invalid batch/shape zero-work cases cleanly */
         if (ftq_vulkan_encode_fwht128_batch_f32(e, ftq_vulkan_buffer_null(), 0u, 128u, ftq_vulkan_buffer_null(), 1) != FTQ_ERROR_INVALID_ARG) {
             return FTQ_ERROR_BACKEND;
@@ -846,10 +852,10 @@ int test_vk03_grid_stride_workgroup_clamping(ftq_vulkan_ctx *vctx, const ftq_vul
     {
         ftq::OwnedTensor rt = make_synthetic_tensor(128u, 128u, 16u, FTQ_FLAG_ROT_OUT_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 305u);
         auto rtv = rt.view();
-        ftq_vulkan_tensor *wrt = nullptr;
+        ftq_weight *wrt = nullptr;
         CHECK(ftq_vulkan_tensor_create(env.ctx, &rtv, &wrt) == FTQ_OK, "vk03 clamped cols wrt");
         std::vector<float> cpu_rt(128u * 128u), gpu_rt(128u * 128u);
-        CHECK(ftq_decode_f32(&rtv, 0, 0, cpu_rt.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk03 cols cpu");
+        CHECK(ftq_test::cpu_decode_f32(&rtv, 0, 0, cpu_rt.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk03 cols cpu");
         CHECK(ftq_vulkan_decode_f32(env.ctx, wrt, gpu_rt.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk03 cols vk");
         for (size_t i = 0; i < cpu_rt.size(); ++i) {
             CHECK(std::fabs(cpu_rt[i] - gpu_rt[i]) <= 1e-4f * (1.0f + std::fabs(cpu_rt[i])), "vk03 clamped fwht128_cols matches CPU");
@@ -858,7 +864,7 @@ int test_vk03_grid_stride_workgroup_clamping(ftq_vulkan_ctx *vctx, const ftq_vul
     }
 
     std::vector<float> cpu_dec(20u * 128u);
-    CHECK(ftq_decode_f32(&tv, 0, 0, cpu_dec.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk03 cpu dec");
+    CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_dec.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk03 cpu dec");
     const auto *gpu_dec = static_cast<const float *>(bdst.mapped);
     const auto *gpu_gr = static_cast<const float *>(bgr.mapped);
     for (size_t i = 0; i < cpu_dec.size(); ++i) {
@@ -878,13 +884,13 @@ int test_vk03_grid_stride_workgroup_clamping(ftq_vulkan_ctx *vctx, const ftq_vul
     const uint32_t R70k = 70000u;
     ftq::OwnedTensor big_t = make_synthetic_tensor(R70k, 128u, 16u, FTQ_FLAG_ROW_TILE, FTQ_LUT_DEFAULT, FTQ_SCALE_FP16, 304u);
     auto big_v = big_t.view();
-    ftq_vulkan_tensor *vbig = nullptr;
+    ftq_weight *vbig = nullptr;
     CHECK(ftq_vulkan_tensor_create(vctx, &big_v, &vbig) == FTQ_OK, "vk03 create rows=70000");
     std::vector<float> big_gpu(size_t(R70k) * 128u, 0.0f);
     CHECK(ftq_vulkan_decode_f32(vctx, vbig, big_gpu.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk03 decode rows=70000");
     std::vector<float> big_cpu(128u);
     for (uint32_t row : {0u, 65535u, 65536u, 69999u}) {
-        CHECK(ftq_decode_f32(&big_v, row, row + 1u, big_cpu.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk03 cpu slice");
+        CHECK(ftq_test::cpu_decode_f32(&big_v, row, row + 1u, big_cpu.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk03 cpu slice");
         for (size_t c = 0; c < 128u; ++c) {
             CHECK(std::fabs(big_cpu[c] - big_gpu[size_t(row) * 128u + c]) <= 1e-5f * (1.0f + std::fabs(big_cpu[c])),
                   "vk03 rows=70000 decode matches CPU");
@@ -909,7 +915,7 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         ed.queue_family_index = 9999u;
         ed.get_instance_proc_addr = vkGetInstanceProcAddr;
         ed.get_device_proc_addr = vkGetDeviceProcAddr;
-        ftq_vulkan_ctx *bad = nullptr;
+        ftq_ctx *bad = nullptr;
         CHECK(ftq_vulkan_create_with_device(&ed, &bad) == FTQ_ERROR_INVALID_ARG && bad == nullptr,
               "vk04 invalid queue_family_index -> INVALID_ARG");
     }
@@ -926,7 +932,7 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         ed.get_instance_proc_addr = vkGetInstanceProcAddr;
         ed.get_device_proc_addr = vkGetDeviceProcAddr;
         ed.enabled_features.struct_size = sizeof(ftq_vulkan_features) + 8u;
-        ftq_vulkan_ctx *bad = nullptr;
+        ftq_ctx *bad = nullptr;
         CHECK(ftq_vulkan_create_with_device(&ed, &bad) == FTQ_ERROR_ABI_MISMATCH && bad == nullptr,
               "vk04 enabled_features.struct_size mismatch -> ABI_MISMATCH");
     }
@@ -945,9 +951,9 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         ed.enabled_features.subgroup_shuffle = 1u;
         ed.enabled_features.subgroup_arithmetic = 1u;
         ed.enabled_features.subgroup_size_control = 1u;
-        ftq_vulkan_ctx *ectx = nullptr;
+        ftq_ctx *ectx = nullptr;
         CHECK(ftq_vulkan_create_with_device(&ed, &ectx) == FTQ_OK && ectx != nullptr, "vk04 partial subgroup attach");
-        CHECK(!ectx->has_compute_full_subgroups && !ectx->can_require_sg32,
+        CHECK(!vk_test_ctx_impl(ectx)->has_compute_full_subgroups && !vk_test_ctx_impl(ectx)->can_require_sg32,
               "vk04 external device must not require full subgroups");
         ftq_vulkan_destroy(ectx);
     }
@@ -974,14 +980,14 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         CHECK(err_env.attach(true, true) == FTQ_OK, "vk07 attach");
         ftq::OwnedTensor t = make_synthetic_tensor(16u, 128u, 16u, 0u, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 707u);
         auto tv = t.view();
-        ftq_vulkan_tensor *vt = nullptr;
+        ftq_weight *vt = nullptr;
         CHECK(ftq_vulkan_tensor_create(err_env.ctx, &tv, &vt) == FTQ_OK, "vk07 tensor");
         ftq::OwnedTensor t_drop = make_synthetic_tensor(16u, 128u, 16u, 0u, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 709u);
         auto tv_drop = t_drop.view();
-        ftq_vulkan_tensor *vt_drop = nullptr;
+        ftq_weight *vt_drop = nullptr;
         CHECK(ftq_vulkan_tensor_create(err_env.ctx, &tv_drop, &vt_drop) == FTQ_OK && vt_drop != nullptr,
               "vk07 vt_drop tensor");
-        const VkBuffer drop_buf = vt_drop->owned_blob.buffer;
+        const VkBuffer drop_buf = vk_test_weight_owned_buf(vt_drop);
         hooks.wait_fences_calls = 0u;
         hooks.queue_wait_idle_calls = 0u;
         hooks.device_wait_idle_calls = 0u;
@@ -1016,20 +1022,19 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         CHECK(hooks.queue_wait_idle_calls == 1u && hooks.device_wait_idle_calls == 1u &&
               hooks.destroy_fence_calls == 0u,
               "vk07 does not destroy fence when both waits fail without DEVICE_LOST");
-        CHECK(err_env.ctx->pending_sync_head != nullptr &&
-              err_env.ctx->pending_sync_head->next == nullptr &&
-              err_env.ctx->pending_sync_head->fence != VK_NULL_HANDLE &&
-              err_env.ctx->pending_sync_head->cmd != VK_NULL_HANDLE &&
-              err_env.ctx->pending_sync_head->held_encoder != nullptr &&
-              err_env.ctx->pending_sync_head->n_held_buffers == 1u &&
-              err_env.ctx->pending_sync_head->held_buffers[0].buffer != VK_NULL_HANDLE,
-              "vk07 retains fence, cmd, encoder, and out_buf when both waits fail");
+        CHECK(vk_test_ctx_pending_sync_head(err_env.ctx) != nullptr &&
+              vk_test_ctx_pending_sync_head(err_env.ctx)->next == nullptr &&
+              vk_test_ctx_pending_sync_head(err_env.ctx)->fence != VK_NULL_HANDLE &&
+              vk_test_ctx_pending_sync_head(err_env.ctx)->cmd != VK_NULL_HANDLE &&
+              vk_test_ctx_pending_sync_head(err_env.ctx)->held_encoder != nullptr &&
+              vk_test_ctx_pending_sync_head(err_env.ctx)->n_held_buffers == 0u,
+              "vk07 retains fence, cmd, and encoder when both waits fail");
         ftq_vulkan_tensor_destroy(vt_drop);
-        CHECK(err_env.ctx->deferred_buffers_head != nullptr &&
-              err_env.ctx->deferred_buffers_head->buf.buffer == drop_buf,
+        CHECK(vk_test_ctx_impl(err_env.ctx)->deferred_buffers_head != nullptr &&
+              vk_test_ctx_impl(err_env.ctx)->deferred_buffers_head->buf.buffer == drop_buf,
               "vk07 defers destroyed tensor owned_blob while sync is pending");
 
-        const VkFence retained_fence = err_env.ctx->pending_sync_head->fence;
+        const VkFence retained_fence = vk_test_ctx_pending_sync_head(err_env.ctx)->fence;
         hooks.fail_device_wait_idle = false;
         hooks.fail_queue_wait_idle = false;
         hooks.fail_wait_fences = false;
@@ -1038,8 +1043,8 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         hooks.destroyed_fences.clear();
         CHECK(ftq_vulkan_decode_f32(err_env.ctx, vt, out.data(), FTQ_DECODE_DEFAULT) == FTQ_OK,
               "vk07 recovery decode succeeds and reclaims pending submission");
-        CHECK(err_env.ctx->pending_sync_head == nullptr &&
-              err_env.ctx->deferred_buffers_head == nullptr &&
+        CHECK(vk_test_ctx_pending_sync_head(err_env.ctx) == nullptr &&
+              vk_test_ctx_impl(err_env.ctx)->deferred_buffers_head == nullptr &&
               hooks.destroy_fence_calls >= 2u &&
               std::find(hooks.destroyed_fences.begin(), hooks.destroyed_fences.end(), retained_fence) !=
                   hooks.destroyed_fences.end(),
@@ -1060,11 +1065,11 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         CHECK(td_env.attach(true, true) == FTQ_OK, "vk07 td attach");
         ftq::OwnedTensor t_td = make_synthetic_tensor(16u, 128u, 16u, 0u, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 710u);
         auto tv_td = t_td.view();
-        ftq_vulkan_tensor *vt_td = nullptr;
+        ftq_weight *vt_td = nullptr;
         CHECK(ftq_vulkan_tensor_create(td_env.ctx, &tv_td, &vt_td) == FTQ_OK && vt_td != nullptr,
               "vk07 td tensor");
-        const VkBuffer td_buf = vt_td->owned_blob.buffer;
-        const VkDeviceMemory td_mem = vt_td->owned_blob.memory;
+        const VkBuffer td_buf = vk_test_weight_owned_buf(vt_td);
+        const VkDeviceMemory td_mem = vk_test_weight_owned_mem(vt_td);
         hooks.watch_buf = td_buf;
         hooks.watch_mem = td_mem;
         hooks.fail_wait_fences = true;
@@ -1075,8 +1080,8 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         CHECK(ftq_vulkan_decode_f32(td_env.ctx, vt_td, out.data(), FTQ_DECODE_DEFAULT) == FTQ_ERROR_BACKEND,
               "vk07 td unconfirmed decode fails cleanly");
         ftq_vulkan_tensor_destroy(vt_td);
-        CHECK(td_env.ctx->deferred_buffers_head != nullptr &&
-              td_env.ctx->deferred_buffers_head->buf.buffer == td_buf,
+        CHECK(vk_test_ctx_impl(td_env.ctx)->deferred_buffers_head != nullptr &&
+              vk_test_ctx_impl(td_env.ctx)->deferred_buffers_head->buf.buffer == td_buf,
               "vk07 td defers blob before context destroy");
         ftq_vulkan_destroy(td_env.ctx);
         td_env.ctx = nullptr;
@@ -1099,7 +1104,7 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         CHECK(cf_env.attach(true, true) == FTQ_OK, "vk07 cf attach");
         ftq::OwnedTensor t = make_synthetic_tensor(16u, 128u, 16u, 0u, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 708u);
         auto tv = t.view();
-        ftq_vulkan_tensor *vt = nullptr;
+        ftq_weight *vt = nullptr;
         CHECK(ftq_vulkan_tensor_create(cf_env.ctx, &tv, &vt) == FTQ_OK, "vk07 cf tensor");
         hooks.fail_create_fence = true;
         std::vector<float> out(16u * 128u);
@@ -1121,10 +1126,10 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         }
         ftq::OwnedTensor t = make_synthetic_tensor(128u, 128u, 16u, FTQ_FLAG_ROT_OUT_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 809u);
         auto tv = t.view();
-        ftq_vulkan_tensor *vt = nullptr;
+        ftq_weight *vt = nullptr;
         CHECK(ftq_vulkan_tensor_create(sm16_env.ctx, &tv, &vt) == FTQ_OK, "vk08 16k tensor");
         std::vector<float> cpu_out(128u * 128u), gpu_out(128u * 128u);
-        CHECK(ftq_decode_f32(&tv, 0, 0, cpu_out.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk08 16k cpu");
+        CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_out.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk08 16k cpu");
         CHECK(ftq_vulkan_decode_f32(sm16_env.ctx, vt, gpu_out.data(), FTQ_DECODE_DEFAULT) == FTQ_OK,
               "vk08 16k Fwht128Cols succeeds");
         for (size_t i = 0; i < cpu_out.size(); ++i) {
@@ -1145,7 +1150,7 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         }
         ftq::OwnedTensor t = make_synthetic_tensor(16u, 128u, 16u, FTQ_FLAG_ROT_OUT_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 808u);
         auto tv = t.view();
-        ftq_vulkan_tensor *vt = nullptr;
+        ftq_weight *vt = nullptr;
         CHECK(ftq_vulkan_tensor_create(sm_env.ctx, &tv, &vt) == FTQ_OK, "vk08 tensor");
         std::vector<float> out(16u * 128u);
         CHECK(ftq_vulkan_decode_f32(sm_env.ctx, vt, out.data(), FTQ_DECODE_DEFAULT) == FTQ_ERROR_UNSUPPORTED,
@@ -1155,7 +1160,7 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
     return 0;
 }
 
-int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vulkan_device_info &dinfo) {
+int test_vk09_vk11_vk12_vk14_core_regressions(ftq_ctx *vctx, const ftq_vulkan_device_info &dinfo) {
     CoreExtEnv env;
     CHECK(env.init_device(dinfo), "vk09 init_device");
     CHECK(env.attach(true, false) == FTQ_OK, "vk09 attach");
@@ -1173,15 +1178,15 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
         CHECK(bd0.init(env.pd, env.dev, 16u * 128u * sizeof(float), env.mp), "vk09 bd0");
         CHECK(bd1.init(env.pd, env.dev, 16u * 128u * sizeof(float), env.mp), "vk09 bd1");
         size_t ws_b = 0u, ws_a = 16u;
-        ftq_vulkan_tensor *wt = nullptr;
+        ftq_weight *wt = nullptr;
         std::memcpy(bblob.mapped, blob.data(), size_t(bsz));
         CHECK(ftq_vulkan_tensor_from_blob_buffer(env.ctx, blob.data(), ftq_vulkan_buffer_make(bblob.buf, 0u, bsz), &wt) == FTQ_OK, "vk09 wrap");
         CHECK(ftq_vulkan_workspace_size(env.ctx, FTQ_VULKAN_OP_DECODE, wt, 1u, FTQ_DECODE_DEFAULT, &ws_b, &ws_a) == FTQ_OK, "vk09 ws");
         CHECK(bscr.init(env.pd, env.dev, std::max<size_t>(ws_b, 256u) + 64u, env.mp), "vk09 bscr");
 
-        ftq_vulkan_encoder *enc = nullptr;
+        ftq_vk_encoder *enc = nullptr;
         CHECK(ftq_vulkan_encoder_create(env.ctx, &enc) == FTQ_OK, "vk09 enc");
-        CHECK(env.submit(enc, [&](ftq_vulkan_encoder *e) -> ftq_status {
+        CHECK(env.submit(enc, [&](ftq_vk_encoder *e) -> ftq_status {
             if (ftq_vulkan_encoder_set_scratch(e, ftq_vulkan_buffer_make(bscr.buf, 4u, bscr.size - 4u)) != FTQ_ERROR_BAD_ALIGNMENT) {
                 return FTQ_ERROR_BACKEND;
             }
@@ -1191,7 +1196,7 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
             return ftq_vulkan_encode_decode_f32(e, wt, ftq_vulkan_buffer_make(bd1.buf, 0u, bd1.size), 0, FTQ_DECODE_DEFAULT);
         }) == FTQ_OK, "vk09 scratch offset=4 rejected & back-to-back reuse succeeded");
         std::vector<float> cpu_dec(16u * 128u);
-        CHECK(ftq_decode_f32(&tv, 0, 0, cpu_dec.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk09 cpu");
+        CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_dec.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk09 cpu");
         const auto *g0 = static_cast<const float *>(bd0.mapped);
         const auto *g1 = static_cast<const float *>(bd1.mapped);
         for (size_t i = 0; i < cpu_dec.size(); ++i) {
@@ -1223,14 +1228,14 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
         CHECK(bdst.init(env.pd, env.dev, 32u * 128u * sizeof(float), env.mp), "vk11 bdst");
         std::memcpy(bblob.mapped, blob.data(), size_t(bsz));
 
-        ftq_vulkan_tensor *wt = nullptr;
+        ftq_weight *wt = nullptr;
         CHECK(ftq_vulkan_tensor_from_blob_buffer(env.ctx, blob.data(), ftq_vulkan_buffer_make(bblob.buf, 0u, bsz), &wt) == FTQ_OK, "vk11 wrap");
         auto *rm = reinterpret_cast<ftq_row_meta *>(static_cast<uint8_t *>(bblob.mapped) + lay.row_meta_offset);
-        ftq_vulkan_encoder *enc = nullptr;
+        ftq_vk_encoder *enc = nullptr;
         CHECK(ftq_vulkan_encoder_create(env.ctx, &enc) == FTQ_OK, "vk11 enc");
         auto check_zero_tile1 = [&](const char *why) -> int {
             std::memset(bdst.mapped, 0x5A, size_t(bdst.size));
-            CHECK(env.submit(enc, [&](ftq_vulkan_encoder *e) -> ftq_status {
+            CHECK(env.submit(enc, [&](ftq_vk_encoder *e) -> ftq_status {
                 return ftq_vulkan_encode_decode_f32(e, wt, ftq_vulkan_buffer_make(bdst.buf, 0u, bdst.size), 0, FTQ_DECODE_DEFAULT);
             }) == FTQ_OK, why);
             const auto *gd = static_cast<const float *>(bdst.mapped);
@@ -1265,11 +1270,11 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
             fp[r] = (r < 4u) ? std::ldexp(1.0f, -130) : ((r < 8u) ? std::ldexp(1.0f, -120) : 0.5f);
         }
         auto tv = tiny_t.view();
-        ftq_vulkan_tensor *vt = nullptr;
+        ftq_weight *vt = nullptr;
         CHECK(ftq_vulkan_tensor_create(vctx, &tv, &vt) == FTQ_OK, "vk12 tiny f32 tensor");
         std::vector<int8_t> cq(16u * 128u), gq(16u * 128u);
         std::vector<float> cs(16u), gs(16u);
-        CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 128, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk12 cpu tiny");
+        CHECK(ftq_test::cpu_dequant_i8(&tv, 0, 0, cq.data(), 128, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk12 cpu tiny");
         CHECK(ftq_vulkan_dequant_i8(vctx, vt, gq.data(), gs.data()) == FTQ_OK, "vk12 vk tiny");
         CHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "vk12 tiny f32 scale dequant_i8 bit-identical");
         for (uint32_t r = 0; r < 16u; ++r) {
@@ -1284,7 +1289,7 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
         }
         auto hv = h_t.view();
         CHECK(ftq_vulkan_tensor_create(vctx, &hv, &vt) == FTQ_OK, "vk12 fp16 subnormal tensor");
-        CHECK(ftq_dequant_i8(&hv, 0, 0, cq.data(), 128, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk12 cpu subn");
+        CHECK(ftq_test::cpu_dequant_i8(&hv, 0, 0, cq.data(), 128, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk12 cpu subn");
         CHECK(ftq_vulkan_dequant_i8(vctx, vt, gq.data(), gs.data()) == FTQ_OK, "vk12 vk subn");
         CHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "vk12 fp16 subnormal dequant_i8 bit-identical");
         for (uint32_t r = 0; r < 16u; ++r) {
@@ -1310,9 +1315,9 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
             }
             ref_fwht128_f32(fref.data(), s16, pre_sign != 0);
             ref_fwht128_f32(fref.data() + 128u, s16, pre_sign != 0);
-            ftq_vulkan_encoder *fw_enc = nullptr;
+            ftq_vk_encoder *fw_enc = nullptr;
             CHECK(ftq_vulkan_encoder_create(env.ctx, &fw_enc) == FTQ_OK, "vk12 tiny fwht enc");
-            CHECK(env.submit(fw_enc, [&](ftq_vulkan_encoder *e) -> ftq_status {
+            CHECK(env.submit(fw_enc, [&](ftq_vk_encoder *e) -> ftq_status {
                 return ftq_vulkan_encode_fwht128_batch_f32(
                     e, ftq_vulkan_buffer_make(bfw.buf, 0u, 2u * 128u * sizeof(float)),
                     2u, 128u, ftq_vulkan_buffer_make(bsgn.buf, 0u, 16u), pre_sign);
@@ -1343,8 +1348,8 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
         auto ov = ovf_t.view();
         std::vector<float> ext_cpu(16u * 128u), ext_sg1(16u * 128u), ext_sg0(16u * 128u);
         std::vector<float> ovf_cpu(16u * 128u), ovf_sg1(16u * 128u), ovf_sg0(16u * 128u);
-        CHECK(ftq_decode_f32(&ev, 0, 0, ext_cpu.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk12 ext cpu");
-        CHECK(ftq_decode_f32(&ov, 0, 0, ovf_cpu.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk12 ovf cpu");
+        CHECK(ftq_test::cpu_decode_f32(&ev, 0, 0, ext_cpu.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk12 ext cpu");
+        CHECK(ftq_test::cpu_decode_f32(&ov, 0, 0, ovf_cpu.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk12 ovf cpu");
         CHECK(ftq_vulkan_tensor_create(vctx, &ev, &vt) == FTQ_OK, "vk12 ext tensor");
         CHECK(ftq_vulkan_decode_f32(vctx, vt, ext_sg1.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk12 ext sg1");
         ftq_vulkan_tensor_destroy(vt);
@@ -1353,7 +1358,7 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
         ftq_vulkan_tensor_destroy(vt);
 
         EnvVarGuard nosg_guard("FTQ_VULKAN_NO_SUBGROUPS", "1");
-        ftq_vulkan_ctx *nosg_ctx = nullptr;
+        ftq_ctx *nosg_ctx = nullptr;
         CHECK(ftq_vulkan_create(-1, &nosg_ctx) == FTQ_OK, "vk12 nosg ctx");
         CHECK(ftq_vulkan_tensor_create(nosg_ctx, &ev, &vt) == FTQ_OK, "vk12 ext nosg tensor");
         CHECK(ftq_vulkan_decode_f32(nosg_ctx, vt, ext_sg0.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk12 ext sg0");
@@ -1378,10 +1383,10 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
         if (dinfo.active_features.shader_float16 && dinfo.active_features.storage_buffer_16bit) {
             ftq::OwnedTensor rt_t = make_synthetic_tensor(24u, 128u, 24u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP16, 1414u);
             auto rtv = rt_t.view();
-            ftq_vulkan_tensor *vt = nullptr;
+            ftq_weight *vt = nullptr;
             CHECK(ftq_vulkan_tensor_create(vctx, &rtv, &vt) == FTQ_OK, "vk14 row_tile f16 tensor");
             std::vector<uint16_t> cpu_h(24u * 128u), gpu_h(24u * 128u);
-            CHECK(ftq_decode_f16(&rtv, 0, 0, cpu_h.data(), 128 * sizeof(uint16_t), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk14 cpu f16");
+            CHECK(ftq_test::cpu_decode_f16(&rtv, 0, 0, cpu_h.data(), 128 * sizeof(uint16_t), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk14 cpu f16");
             CHECK(ftq_vulkan_decode_f16(vctx, vt, gpu_h.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk14 vk f16");
             for (size_t i = 0; i < cpu_h.size(); ++i) {
                 float fc = fp16_to_f32_local(cpu_h[i]);
@@ -1395,7 +1400,7 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
         {
             EnvVarGuard clear_uuid("FTQ_VULKAN_DEVICE_UUID", nullptr);
             EnvVarGuard empty_dev("FTQ_VULKAN_DEVICE", "");
-            ftq_vulkan_ctx *bad_ctx = nullptr;
+            ftq_ctx *bad_ctx = nullptr;
             CHECK(ftq_vulkan_create(-1, &bad_ctx) == FTQ_ERROR_INVALID_ARG && bad_ctx == nullptr,
                   "vk14 FTQ_VULKAN_DEVICE=\"\" -> INVALID_ARG");
         }
@@ -1409,11 +1414,137 @@ int test_vk09_vk11_vk12_vk14_core_regressions(ftq_vulkan_ctx *vctx, const ftq_vu
     }
     return 0;
 }
+
+int test_vk_v2_core_abi_and_op_check(ftq_ctx *vctx) {
+    const uint32_t R = 4u, C = 128u;
+    ftq::OwnedTensor ot = make_synthetic_tensor(R, C, 24u, FTQ_FLAG_ROT_IN_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP16, 4242u);
+    auto tv = ot.view();
+
+    ftq_sections dummy_sec{};
+    ftq_sections_init(&dummy_sec);
+    ftq_weight_bind_desc bsec{};
+    ftq_weight_bind_desc_init(&bsec);
+    bsec.flags = FTQ_BIND_FROM_SECTIONS;
+    bsec.fmt = &tv.fmt;
+    bsec.sections = &dummy_sec;
+    ftq_weight *w_sec = nullptr;
+    CHECK(ftq_weight_bind(vctx, &bsec, &w_sec) == FTQ_ERROR_UNSUPPORTED && w_sec == nullptr,
+          "v2_core FTQ_BIND_FROM_SECTIONS rejected");
+
+    ftq_weight_bind_desc bhost{};
+    ftq_weight_bind_desc_init(&bhost);
+    bhost.flags = FTQ_BIND_FROM_HOST_TENSOR;
+    bhost.host_tensor = &tv;
+    ftq_weight *w = nullptr;
+    CHECK(ftq_weight_bind(vctx, &bhost, &w) == FTQ_OK && w != nullptr, "v2_core bind host tensor");
+
+    ftq_weight_info wi{};
+    ftq_weight_info_init(&wi);
+    CHECK(ftq_weight_get_info(w, &wi) == FTQ_OK && wi.backend == FTQ_BACKEND_VULKAN &&
+          wi.fmt.rows == R && wi.fmt.cols == C && wi.padded_cols >= C,
+          "v2_core weight_get_info");
+
+    // 1) op_check for FTQ_OP_DECODE: I8 requires FTQ_DOMAIN_STORED.
+    {
+        ftq_decode_op dop{};
+        ftq_decode_op_init(&dop);
+        dop.dst_dtype = FTQ_DTYPE_I8;
+        dop.domain = FTQ_DOMAIN_LOGICAL;
+        ftq_op_check_arg arg{};
+        ftq_op_check_arg_init(&arg, FTQ_OP_DECODE);
+        arg.weight = w;
+        arg.op_desc = &dop;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(vctx, &arg, &req) == FTQ_OK &&
+              req.supported == 0u && req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+              "v2_core op_check decode I8 logical rejected");
+
+        dop.domain = FTQ_DOMAIN_STORED;
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(vctx, &arg, &req) == FTQ_OK &&
+              req.supported == 1u && req.reject_reason == FTQ_OK && req.scratch_bytes > 0u,
+              "v2_core op_check decode I8 stored supported");
+    }
+
+    // 2) op_check for FTQ_OP_GET_ROWS: STRICT_OOB -> UNSUPPORTED.
+    {
+        ftq_get_rows_op gop{};
+        ftq_get_rows_op_init(&gop);
+        gop.n_rows = 2u;
+        gop.flags = FTQ_GET_ROWS_STRICT_OOB;
+        ftq_op_check_arg arg{};
+        ftq_op_check_arg_init(&arg, FTQ_OP_GET_ROWS);
+        arg.weight = w;
+        arg.op_desc = &gop;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(vctx, &arg, &req) == FTQ_OK &&
+              req.supported == 0u && req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+              "v2_core op_check get_rows STRICT_OOB unsupported");
+
+        gop.flags = FTQ_GET_ROWS_DEFAULT;
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(vctx, &arg, &req) == FTQ_OK &&
+              req.supported == 1u && req.reject_reason == FTQ_OK,
+              "v2_core op_check get_rows default supported");
+    }
+
+    // 3) op_check & sync dispatch for FTQ_OP_FWHT128 (stream == 0).
+    {
+        ftq_fwht128_op fop{};
+        ftq_fwht128_op_init(&fop);
+        fop.dtype = FTQ_DTYPE_I8;
+        fop.batch = 2u;
+        fop.padded_width = 128u;
+        ftq_op_check_arg arg{};
+        ftq_op_check_arg_init(&arg, FTQ_OP_FWHT128);
+        arg.op_desc = &fop;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(vctx, &arg, &req) == FTQ_OK &&
+              req.supported == 0u && req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+              "v2_core op_check fwht128 I8 unsupported");
+
+        fop.dtype = FTQ_DTYPE_F32;
+        std::vector<float> hdata(256u);
+        for (size_t i = 0; i < hdata.size(); ++i) hdata[i] = 0.25f * float(int(i % 17u) - 8);
+        std::vector<float> href = hdata;
+        uint8_t s16[16];
+        for (int i = 0; i < 16; ++i) s16[i] = static_cast<uint8_t>(0x5Au ^ (i * 19));
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            ftq_fwht128_f32(href.data() + size_t(b) * 128u, 1u, s16, 1);
+        }
+
+        detail::HostIoBuf dbuf, sbuf;
+        CHECK(dbuf.alloc(vctx, hdata.size() * sizeof(float), hdata.data()) == FTQ_OK, "v2_core fwht dbuf");
+        CHECK(sbuf.alloc(vctx, sizeof(s16), s16) == FTQ_OK, "v2_core fwht sbuf");
+        fop.data = dbuf.as_buf(hdata.size() * sizeof(float));
+        fop.signs = sbuf.as_buf(sizeof(s16));
+        fop.pre_sign = 1u;
+
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(vctx, &arg, &req) == FTQ_OK &&
+              req.supported == 1u && req.reject_reason == FTQ_OK,
+              "v2_core op_check fwht128 F32 supported");
+
+        ftq_cmd cmd = ftq_cmd_vulkan(nullptr, ftq_buf_null());
+        CHECK(ftq_fwht128(vctx, &cmd, &fop) == FTQ_OK, "v2_core sync ftq_fwht128");
+        const float *got = static_cast<const float *>(dbuf.mapped);
+        for (size_t i = 0; i < href.size(); ++i) {
+            CHECK(std::fabs(got[i] - href[i]) <= 1e-4f * (1.0f + std::fabs(href[i])),
+                  "v2_core sync fwht128 matches CPU");
+        }
+    }
+
+    ftq_weight_destroy(w);
+    return 0;
+}
 } // namespace
 
 int ftq_test_vulkan_core(void) {
     ftq::ThreadPool pool(4);
-    ftq_vulkan_ctx *vctx = nullptr;
+    ftq_ctx *vctx = nullptr;
     ftq_status vst = ftq_vulkan_create(-1, &vctx);
     if (vst == FTQ_ERROR_UNSUPPORTED && std::getenv("FTQ_ALLOW_NO_GPU") != nullptr) {
         printf("[SKIP] Vulkan GPU unavailable (FTQ_ALLOW_NO_GPU=1)\n");
@@ -1458,12 +1589,12 @@ int ftq_test_vulkan_core(void) {
             enc = make_synthetic_tensor(mR, mC, q3, flg, lk, sk, 1000u + q3);
         }
         auto tv = enc.view();
-        ftq_vulkan_tensor *vt = nullptr;
+        ftq_weight *vt = nullptr;
         CHECK(ftq_vulkan_tensor_create(vctx, &tv, &vt) == FTQ_OK, "vulkan_tensor_create");
 
         /* KEEP_ROTATED decode must be bit-identical to CPU */
         std::vector<float> cpu_rot((size_t)mR * mC), gpu_rot((size_t)mR * mC);
-        CHECK(ftq_decode_f32(&tv, 0, 0, cpu_rot.data(), (ptrdiff_t)mC * sizeof(float),
+        CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_rot.data(), (ptrdiff_t)mC * sizeof(float),
                              FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu dec rot");
         CHECK(ftq_vulkan_decode_f32(vctx, vt, gpu_rot.data(), FTQ_DECODE_KEEP_ROTATED) == FTQ_OK, "vk dec rot");
         CHECK(std::memcmp(cpu_rot.data(), gpu_rot.data(), cpu_rot.size() * sizeof(float)) == 0,
@@ -1471,7 +1602,7 @@ int ftq_test_vulkan_core(void) {
 
         /* Unrotated logical decode */
         std::vector<float> cpu_dec((size_t)mR * mC), gpu_dec((size_t)mR * mC);
-        CHECK(ftq_decode_f32(&tv, 0, 0, cpu_dec.data(), (ptrdiff_t)mC * sizeof(float),
+        CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_dec.data(), (ptrdiff_t)mC * sizeof(float),
                              FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu dec");
         CHECK(ftq_vulkan_decode_f32(vctx, vt, gpu_dec.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk dec");
         double max_diff = 0.0, norm = 0.0;
@@ -1484,7 +1615,7 @@ int ftq_test_vulkan_core(void) {
         /* F16 decode parity on subset */
         if ((q3 & 7u) == 0u) {
             std::vector<uint16_t> cpu_h((size_t)mR * mC), gpu_h((size_t)mR * mC);
-            CHECK(ftq_decode_f16(&tv, 0, 0, cpu_h.data(), (ptrdiff_t)mC * sizeof(uint16_t),
+            CHECK(ftq_test::cpu_decode_f16(&tv, 0, 0, cpu_h.data(), (ptrdiff_t)mC * sizeof(uint16_t),
                                  FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu dec f16");
             CHECK(ftq_vulkan_decode_f16(vctx, vt, gpu_h.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk dec f16");
             for (size_t i = 0; i < cpu_h.size(); ++i) {
@@ -1498,7 +1629,7 @@ int ftq_test_vulkan_core(void) {
         if (q3 == 8u || q3 == 16u || q3 == 20u || q3 == 24u || q3 == 32u || q3 == 40u || q3 == 48u || q3 == 64u) {
             std::vector<int8_t> cpu_q8((size_t)mR * mC), gpu_q8((size_t)mR * mC);
             std::vector<float> cpu_sc(mR), gpu_sc(mR);
-            CHECK(ftq_dequant_i8(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)mC, cpu_sc.data(),
+            CHECK(ftq_test::cpu_dequant_i8(&tv, 0, 0, cpu_q8.data(), (ptrdiff_t)mC, cpu_sc.data(),
                                  FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu dq_i8");
             CHECK(ftq_vulkan_dequant_i8(vctx, vt, gpu_q8.data(), gpu_sc.data()) == FTQ_OK, "vk dq_i8");
             CHECK(std::memcmp(cpu_q8.data(), gpu_q8.data(), cpu_q8.size()) == 0,
@@ -1524,11 +1655,11 @@ int ftq_test_vulkan_core(void) {
         enc.row_meta[0].fine_delta = 0.0f;
         enc.row_meta[1].fine_delta = 0.1f;
         auto tv = enc.view();
-        ftq_vulkan_tensor *vt = nullptr;
+        ftq_weight *vt = nullptr;
         CHECK(ftq_vulkan_tensor_create(vctx, &tv, &vt) == FTQ_OK, "vk mixed var-rate");
         std::vector<int8_t> cq(32 * 32), gq(32 * 32);
         std::vector<float> cs(32), gs(32);
-        CHECK(ftq_dequant_i8(&tv, 0, 0, cq.data(), 32, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu var dq");
+        CHECK(ftq_test::cpu_dequant_i8(&tv, 0, 0, cq.data(), 32, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu var dq");
         CHECK(ftq_vulkan_dequant_i8(vctx, vt, gq.data(), gs.data()) == FTQ_OK, "vk var dq");
         if (std::memcmp(cq.data(), gq.data(), cq.size()) != 0) {
             for (int r = 0; r < 32; ++r) {
@@ -1556,7 +1687,7 @@ int ftq_test_vulkan_core(void) {
             CHECK(ftq_vulkan_tensor_create(vctx, &tvo, &vt) == FTQ_OK, "vk grid overflow");
             std::vector<int8_t> coq(17 * 19), goq(17 * 19);
             std::vector<float> cos(17), gos(17);
-            CHECK(ftq_dequant_i8(&tvo, 0, 0, coq.data(), 19, cos.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu ovf dq");
+            CHECK(ftq_test::cpu_dequant_i8(&tvo, 0, 0, coq.data(), 19, cos.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu ovf dq");
             CHECK(ftq_vulkan_dequant_i8(vctx, vt, goq.data(), gos.data()) == FTQ_OK, "vk ovf dq");
             CHECK(std::memcmp(coq.data(), goq.data(), coq.size()) == 0, "Vulkan overflow fallback dequant_i8 bit-identical");
             for (int r = 0; r < 17; ++r) {
@@ -1572,7 +1703,7 @@ int ftq_test_vulkan_core(void) {
         CHECK(ftq_vulkan_tensor_create(vctx, &tvp, &vt) == FTQ_OK, "vk padded");
         std::vector<float> cpu_pad(32 * 32, std::numeric_limits<float>::quiet_NaN());
         std::vector<float> gpu_pad(32 * 32, std::numeric_limits<float>::quiet_NaN());
-        CHECK(ftq_decode_f32(&tvp, 0, 0, cpu_pad.data(), 32 * (ptrdiff_t)sizeof(float),
+        CHECK(ftq_test::cpu_decode_f32(&tvp, 0, 0, cpu_pad.data(), 32 * (ptrdiff_t)sizeof(float),
                              FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK, "cpu padded");
         CHECK(ftq_vulkan_decode_f32(vctx, vt, gpu_pad.data(), FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED) == FTQ_OK, "vk padded");
         CHECK(std::memcmp(cpu_pad.data(), gpu_pad.data(), cpu_pad.size() * sizeof(float)) == 0,
@@ -1588,7 +1719,7 @@ int ftq_test_vulkan_core(void) {
         auto tvc = enc_c.view();
         CHECK(ftq_vulkan_tensor_create(vctx, &tvc, &vt) == FTQ_OK, "vk custom lut");
         std::vector<float> cc(32 * 32), gc(32 * 32);
-        CHECK(ftq_decode_f32(&tvc, 0, 0, cc.data(), 32 * (ptrdiff_t)sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu custom");
+        CHECK(ftq_test::cpu_decode_f32(&tvc, 0, 0, cc.data(), 32 * (ptrdiff_t)sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu custom");
         CHECK(ftq_vulkan_decode_f32(vctx, vt, gc.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk custom");
         CHECK(std::memcmp(cc.data(), gc.data(), cc.size() * sizeof(float)) == 0, "Vulkan custom INT8 LUT decode bit-identical");
         ftq_vulkan_tensor_destroy(vt);
@@ -1602,14 +1733,14 @@ int ftq_test_vulkan_core(void) {
             for (size_t i = 0; i < Wr.size(); ++i) Wr[i] = std::sin(float(i) * 0.13f);
             auto enc = ftq::encode_f32(Wr.data(), rR, rC, 16u, flg, FTQ_QUALITY_FAST, &pool);
             auto tv = enc.view();
-            ftq_vulkan_tensor *vt = nullptr;
+            ftq_weight *vt = nullptr;
             CHECK(ftq_vulkan_tensor_create(vctx, &tv, &vt) == FTQ_OK, "vk get_rows tensor");
 
             std::vector<int32_t> ids = {0, 18, -1, 7, 100, 3};
             std::vector<int32_t> valid_ids = {0, 18, 0, 7, 0, 3};
             std::vector<float> ref(valid_ids.size() * rC, 0.0f);
-            CHECK(ftq_get_rows_f32(&tv, valid_ids.data(), (uint32_t)valid_ids.size(), ref.data(),
-                                   (ptrdiff_t)rC * sizeof(float), nullptr) == FTQ_OK, "cpu get_rows");
+            CHECK(ftq_test::cpu_get_rows_f32(&tv, valid_ids.data(), (uint32_t)valid_ids.size(), ref.data(),
+                                   (ptrdiff_t)rC * sizeof(float), 0u, nullptr) == FTQ_OK, "cpu get_rows");
             std::fill(ref.begin() + 2 * rC, ref.begin() + 3 * rC, 0.0f);
             std::fill(ref.begin() + 4 * rC, ref.begin() + 5 * rC, 0.0f);
 
@@ -1758,7 +1889,7 @@ int ftq_test_vulkan_core(void) {
             ed.enabled_features.subgroup_shuffle = 1u;
             ed.enabled_features.push_descriptor = 0u; /* force descriptor-pool arena fallback */
 
-            ftq_vulkan_ctx *ectx = nullptr;
+            ftq_ctx *ectx = nullptr;
             CHECK(ftq_vulkan_create_with_device(&ed, &ectx) == FTQ_OK && ectx != nullptr, "create_with_device");
 
             /* Serialize a VAR_RATE + ROT_BOTH_128 tensor (rows=64 pads to 128 -> 8 tile rows) into a .ftq blob at non-zero byte offset 80 */
@@ -1785,7 +1916,7 @@ int ftq_test_vulkan_core(void) {
             CHECK(sign_buf.init(target_pd, ext_dev, 16 + 64, mp), "sign ExtHostBuf");
             std::memcpy(static_cast<uint8_t *>(blob_buf.mapped) + blob_off, blob.data(), bsz);
 
-            ftq_vulkan_tensor *bt = nullptr;
+            ftq_weight *bt = nullptr;
             CHECK(ftq_vulkan_tensor_from_blob_buffer(
                       ectx, blob.data(), ftq_vulkan_buffer_make(blob_buf.buf, blob_off, bsz), &bt) == FTQ_OK,
                   "tensor_from_blob_buffer");
@@ -1827,7 +1958,7 @@ int ftq_test_vulkan_core(void) {
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             CHECK(vkBeginCommandBuffer(cmd, &cbbi) == VK_SUCCESS, "vkBeginCommandBuffer");
 
-            ftq_vulkan_encoder *venc = nullptr;
+            ftq_vk_encoder *venc = nullptr;
             CHECK(ftq_vulkan_encoder_create(ectx, &venc) == FTQ_OK, "encoder_create");
             CHECK(ftq_vulkan_encoder_begin(venc, cmd) == FTQ_OK, "encoder_begin");
             CHECK(ftq_vulkan_encoder_set_scratch(venc, ftq_vulkan_buffer_make(scratch_buf.buf, 0, scratch_buf.size)) == FTQ_OK,
@@ -1852,7 +1983,7 @@ int ftq_test_vulkan_core(void) {
             CHECK(ftq_vulkan_encoder_retire(venc) == FTQ_OK, "encoder_retire");
 
             std::vector<float> cpu_dec(64 * 128);
-            CHECK(ftq_decode_f32(&tv, 0, 0, cpu_dec.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_dec.data(), 128 * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
                   "cpu blob dec");
             const auto *gpu_dec = reinterpret_cast<const float *>(static_cast<const uint8_t *>(dst_buf.mapped) + 32);
             double md = 0.0, nm = 0.0;
@@ -1882,6 +2013,7 @@ int ftq_test_vulkan_core(void) {
     CHECK(test_vk03_grid_stride_workgroup_clamping(vctx, dinfo) == 0, "VK-03 regression");
     CHECK(test_vk04_vk07_vk08_validation_and_limits(dinfo) == 0, "VK-04/07/08 regression");
     CHECK(test_vk09_vk11_vk12_vk14_core_regressions(vctx, dinfo) == 0, "VK-09/11/12/14 regression");
+    CHECK(test_vk_v2_core_abi_and_op_check(vctx) == 0, "v2 core ABI & op_check");
 
     ftq_vulkan_destroy(vctx);
     printf("[PASS] Vulkan Core (57 rates, rotations, var-rate, custom LUT, dequant_i8, get_rows, ext device, blob wrap, encoder, VK-01..14 regressions)\n");

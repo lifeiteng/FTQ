@@ -2,9 +2,10 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "test_common.hpp"
-#include "ftq/ftq_vulkan.h"
-#include "../../src/vulkan/ftq_vulkan_internal.hpp"
+#include "test_vulkan_v2_helpers.hpp"
 #include <vulkan/vulkan.h>
+
+using namespace ftq_vulkan_test;
 
 #include <algorithm>
 #include <cmath>
@@ -133,8 +134,8 @@ struct VkMoeEnv {
     uint32_t qfi = 0;
     VkCommandPool cpool = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mp{};
-    ftq_vulkan_ctx *ctx = nullptr;
-    ftq_vulkan_encoder *enc = nullptr;
+    ftq_ctx *ctx = nullptr;
+    ftq_vk_encoder *enc = nullptr;
     bool last_had_scratch_fallback = false;
 
     ~VkMoeEnv() {
@@ -312,14 +313,18 @@ struct VkMoeEnv {
         vkBeginCommandBuffer(cmd, &bi);
         if (ftq_vulkan_encoder_begin(enc, cmd) != FTQ_OK) return false;
         if (scratch.buffer != VK_NULL_HANDLE && ftq_vulkan_encoder_set_scratch(enc, scratch) != FTQ_OK) return false;
-        if (fn(enc) != FTQ_OK) return false;
+        ftq_status fn_st = fn(enc);
+        if (fn_st != FTQ_OK) {
+            std::fprintf(stderr, "VkMoeEnv::submit fn failed with status=%d\n", int(fn_st));
+            return false;
+        }
         if (ftq_vulkan_encoder_end(enc) != FTQ_OK) return false;
         vkEndCommandBuffer(cmd);
         VkSubmitInfo si{}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1u; si.pCommandBuffers = &cmd;
         if (vkQueueSubmit(queue, 1u, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
         if (vkQueueWaitIdle(queue) != VK_SUCCESS) return false;
-        last_had_scratch_fallback = !enc->used_scratches.empty();
+        last_had_scratch_fallback = !vk_test_enc_used_scratches_empty(enc);
         if (ftq_vulkan_encoder_retire(enc) != FTQ_OK) return false;
         vkFreeCommandBuffers(dev, cpool, 1u, &cmd);
         return true;
@@ -377,7 +382,7 @@ int test_vk02_moe_route_map_over_256_slots(const ftq_vulkan_device_info &dinfo) 
           env.alloc_buf(n_tokens * top_k * rows * sizeof(float), by), "vk02 moe bufs");
     std::memcpy(bblob.mapped, pk.blobs.data(), pk.blobs.size());
 
-    ftq_vulkan_moe_table *tbl = nullptr;
+    ftq_moe_table *tbl = nullptr;
     CHECK(ftq_vulkan_moe_table_from_blob_buffer(env.ctx, n_slots, pk.headers64.data(), bblob.slice(), 0u, &tbl) == FTQ_OK, "vk02 moe tbl");
 
     auto *pids = static_cast<int32_t *>(bids.mapped);
@@ -400,10 +405,10 @@ int test_vk02_moe_route_map_over_256_slots(const ftq_vulkan_device_info &dinfo) 
     CHECK(ftq_vulkan_moe_workspace_size(env.ctx, tbl, &desc, &ws_b, &ws_a) == FTQ_OK, "vk02 moe ws");
     CHECK(env.alloc_buf(std::max<size_t>(ws_b, 256u), bscr), "vk02 moe bscr");
 
-    CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+    CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
         return ftq_vulkan_encode_moe_gemm_f32(e, tbl, &desc, bids.slice(), ftq_vulkan_buffer_null(), bx.slice(), by.slice());
     }), "vk02 moe submit");
-    CHECK(env.enc->used_scratches.empty(), "vk02 moe scratch sufficient");
+    CHECK(vk_test_enc_used_scratches_empty(env.enc), "vk02 moe scratch sufficient");
 
     const auto *py = static_cast<const float *>(by.mapped);
     std::vector<float> row_ref(rows);
@@ -415,7 +420,7 @@ int test_vk02_moe_route_map_over_256_slots(const ftq_vulkan_device_info &dinfo) 
                 for (uint32_t r = 0; r < rows; ++r) CHECK(got[r] == 0.0f, "vk02 moe >256 missing zero");
             } else {
                 auto tv = pk.slots[size_t(sl)].view();
-                CHECK(ftq_gemv_f32(&tv, px + t * cols, row_ref.data(), nullptr) == FTQ_OK, "vk02 moe cpu");
+                CHECK(ftq_test::cpu_gemv_f32(&tv, px + t * cols, row_ref.data(), nullptr) == FTQ_OK, "vk02 moe cpu");
                 for (uint32_t r = 0; r < rows; ++r) {
                     CHECK(std::fabs(row_ref[r] - got[r]) <= 5e-4f * (1.0f + std::fabs(row_ref[r])), "vk02 moe >256 slots matches CPU");
                 }
@@ -452,7 +457,7 @@ int test_vk03_moe_large_pairs_over_65535(const ftq_vulkan_device_info &dinfo) {
     auto *pb = static_cast<float *>(bbias.mapped);
     for (uint32_t r = 0; r < rows; ++r) pb[r] = 0.1f * float(r);
 
-    ftq_vulkan_moe_table *tbl = nullptr;
+    ftq_moe_table *tbl = nullptr;
     CHECK(ftq_vulkan_moe_table_from_blob_buffer(env.ctx, n_slots, pk.headers64.data(), bblob.slice(), 0u, &tbl) == FTQ_OK, "vk03 moe tbl");
 
     ftq_moe_gemm_desc desc{};
@@ -469,7 +474,7 @@ int test_vk03_moe_large_pairs_over_65535(const ftq_vulkan_device_info &dinfo) {
     size_t ws_b = 0u, ws_a = 16u;
     CHECK(ftq_vulkan_moe_workspace_size(env.ctx, tbl, &desc, &ws_b, &ws_a) == FTQ_OK, "vk03 moe ws");
     CHECK(env.alloc_buf(ws_b, bscr), "vk03 moe bscr");
-    CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+    CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
         return ftq_vulkan_encode_moe_gemm_f32_with_epilogue(
             e, tbl, nullptr, &desc, bids.slice(), ftq_vulkan_buffer_null(),
             bx.slice(), bbias.slice(), ftq_vulkan_buffer_null(), &ep, by.slice());
@@ -486,7 +491,7 @@ int test_vk03_moe_large_pairs_over_65535(const ftq_vulkan_device_info &dinfo) {
                 for (uint32_t r = 0; r < rows; ++r) CHECK(got[r] == 0.0f, "vk03 moe >65535 zero_missing");
             } else {
                 auto tv = pk.slots[size_t(sl)].view();
-                CHECK(ftq_gemv_f32(&tv, px + size_t(t) * cols, row_ref.data(), nullptr) == FTQ_OK, "vk03 moe cpu");
+                CHECK(ftq_test::cpu_gemv_f32(&tv, px + size_t(t) * cols, row_ref.data(), nullptr) == FTQ_OK, "vk03 moe cpu");
                 for (uint32_t r = 0; r < rows; ++r) {
                     float rv = row_ref[r] + pb[r];
                     CHECK(std::fabs(rv - got[r]) <= 5e-4f * (1.0f + std::fabs(rv)), "vk03 moe >65535 matches CPU");
@@ -519,14 +524,14 @@ int test_vk03_moe_large_pairs_over_65535(const ftq_vulkan_device_info &dinfo) {
     auto *cpp = static_cast<float *>(cp.mapped);
     for (uint32_t i = 0; i < nt * 128u; ++i) cpx[i] = std::sin(0.08f * float(i));
     for (uint32_t i = 0; i < nt * tk; ++i) { cpids[i] = int32_t(i & 1u); cpp[i] = 0.5f; }
-    ftq_vulkan_moe_table *ctbl = nullptr;
+    ftq_moe_table *ctbl = nullptr;
     CHECK(ftq_vulkan_moe_table_from_blob_buffer(cenv.ctx, 2u, cpk.headers64.data(), cb.slice(), 0u, &ctbl) == FTQ_OK, "vk03 ctbl");
     ftq_moe_gemm_desc cdesc{};
     ftq_moe_gemm_desc_init(&cdesc);
     cdesc.n_tokens = nt; cdesc.top_k = tk; cdesc.n_x_slots = 1u;
     CHECK(ftq_vulkan_moe_workspace_size(cenv.ctx, ctbl, &cdesc, &ws_b, &ws_a) == FTQ_OK, "vk03 cws");
     CHECK(cenv.alloc_buf(ws_b, cscr), "vk03 cscr");
-    CHECK(cenv.submit(cscr.slice(), [&](ftq_vulkan_encoder *e) {
+    CHECK(cenv.submit(cscr.slice(), [&](ftq_vk_encoder *e) {
         return ftq_vulkan_encode_moe_gemm_f32_weighted_reduce(
             e, ctbl, &cdesc, cids.slice(), ftq_vulkan_buffer_null(), cx.slice(),
             cp.slice(), 0u, 0u, ftq_vulkan_buffer_null(), 0u, cy.slice(), 0u);
@@ -536,8 +541,8 @@ int test_vk03_moe_large_pairs_over_65535(const ftq_vulkan_device_info &dinfo) {
     for (uint32_t t = 0; t < nt; ++t) {
         auto tv0 = cpk.slots[0].view();
         auto tv1 = cpk.slots[1].view();
-        CHECK(ftq_gemv_f32(&tv0, cpx + t * 128u, r0.data(), nullptr) == FTQ_OK, "vk03 r0");
-        CHECK(ftq_gemv_f32(&tv1, cpx + t * 128u, r1.data(), nullptr) == FTQ_OK, "vk03 r1");
+        CHECK(ftq_test::cpu_gemv_f32(&tv0, cpx + t * 128u, r0.data(), nullptr) == FTQ_OK, "vk03 r0");
+        CHECK(ftq_test::cpu_gemv_f32(&tv1, cpx + t * 128u, r1.data(), nullptr) == FTQ_OK, "vk03 r1");
         for (uint32_t r = 0; r < 16u; ++r) {
             float rv = 0.5f * r0[r] + 0.5f * r1[r];
             CHECK(std::fabs(rv - cpy[t * 16u + r]) <= 5e-4f * (1.0f + std::fabs(rv)), "vk03 clamped weighted_reduce matches CPU");
@@ -569,7 +574,7 @@ int test_vk03_moe_large_pairs_over_65535(const ftq_vulkan_device_info &dinfo) {
             ypids[t] = int32_t(t & 1u);
             for (uint32_t c = 0; c < 128u; ++c) ypx[t * 128u + c] = std::cos(0.05f * float(t * 128u + c));
         }
-        ftq_vulkan_moe_table *ytbl = nullptr;
+        ftq_moe_table *ytbl = nullptr;
         CHECK(ftq_vulkan_moe_table_from_blob_buffer(yenv.ctx, 2u, ypk.headers64.data(), yb.slice(), 0u, &ytbl) == FTQ_OK, "vk03 ytbl");
         for (uint32_t nt_run : {1u, nt_batch}) {
             ftq_moe_gemm_desc yd{};
@@ -578,7 +583,7 @@ int test_vk03_moe_large_pairs_over_65535(const ftq_vulkan_device_info &dinfo) {
             size_t yws = 0u, ywa = 16u;
             CHECK(ftq_vulkan_moe_workspace_size(yenv.ctx, ytbl, &yd, &yws, &ywa) == FTQ_OK, "vk03 yws");
             CHECK(yenv.alloc_buf(yws, yscr), "vk03 yscr");
-            CHECK(yenv.submit(yscr.slice(), [&](ftq_vulkan_encoder *e) {
+            CHECK(yenv.submit(yscr.slice(), [&](ftq_vk_encoder *e) {
                 return ftq_vulkan_encode_moe_gemm_f32(e, ytbl, &yd, yids.slice(), ftq_vulkan_buffer_null(), yx.slice(), yy.slice());
             }), "vk03 y-clamped gemv/gemm submit");
             CHECK(!yenv.last_had_scratch_fallback, "vk03 y-clamped zero fallback alloc");
@@ -586,7 +591,7 @@ int test_vk03_moe_large_pairs_over_65535(const ftq_vulkan_device_info &dinfo) {
             std::vector<float> yref(128u);
             for (uint32_t t = 0; t < nt_run; ++t) {
                 auto tv = ypk.slots[size_t(t & 1u)].view();
-                CHECK(ftq_gemv_f32(&tv, ypx + t * 128u, yref.data(), nullptr) == FTQ_OK, "vk03 y-clamped cpu");
+                CHECK(ftq_test::cpu_gemv_f32(&tv, ypx + t * 128u, yref.data(), nullptr) == FTQ_OK, "vk03 y-clamped cpu");
                 for (uint32_t r = 0; r < 128u; ++r) {
                     CHECK(std::fabs(yref[r] - ypy[t * 128u + r]) <= 5e-4f * (1.0f + std::fabs(yref[r])), "vk03 y-clamped matches CPU");
                 }
@@ -597,7 +602,7 @@ int test_vk03_moe_large_pairs_over_65535(const ftq_vulkan_device_info &dinfo) {
     return 0;
 }
 
-int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vulkan_device_info &dinfo) {
+int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_ctx *sctx, const ftq_vulkan_device_info &dinfo) {
     /* VK-07: moe_check_shared_signs match (1) and mismatch (0) on standalone context */
     {
         for (bool share_signs : {true, false}) {
@@ -609,21 +614,22 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
             bci.size = pk.blobs.size() + 64u;
             bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
             bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            CHECK(sctx->vk.vkCreateBuffer(sctx->device, &bci, nullptr, &vbuf) == VK_SUCCESS, "vk07 create buf");
+            auto *sctx_i = vk_test_ctx_impl(sctx);
+            CHECK(sctx_i->vk.vkCreateBuffer(sctx_i->device, &bci, nullptr, &vbuf) == VK_SUCCESS, "vk07 create buf");
             VkMemoryRequirements mr{};
-            sctx->vk.vkGetBufferMemoryRequirements(sctx->device, vbuf, &mr);
-            uint32_t mt = find_host_mem(sctx->mem_props, mr.memoryTypeBits);
+            sctx_i->vk.vkGetBufferMemoryRequirements(sctx_i->device, vbuf, &mr);
+            uint32_t mt = find_host_mem(sctx_i->mem_props, mr.memoryTypeBits);
             CHECK(mt != UINT32_MAX, "vk07 host mem");
             VkMemoryAllocateInfo mai{}; mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
             mai.allocationSize = mr.size; mai.memoryTypeIndex = mt;
-            CHECK(sctx->vk.vkAllocateMemory(sctx->device, &mai, nullptr, &vmem) == VK_SUCCESS, "vk07 alloc");
-            CHECK(sctx->vk.vkBindBufferMemory(sctx->device, vbuf, vmem, 0u) == VK_SUCCESS, "vk07 bind");
+            CHECK(sctx_i->vk.vkAllocateMemory(sctx_i->device, &mai, nullptr, &vmem) == VK_SUCCESS, "vk07 alloc");
+            CHECK(sctx_i->vk.vkBindBufferMemory(sctx_i->device, vbuf, vmem, 0u) == VK_SUCCESS, "vk07 bind");
             void *mapped = nullptr;
-            CHECK(sctx->vk.vkMapMemory(sctx->device, vmem, 0u, bci.size, 0u, &mapped) == VK_SUCCESS, "vk07 map");
+            CHECK(sctx_i->vk.vkMapMemory(sctx_i->device, vmem, 0u, bci.size, 0u, &mapped) == VK_SUCCESS, "vk07 map");
             std::memcpy(mapped, pk.blobs.data(), pk.blobs.size());
-            sctx->vk.vkUnmapMemory(sctx->device, vmem);
+            sctx_i->vk.vkUnmapMemory(sctx_i->device, vmem);
 
-            ftq_vulkan_moe_table *tbl = nullptr;
+            ftq_moe_table *tbl = nullptr;
             CHECK(ftq_vulkan_moe_table_from_blob_buffer(
                 sctx, 4u, pk.headers64.data(), ftq_vulkan_buffer_make(vbuf, 0u, bci.size), 0u, &tbl) == FTQ_OK,
                 "vk07 standalone moe_table");
@@ -631,8 +637,8 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
             CHECK(ftq_vulkan_moe_table_has_shared_rot_in(tbl) == exp, "vk07 shared_rot_in matches");
             CHECK(ftq_vulkan_moe_table_has_shared_rot_out(tbl) == exp, "vk07 shared_rot_out matches");
             ftq_vulkan_moe_table_destroy(tbl);
-            sctx->vk.vkDestroyBuffer(sctx->device, vbuf, nullptr);
-            sctx->vk.vkFreeMemory(sctx->device, vmem, nullptr);
+            sctx_i->vk.vkDestroyBuffer(sctx_i->device, vbuf, nullptr);
+            sctx_i->vk.vkFreeMemory(sctx_i->device, vmem, nullptr);
         }
     }
 
@@ -665,7 +671,7 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
     auto *pprobs = static_cast<float *>(bprobs.mapped);
     for (uint32_t i = 0; i < n_tokens; ++i) pprobs[i] = 0.75f;
 
-    ftq_vulkan_moe_table *tbl = nullptr, *tbl_gt = nullptr, *tbl_1r = nullptr;
+    ftq_moe_table *tbl = nullptr, *tbl_gt = nullptr, *tbl_1r = nullptr;
     CHECK(ftq_vulkan_moe_table_from_blob_buffer(env.ctx, n_slots, pk.headers64.data(), bblob.slice(), 0u, &tbl) == FTQ_OK &&
           ftq_vulkan_moe_table_from_blob_buffer(env.ctx, n_slots, pk_gt.headers64.data(), bblob_gt.slice(), 0u, &tbl_gt) == FTQ_OK &&
           ftq_vulkan_moe_table_from_blob_buffer(env.ctx, 1u, pk_1rot.headers64.data(), bblob_1r.slice(), 0u, &tbl_1r) == FTQ_OK,
@@ -687,10 +693,10 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
         int32_t sl = pe2s[pids[t]];
         if (sl >= 0) {
             auto tv = pk.slots[size_t(sl)].view();
-            CHECK(ftq_gemv_f32(&tv, x_init.data() + t * cols, ref_y.data() + t * rows, nullptr) == FTQ_OK, "vk06 cpu");
+            CHECK(ftq_test::cpu_gemv_f32(&tv, x_init.data() + t * cols, ref_y.data() + t * rows, nullptr) == FTQ_OK, "vk06 cpu");
         }
     }
-    CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+    CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
         return ftq_vulkan_encode_moe_gemm_f32(e, tbl, &desc, bids.slice(), be2s.slice(), bxy.slice(), bxy.slice());
     }), "vk06 x==y inplace submit");
     CHECK(!env.last_had_scratch_fallback, "vk10 x==y workspace exact");
@@ -703,7 +709,7 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
     std::memcpy(bxy.mapped, x_init.data(), x_init.size() * sizeof(float));
     ftq_epilogue_desc ep_none{};
     ftq_epilogue_desc_init(&ep_none);
-    CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+    CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
         /* Reject (y, ids), (y, e2s), (y, probs), misaligned (y, residual) */
         if (ftq_vulkan_encode_moe_gemm_f32(e, tbl, &desc, bids.slice(), be2s.slice(), bxy.slice(), bids.slice()) != FTQ_ERROR_INVALID_ARG) return FTQ_ERROR_BACKEND;
         if (ftq_vulkan_encode_moe_gemm_f32(e, tbl, &desc, bids.slice(), be2s.slice(), bxy.slice(), be2s.slice()) != FTQ_ERROR_INVALID_ARG) return FTQ_ERROR_BACKEND;
@@ -726,7 +732,7 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
     auto *pres = static_cast<float *>(bres.mapped);
     for (uint32_t i = 0; i < n_tokens * rows; ++i) pres[i] = 0.25f * float(i & 7u);
     std::vector<float> res_before(pres, pres + n_tokens * rows);
-    CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+    CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
         return ftq_vulkan_encode_moe_gemm_f32_weighted_reduce(
             e, tbl, &desc, bids.slice(), be2s.slice(), bxy.slice(),
             bprobs.slice(), 0u, 0u, bres.slice(), 0u, bres.slice(), 0u);
@@ -746,7 +752,7 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
         ovf.y_token_stride_bytes = (1ULL << 63) + 64ULL;
         CHECK(ftq_vulkan_moe_workspace_size(env.ctx, tbl, &ovf, &ws_b, &ws_a) == FTQ_ERROR_BAD_SHAPE,
               "vk10 stride overflow -> BAD_SHAPE");
-        CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+        CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
             if (ftq_vulkan_encode_moe_gemm_f32(e, tbl, &ovf, bids.slice(), be2s.slice(), bxy.slice(), bres.slice()) != FTQ_ERROR_BAD_SHAPE) {
                 return FTQ_ERROR_BACKEND;
             }
@@ -762,11 +768,42 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
 
     /* Packed GLU tight stride workspace check + dual GLU + KEEP_ROT_OUT workspace check */
     {
+        ftq_epilogue_desc ep_pk{}, ep_dual{};
+        ftq_epilogue_desc_init(&ep_pk);
+        ep_pk.glu_op = FTQ_GLU_SWIGLU;
+        ep_pk.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
+        ftq_epilogue_desc_init(&ep_dual);
+        ep_dual.glu_op = FTQ_GLU_SWIGLU;
+
         ftq_moe_gemm_desc dpk = desc;
         dpk.y_slot_stride_bytes = (rows / 2u) * sizeof(float);
         dpk.y_token_stride_bytes = dpk.y_slot_stride_bytes * top_k;
         size_t ws_pk = 0u, ws_dual = 0u, ws_krot = 0u;
-        CHECK(ftq_vulkan_moe_workspace_size(env.ctx, tbl, &dpk, &ws_pk, &ws_a) == FTQ_OK, "vk10 packed tight stride moe_workspace_size");
+        {
+            ftq_moe_routed_op pk_op{};
+            ftq_moe_routed_op_init(&pk_op);
+            pk_op.n_tokens = dpk.n_tokens;
+            pk_op.top_k = dpk.top_k;
+            pk_op.n_x_slots = dpk.n_x_slots;
+            pk_op.n_logical_experts = dpk.n_logical_experts;
+            pk_op.ids_slot_stride_bytes = dpk.ids_slot_stride_bytes;
+            pk_op.ids_token_stride_bytes = dpk.ids_token_stride_bytes;
+            pk_op.x_slot_stride_bytes = dpk.x_slot_stride_bytes;
+            pk_op.x_token_stride_bytes = dpk.x_token_stride_bytes;
+            pk_op.y_slot_stride_bytes = dpk.y_slot_stride_bytes;
+            pk_op.y_token_stride_bytes = dpk.y_token_stride_bytes;
+            pk_op.epilogue = &ep_pk;
+            ftq_op_check_arg arg{};
+            ftq_op_check_arg_init(&arg, FTQ_OP_MOE_ROUTED);
+            arg.moe_proj = ftq_projection{tbl, 0u, 0u};
+            arg.op_desc = &pk_op;
+            ftq_op_requirements req{};
+            ftq_op_requirements_init(&req);
+            CHECK(ftq_op_check(env.ctx, &arg, &req) == FTQ_OK && req.supported == 1u,
+                  "vk10 packed tight stride moe_workspace_size");
+            ws_pk = req.scratch_bytes;
+            ws_a = req.scratch_align;
+        }
         CHECK(ftq_vulkan_moe_workspace_size(env.ctx, tbl, &desc, &ws_dual, &ws_a) == FTQ_OK, "vk10 dual moe_workspace_size");
 
         ftq_moe_gemm_desc dkrot{};
@@ -781,21 +818,15 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
               env.alloc_buf(ws_krot, bscr_kr) &&
               env.alloc_buf(n_tokens * top_k * (rows / 2u) * sizeof(float), by_pk) &&
               env.alloc_buf(n_tokens * sizeof(int32_t), bids1), "vk10 ws test bufs");
-        ftq_epilogue_desc ep_pk{}, ep_dual{};
-        ftq_epilogue_desc_init(&ep_pk);
-        ep_pk.glu_op = FTQ_GLU_SWIGLU;
-        ep_pk.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
-        ep_dual.struct_size = sizeof(ep_dual);
-        ep_dual.glu_op = FTQ_GLU_SWIGLU;
 
-        CHECK(env.submit(bscr_pk.slice(), [&](ftq_vulkan_encoder *e) {
+        CHECK(env.submit(bscr_pk.slice(), [&](ftq_vk_encoder *e) {
             return ftq_vulkan_encode_moe_gemm_f32_with_epilogue(
                 e, tbl, nullptr, &dpk, bids.slice(), be2s.slice(),
                 bxy.slice(), ftq_vulkan_buffer_null(), ftq_vulkan_buffer_null(), &ep_pk, by_pk.slice());
         }), "vk10 packed glu ws submit");
         CHECK(!env.last_had_scratch_fallback, "vk10 packed glu zero fallback alloc");
 
-        CHECK(env.submit(bscr_dual.slice(), [&](ftq_vulkan_encoder *e) {
+        CHECK(env.submit(bscr_dual.slice(), [&](ftq_vk_encoder *e) {
             return ftq_vulkan_encode_moe_gemm_f32_with_epilogue(
                 e, tbl, tbl_gt, &desc, bids.slice(), be2s.slice(),
                 bxy.slice(), ftq_vulkan_buffer_null(), ftq_vulkan_buffer_null(), &ep_dual, bres.slice());
@@ -803,7 +834,7 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
         CHECK(!env.last_had_scratch_fallback, "vk10 dual glu zero fallback alloc");
 
         std::memcpy(bxy.mapped, x_init.data(), x_init.size() * sizeof(float));
-        CHECK(env.submit(bscr_kr.slice(), [&](ftq_vulkan_encoder *e) {
+        CHECK(env.submit(bscr_kr.slice(), [&](ftq_vk_encoder *e) {
             return ftq_vulkan_encode_moe_gemm_f32(
                 e, tbl_1r, &dkrot, bids1.slice(), ftq_vulkan_buffer_null(), bxy.slice(), bxy.slice());
         }), "vk10 keep_rot_out x==y ws submit");
@@ -815,13 +846,13 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
         VkMoeEnv::Buf bu;
         CHECK(env.alloc_buf(pk_unrot.blobs.size() + 64u, bu), "vk10 mixed unrot blob");
         std::memcpy(bu.mapped, pk_unrot.blobs.data(), pk_unrot.blobs.size());
-        ftq_vulkan_moe_table *tbl_unrot = nullptr;
+        ftq_moe_table *tbl_unrot = nullptr;
         CHECK(ftq_vulkan_moe_table_from_blob_buffer(env.ctx, n_slots, pk_unrot.headers64.data(), bu.slice(), 0u, &tbl_unrot) == FTQ_OK, "vk10 tbl_unrot");
         size_t ws_mix = 0u;
         CHECK(ftq_vulkan_moe_workspace_size(env.ctx, tbl_unrot, &desc, &ws_mix, &ws_a) == FTQ_OK, "vk10 mixed ws");
         VkMoeEnv::Buf bscr_mix;
         CHECK(env.alloc_buf(ws_mix, bscr_mix), "vk10 bscr_mix");
-        CHECK(env.submit(bscr_mix.slice(), [&](ftq_vulkan_encoder *e) {
+        CHECK(env.submit(bscr_mix.slice(), [&](ftq_vk_encoder *e) {
             return ftq_vulkan_encode_moe_gemm_f32_with_epilogue(
                 e, tbl_unrot, tbl, &desc, bids.slice(), be2s.slice(),
                 bxy.slice(), ftq_vulkan_buffer_null(), ftq_vulkan_buffer_null(), &ep_dual, bres.slice());
@@ -836,14 +867,14 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
         ext_desc.base = desc;
         ext_desc.base.struct_size = sizeof(ext_desc);
         std::memcpy(bxy.mapped, x_init.data(), x_init.size() * sizeof(float));
-        CHECK(env.submit(bscr_mix.slice(), [&](ftq_vulkan_encoder *e) {
+        CHECK(env.submit(bscr_mix.slice(), [&](ftq_vk_encoder *e) {
             return ftq_vulkan_encode_moe_gemm_f32_weighted_reduce(
                 e, tbl_unrot, &ext_desc.base, bids.slice(), be2s.slice(), bxy.slice(),
                 bprobs.slice(), 0u, 0u, ftq_vulkan_buffer_null(), 0u, bres.slice(), 0u);
         }), "vk10 extended desc weighted_reduce ok");
         CHECK(!env.last_had_scratch_fallback, "vk10 extended desc zero fallback alloc");
         ext_desc.tail[20] = 0x5Au;
-        CHECK(env.submit(bscr_mix.slice(), [&](ftq_vulkan_encoder *e) {
+        CHECK(env.submit(bscr_mix.slice(), [&](ftq_vk_encoder *e) {
             if (ftq_vulkan_encode_moe_gemm_f32_weighted_reduce(
                     e, tbl_unrot, &ext_desc.base, bids.slice(), be2s.slice(), bxy.slice(),
                     bprobs.slice(), 0u, 0u, ftq_vulkan_buffer_null(), 0u, bres.slice(), 0u) != FTQ_ERROR_UNSUPPORTED) {
@@ -880,14 +911,14 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
         for (uint32_t i = 0; i < sm_nt * sm_tk; ++i) spids[i] = int32_t(i & 3u);
         auto *spx = static_cast<float *>(sx.mapped);
         for (uint32_t i = 0; i < sm_nt * 128u; ++i) spx[i] = std::cos(0.04f * float(i));
-        ftq_vulkan_moe_table *sm_tbl = nullptr;
+        ftq_moe_table *sm_tbl = nullptr;
         CHECK(ftq_vulkan_moe_table_from_blob_buffer(sm_env.ctx, 4u, sm_pk.headers64.data(), sb.slice(), 0u, &sm_tbl) == FTQ_OK, "vk08 sm_tbl");
         ftq_moe_gemm_desc sm_desc{};
         ftq_moe_gemm_desc_init(&sm_desc);
         sm_desc.n_tokens = sm_nt; sm_desc.top_k = sm_tk; sm_desc.n_x_slots = 1u;
         CHECK(ftq_vulkan_moe_workspace_size(sm_env.ctx, sm_tbl, &sm_desc, &ws_b, &ws_a) == FTQ_OK, "vk08 ws");
         CHECK(sm_env.alloc_buf(ws_b, sscr), "vk08 sscr");
-        CHECK(sm_env.submit(sscr.slice(), [&](ftq_vulkan_encoder *e) {
+        CHECK(sm_env.submit(sscr.slice(), [&](ftq_vk_encoder *e) {
             return ftq_vulkan_encode_moe_gemm_f32(e, sm_tbl, &sm_desc, sids.slice(), ftq_vulkan_buffer_null(), sx.slice(), sy.slice());
         }), "vk08 moe gemv fallback submit");
         const auto *spy = static_cast<const float *>(sy.mapped);
@@ -895,7 +926,7 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
         for (uint32_t t = 0; t < sm_nt; ++t) {
             for (uint32_t s = 0; s < sm_tk; ++s) {
                 auto tv = sm_pk.slots[size_t(spids[t * sm_tk + s])].view();
-                CHECK(ftq_gemv_f32(&tv, spx + t * 128u, ref.data(), nullptr) == FTQ_OK, "vk08 cpu");
+                CHECK(ftq_test::cpu_gemv_f32(&tv, spx + t * 128u, ref.data(), nullptr) == FTQ_OK, "vk08 cpu");
                 const float *got = spy + (t * sm_tk + s) * 32u;
                 for (uint32_t r = 0; r < 32u; ++r) {
                     CHECK(std::fabs(ref[r] - got[r]) <= 5e-4f * (1.0f + std::fabs(ref[r])), "vk08 moe gemv fallback matches CPU");
@@ -907,10 +938,173 @@ int test_vk06_vk07_vk08_vk10_moe_regressions(ftq_vulkan_ctx *sctx, const ftq_vul
     return 0;
 }
 
+int test_vk_v2_moe_abi_and_op_check(ftq_ctx *sctx) {
+    // 1) FTQ_MOE_TABLE_DYNAMIC -> FTQ_ERROR_UNSUPPORTED.
+    {
+        ftq_moe_part_desc pd{};
+        ftq_moe_part_desc_init(&pd);
+        pd.cls.rows = 16u;
+        pd.cls.cols = 128u;
+        pd.cls.rate_q3 = 24u;
+        pd.cls.flags = FTQ_FLAG_ROT_IN_128;
+        pd.cls.lut_kind = ftq_default_lut_kind(24u);
+        ftq_moe_table_desc td{};
+        ftq_moe_table_desc_init(&td);
+        td.mode = FTQ_MOE_TABLE_DYNAMIC;
+        td.n_slots = 4u;
+        td.n_parts = 1u;
+        td.n_chunks = 1u;
+        td.parts = &pd;
+        detail::HostIoBuf chunk_buf;
+        CHECK(chunk_buf.alloc(sctx, 64u * 1024u, nullptr) == FTQ_OK, "v2_moe dyn chunk");
+        ftq_buf cbuf = chunk_buf.as_buf(64u * 1024u);
+        td.chunks = &cbuf;
+        ftq_moe_table *dtbl = nullptr;
+        CHECK(ftq_moe_table_create(sctx, &td, &dtbl) == FTQ_ERROR_UNSUPPORTED && dtbl == nullptr,
+              "v2_moe FTQ_MOE_TABLE_DYNAMIC -> UNSUPPORTED");
+    }
+
+    // 2) Multi-part static table (n_parts = 3: up, gate, down) + op_check + gate_proj routed GLU.
+    const uint32_t n_slots = 3u, n_tok = 2u, top_k = 2u;
+    const uint32_t R_inter = 16u, C_hidden = 128u, R_down = 32u;
+    MoeTablePack pk_up, pk_gt, pk_dn;
+    pk_up.build(n_slots, R_inter, C_hidden, 24u, FTQ_FLAG_ROT_IN_128, false, 0u, 101u);
+    pk_gt.build(n_slots, R_inter, C_hidden, 24u, FTQ_FLAG_ROT_IN_128, false, 0u, 202u);
+    pk_dn.build(n_slots, R_down,  C_hidden, 24u, FTQ_FLAG_ROT_IN_128, false, 0u, 303u);
+
+    detail::HostIoBuf b_up, b_gt, b_dn;
+    CHECK(b_up.alloc(sctx, pk_up.blobs.size(), pk_up.blobs.data()) == FTQ_OK &&
+          b_gt.alloc(sctx, pk_gt.blobs.size(), pk_gt.blobs.data()) == FTQ_OK &&
+          b_dn.alloc(sctx, pk_dn.blobs.size(), pk_dn.blobs.data()) == FTQ_OK,
+          "v2_moe multipart blobs");
+
+    std::vector<uint8_t> part_major_hdrs(size_t(3u) * n_slots * 64u);
+    std::memcpy(part_major_hdrs.data() + size_t(0u) * n_slots * 64u, pk_up.headers64.data(), size_t(n_slots) * 64u);
+    std::memcpy(part_major_hdrs.data() + size_t(1u) * n_slots * 64u, pk_gt.headers64.data(), size_t(n_slots) * 64u);
+    std::memcpy(part_major_hdrs.data() + size_t(2u) * n_slots * 64u, pk_dn.headers64.data(), size_t(n_slots) * 64u);
+
+    ftq_moe_part_desc parts[3]{};
+    for (int p = 0; p < 3; ++p) ftq_moe_part_desc_init(&parts[p]);
+    parts[0].base = b_up.as_buf(pk_up.blobs.size());
+    parts[1].base = b_gt.as_buf(pk_gt.blobs.size());
+    parts[2].base = b_dn.as_buf(pk_dn.blobs.size());
+
+    ftq_moe_table_desc td{};
+    ftq_moe_table_desc_init(&td);
+    td.mode = FTQ_MOE_TABLE_STATIC;
+    td.n_slots = n_slots;
+    td.n_parts = 3u;
+    td.parts = parts;
+    td.host_headers64 = part_major_hdrs.data();
+
+    ftq_moe_table *tbl3 = nullptr;
+    CHECK(ftq_moe_table_create(sctx, &td, &tbl3) == FTQ_OK && tbl3 != nullptr,
+          "v2_moe multipart table_create");
+
+    ftq_moe_table_info mi{};
+    ftq_moe_table_info_init(&mi);
+    CHECK(ftq_moe_table_get_info(tbl3, 0u, &mi) == FTQ_OK &&
+          mi.is_dynamic == 0u &&
+          mi.n_slots == n_slots && mi.n_parts == 3u,
+          "v2_moe table_get_info n_parts==3");
+
+    std::vector<int32_t> h_ids = {0, 2, 1, -1};
+    std::vector<float> h_x(size_t(n_tok) * C_hidden);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.08f * float(int((i * 7u) % 19u) - 9);
+    detail::HostIoBuf bids, bx, by;
+    CHECK(bids.alloc(sctx, h_ids.size() * sizeof(int32_t), h_ids.data()) == FTQ_OK &&
+          bx.alloc(sctx, h_x.size() * sizeof(float), h_x.data()) == FTQ_OK &&
+          by.alloc(sctx, size_t(n_tok) * top_k * R_inter * sizeof(float), nullptr) == FTQ_OK,
+          "v2_moe io bufs");
+
+    ftq_epilogue ep{};
+    ftq_epilogue_init(&ep);
+    ep.glu_op = FTQ_GLU_SWIGLU;
+    ep.gate_proj = ftq_projection{tbl3, 1u, 0u};
+
+    ftq_moe_routed_op mop{};
+    ftq_moe_routed_op_init(&mop);
+    mop.n_tokens = n_tok;
+    mop.top_k = top_k;
+    mop.n_x_slots = 1u;
+    mop.output_mode = FTQ_MOE_OUT_SLOTS;
+    mop.ids = bids.as_buf(h_ids.size() * sizeof(int32_t));
+    mop.x = bx.as_buf(h_x.size() * sizeof(float));
+    mop.y = by.as_buf(size_t(n_tok) * top_k * R_inter * sizeof(float));
+    mop.epilogue = &ep;
+
+    // op_check rejections & valid case
+    {
+        ftq_op_check_arg arg{};
+        ftq_op_check_arg_init(&arg, FTQ_OP_MOE_ROUTED);
+        arg.moe_proj = ftq_projection{tbl3, 3u, 0u}; // out-of-range part
+        arg.op_desc = &mop;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(sctx, &arg, &req) == FTQ_OK &&
+              req.supported == 0u && req.reject_reason == FTQ_ERROR_INVALID_ARG,
+              "v2_moe op_check bad part rejected");
+
+        arg.moe_proj = ftq_projection{tbl3, 0u, 0u};
+        mop.flags = FTQ_MOE_MISSING_IS_ERROR;
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(sctx, &arg, &req) == FTQ_OK &&
+              req.supported == 0u && req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+              "v2_moe op_check MISSING_IS_ERROR unsupported");
+
+        mop.flags = 0u;
+        mop.prec_flags = FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(sctx, &arg, &req) == FTQ_OK &&
+              req.supported == 0u && req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+              "v2_moe op_check STRICT_I8 unsupported");
+
+        mop.prec_flags = FTQ_PREC_F32;
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(sctx, &arg, &req) == FTQ_OK &&
+              req.supported == 1u && req.reject_reason == FTQ_OK && req.scratch_bytes > 0u,
+              "v2_moe op_check multipart gate_proj supported");
+
+        detail::HostIoBuf scr;
+        CHECK(scr.alloc(sctx, req.scratch_bytes, nullptr) == FTQ_OK, "v2_moe scr");
+        ftq_cmd cmd = ftq_cmd_vulkan(nullptr, scr.as_buf(req.scratch_bytes));
+        CHECK(ftq_moe_routed(sctx, &cmd, ftq_projection{tbl3, 0u, 0u}, &mop) == FTQ_OK,
+              "v2_moe sync dispatch gate_proj");
+
+        const float *got = static_cast<const float *>(by.mapped);
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            for (uint32_t k = 0; k < top_k; ++k) {
+                const int32_t eid = h_ids[size_t(t) * top_k + k];
+                for (uint32_t r = 0; r < R_inter; ++r) {
+                    const float gval = got[(size_t(t) * top_k + k) * R_inter + r];
+                    if (eid < 0) {
+                        CHECK(gval == 0.0f, "v2_moe missing slot zeroed");
+                    }
+                }
+                if (eid >= 0) {
+                    std::vector<float> ref_u(R_inter), ref_g(R_inter);
+                    auto tv_u = pk_up.slots[eid].view();
+                    auto tv_g = pk_gt.slots[eid].view();
+                    CHECK(ftq_test::cpu_gemv_f32(&tv_u, h_x.data() + size_t(t) * C_hidden, ref_u.data(), nullptr) == FTQ_OK, "v2_moe ref_u");
+                    CHECK(ftq_test::cpu_gemv_f32(&tv_g, h_x.data() + size_t(t) * C_hidden, ref_g.data(), nullptr) == FTQ_OK, "v2_moe ref_g");
+                    for (uint32_t r = 0; r < R_inter; ++r) {
+                        const float rv = ref_glu(FTQ_GLU_SWIGLU, ref_g[r], ref_u[r], 0.0f, 0.0f);
+                        const float gv = got[(size_t(t) * top_k + k) * R_inter + r];
+                        CHECK(std::fabs(rv - gv) <= 5e-4f * (1.0f + std::fabs(rv)), "v2_moe gate_proj matches CPU");
+                    }
+                }
+            }
+        }
+    }
+
+    ftq_moe_table_destroy(tbl3);
+    return 0;
+}
+
 } // namespace
 
 int ftq_test_vulkan_moe(void) {
-    ftq_vulkan_ctx *sctx = nullptr;
+    ftq_ctx *sctx = nullptr;
     ftq_status vst = ftq_vulkan_create(-1, &sctx);
     if (vst == FTQ_ERROR_UNSUPPORTED && std::getenv("FTQ_ALLOW_NO_GPU") != nullptr) {
         printf("[SKIP] Vulkan GPU unavailable (FTQ_ALLOW_NO_GPU=1)\n");
@@ -939,7 +1133,7 @@ int ftq_test_vulkan_moe(void) {
         VkMoeEnv::Buf b1;
         CHECK(senv.alloc_buf(pk_sh.blobs.size() + 64u, b1), "b1");
         std::memcpy(b1.mapped, pk_sh.blobs.data(), pk_sh.blobs.size());
-        ftq_vulkan_moe_table *t1 = nullptr;
+        ftq_moe_table *t1 = nullptr;
         MoeTablePack pk_single;
         pk_single.build(1u, 32u, 128u, 16u, FTQ_FLAG_ROT_BOTH_128, true, 0u, 30u);
         std::memcpy(b1.mapped, pk_single.blobs.data(), pk_single.blobs.size());
@@ -977,7 +1171,7 @@ int ftq_test_vulkan_moe(void) {
         std::memcpy(bw_gt.mapped, pk_gt.blobs.data(), pk_gt.blobs.size());
         std::memcpy(bw_pk.mapped, pk_pk.blobs.data(), pk_pk.blobs.size());
 
-        ftq_vulkan_moe_table *tbl_up = nullptr, *tbl_gt = nullptr, *tbl_pk = nullptr;
+        ftq_moe_table *tbl_up = nullptr, *tbl_gt = nullptr, *tbl_pk = nullptr;
         CHECK(ftq_vulkan_moe_table_from_blob_buffer(env.ctx, n_slots, pk_up.headers64.data(), bw_up.slice(64u), fixed_stride, &tbl_up) == FTQ_OK, "tbl_up");
         CHECK(ftq_vulkan_moe_table_from_blob_buffer(env.ctx, n_slots, pk_gt.headers64.data(), bw_gt.slice(), fixed_stride, &tbl_gt) == FTQ_OK, "tbl_gt");
         CHECK(ftq_vulkan_moe_table_from_blob_buffer(env.ctx, n_slots, pk_pk.headers64.data(), bw_pk.slice(), 0u, &tbl_pk) == FTQ_OK, "tbl_pk");
@@ -1060,7 +1254,7 @@ int ftq_test_vulkan_moe(void) {
                     if (sl < 0) continue;
                     auto tv = pk.slots[sl].view();
                     uint32_t xs = s % n_x_slots;
-                    ftq::check(ftq_gemv_f32(&tv, px + t * x_tok_e + xs * x_slot_e,
+                    ftq::check(ftq_test::cpu_gemv_f32(&tv, px + t * x_tok_e + xs * x_slot_e,
                                             ref.data() + (size_t(t) * top_k + s) * out_r, nullptr));
                 }
             }
@@ -1076,7 +1270,7 @@ int ftq_test_vulkan_moe(void) {
             d.flags = extra_flag;
             auto *py = static_cast<float *>(by.mapped);
             std::fill(py, py + n_tokens * y_tok_e, -777.0f);
-            CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+            CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
                 return ftq_vulkan_encode_moe_gemm_f32(e, tbl_up, &d, bids.slice(), be2s.slice(), bx.slice(), by.slice());
             }), "submit plain moe");
             for (uint32_t t = 0; t < n_tokens; ++t) {
@@ -1101,6 +1295,7 @@ int ftq_test_vulkan_moe(void) {
             ftq_epilogue_desc ep{};
             ftq_epilogue_desc_init(&ep);
             ep.glu_op = FTQ_GLU_SITU;
+            ep.flags = FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT;
             ep.glu_alpha = 1.4f;
             ep.glu_limit = 2.5f;
             ep.bias_kind = FTQ_BIAS_EXPERT;
@@ -1110,7 +1305,7 @@ int ftq_test_vulkan_moe(void) {
 
             auto *py = static_cast<float *>(by.mapped);
             std::fill(py, py + n_tokens * y_tok_e, -888.0f);
-            CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+            CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
                 return ftq_vulkan_encode_moe_gemm_f32_with_epilogue(
                     e, tbl_up, tbl_gt, &desc, bids.slice(), be2s.slice(),
                     bx.slice(), bbias.slice(), bgbias.slice(), &ep, by.slice());
@@ -1144,7 +1339,7 @@ int ftq_test_vulkan_moe(void) {
             ep.bias_kind = FTQ_BIAS_BCAST;
             ep.gate_bias_kind = FTQ_BIAS_BCAST;
 
-            CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+            CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
                 return ftq_vulkan_encode_moe_gemm_f32_with_epilogue(
                     e, tbl_pk, nullptr, &desc, bids.slice(), be2s.slice(),
                     bx.slice(), bbias.slice(), bgbias.slice(), &ep, by.slice());
@@ -1173,7 +1368,7 @@ int ftq_test_vulkan_moe(void) {
             dred.y_slot_stride_bytes = 0u;
             dred.y_token_stride_bytes = 0u;
 
-            CHECK(env.submit(bscr.slice(), [&](ftq_vulkan_encoder *e) {
+            CHECK(env.submit(bscr.slice(), [&](ftq_vk_encoder *e) {
                 return ftq_vulkan_encode_moe_gemm_f32_weighted_reduce(
                     e, tbl_up, &dred, bids.slice(), be2s.slice(), bx.slice(),
                     bprobs.slice(), 2u * sizeof(float), (top_k * 2u) * sizeof(float),
@@ -1204,6 +1399,7 @@ int ftq_test_vulkan_moe(void) {
     CHECK(test_vk02_moe_route_map_over_256_slots(dinfo) == 0, "VK-02 moe regression");
     CHECK(test_vk03_moe_large_pairs_over_65535(dinfo) == 0, "VK-03 moe regression");
     CHECK(test_vk06_vk07_vk08_vk10_moe_regressions(sctx, dinfo) == 0, "VK-06/07/08/10 moe regression");
+    CHECK(test_vk_v2_moe_abi_and_op_check(sctx) == 0, "v2 moe ABI & op_check");
 
     ftq_vulkan_destroy(sctx);
     printf("[PASS] Vulkan MoE (routing, gemv/gemm, shared/per-slot rot, missing=0/skip, epilogue/GLU, weighted_reduce, VK-02/03/06/07/08/10 regressions)\n");

@@ -15,8 +15,8 @@ unsigned moe_gemv_split_threads(Pipeline p, uint32_t k_tiles, uint32_t groups) {
 } // namespace
 
 static ftq_status encode_moe_gemm_f32_impl(
-    ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, void *mtl_cmd_buf,
-    const ftq_moe_gemm_desc *desc,
+    ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, void *mtl_cmd_buf,
+    const MetalMoeDesc *desc,
     void *mtl_buf_ids, size_t off_ids,
     void *mtl_buf_expert_to_slot, size_t off_expert_to_slot,
     void *mtl_buf_x, size_t off_x,
@@ -25,15 +25,17 @@ static ftq_status encode_moe_gemm_f32_impl(
     ftq_metal_bridge::MoeRawPrep *out_prep) {
     if (out_prep) *out_prep = ftq_metal_bridge::MoeRawPrep{};
     if (!desc) return FTQ_ERROR_INVALID_ARG;
-    if (desc->struct_size < sizeof(ftq_moe_gemm_desc) || desc->struct_size > 4096u) {
+    if (desc->struct_size < sizeof(MetalMoeDesc) || desc->struct_size > 4096u) {
         return FTQ_ERROR_ABI_MISMATCH;
     }
     const uint8_t *raw_desc = reinterpret_cast<const uint8_t *>(desc);
-    for (uint32_t i = sizeof(ftq_moe_gemm_desc); i < desc->struct_size; ++i) {
+    for (uint32_t i = sizeof(MetalMoeDesc); i < desc->struct_size; ++i) {
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
-    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16 | FTQ_MOE_KEEP_ROT_OUT)) != 0u) {
+    const uint32_t prec_flags = desc->prec_flags;
+    if ((flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT)) != 0u ||
+        (prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     const bool keep_rot_out = (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
@@ -141,7 +143,7 @@ static ftq_status encode_moe_gemm_f32_impl(
         const bool need_y_buf = !raw_out && ((tbl->has_rot_out && !keep_rot_out) || overlap);
 
         const ftq_metal_bridge::MoeGroupedPlan plan =
-            ftq_metal_bridge::resolve_moe_grouped_plan(c, tbl, flags, n_tokens, n_pairs);
+            ftq_metal_bridge::resolve_moe_grouped_plan(c, tbl, prec_flags, n_tokens, n_pairs);
         const bool use_w8a8 = plan.use_w8a8;
         const bool use_grouped_mma = plan.grouped;
         const size_t n_unique_x = size_t(n_tokens) * size_t(n_x_slots);
@@ -171,7 +173,8 @@ static ftq_status encode_moe_gemm_f32_impl(
         ma.n_logical_experts = n_logical_experts;
         ma.valid_rows = keep_rot_out ? tbl->pr_max : tbl->rows;
         ma.valid_cols = tbl->cols;
-        ma.flags = flags;
+        ma.flags = ((flags & FTQ_MOE_SKIP_MISSING) ? 2u : 0u) |
+                   ((flags & FTQ_MOE_KEEP_ROT_OUT) ? 16u : 0u);
         ma.ids_slot_s = ids_slot_b;
         ma.ids_tok_s = ids_tok_b;
         ma.x_slot_s = x_slot_b;
@@ -550,22 +553,30 @@ static ftq_status encode_moe_gemm_f32_impl(
     }
 }
 
-ftq_status ftq_metal_encode_moe_gemm_f32(
-    ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, void *mtl_cmd_buf,
-    const ftq_moe_gemm_desc *desc,
-    void *mtl_buf_ids, size_t off_ids,
-    void *mtl_buf_expert_to_slot, size_t off_expert_to_slot,
-    void *mtl_buf_x, size_t off_x,
-    void *mtl_buf_y, size_t off_y) {
-    return encode_moe_gemm_f32_impl(c, tbl, mtl_cmd_buf, desc, mtl_buf_ids, off_ids,
-                                    mtl_buf_expert_to_slot, off_expert_to_slot,
-                                    mtl_buf_x, off_x, mtl_buf_y, off_y, false, nullptr, nullptr);
+namespace ftq_metal_internal {
+
+ftq_status metal_encode_moe_gemm_f32(
+    ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, Command cmd,
+    const MetalMoeDesc *desc,
+    Buffer bids, size_t off_ids,
+    Buffer be2s, size_t off_expert_to_slot,
+    Buffer bx, size_t off_x,
+    Buffer by, size_t off_y) {
+    return encode_moe_gemm_f32_impl(
+        c, tbl, (__bridge void *)cmd, desc,
+        (__bridge void *)bids, off_ids,
+        (__bridge void *)be2s, off_expert_to_slot,
+        (__bridge void *)bx, off_x,
+        (__bridge void *)by, off_y,
+        false, nullptr, nullptr);
 }
+
+} // namespace ftq_metal_internal
 
 namespace ftq_metal_bridge {
 
 ftq_status encode_moe_gemm_raw_f32(
-    ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, id<MTLCommandBuffer> cmd, const ftq_moe_gemm_desc *desc,
+    ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, id<MTLCommandBuffer> cmd, const MetalMoeDesc *desc,
     id<MTLBuffer> bids, size_t off_ids, id<MTLBuffer> be2s, size_t off_expert_to_slot, id<MTLBuffer> bx, size_t off_x,
     id<MTLBuffer> y_rot, size_t off_y_rot, const MoeRawPrep *shared_prep, MoeRawPrep *out_prep) {
     return encode_moe_gemm_f32_impl(c, tbl, (__bridge void *)cmd, desc,

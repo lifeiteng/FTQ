@@ -22,6 +22,7 @@
 #import <objc/runtime.h>
 
 #include "ftq/ftq_metal.h"
+#include "../internal/ftq_backend_vtable.h"
 #include "ftq_internal.hpp"
 
 #include <algorithm>
@@ -36,13 +37,6 @@
 @interface FTQCmdScratchBatch : NSObject {
 @public
     std::vector<id<MTLBuffer>> bufs;
-}
-@end
-
-__attribute__((visibility("hidden")))
-@interface FTQEncoderRegistry : NSObject {
-@public
-    std::atomic<size_t> count;
 }
 @end
 
@@ -262,7 +256,6 @@ struct ftq_metal_ctx {
     std::shared_ptr<ftq_metal_internal::ScratchPool> scratch_pool;
     mutable std::atomic<const void *> epilogue_fast_ptr{nullptr};
     mutable id epilogue_state_owner;
-    FTQEncoderRegistry *borrowed_encoders = [FTQEncoderRegistry new];
 };
 
 struct ftq_metal_tensor {
@@ -292,7 +285,7 @@ struct ftq_metal_tensor {
     mutable std::shared_ptr<ftq_metal_internal::I8RowParamsCache> i8_params[2]; /* 0: DEFAULT (fmt.rows x fmt.cols), 1: PADDED (pr x pc) */
 };
 
-struct ftq_metal_moe_table {
+struct ftq_metal_moe_part {
     const ftq_metal_ctx *owner;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
     bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out, uniform_rate, all_fp16_mma_safe, all_w8a8_eligible;
@@ -311,11 +304,122 @@ struct ftq_metal_moe_table {
                                  moe_grouped_tensor_uniform, moe_grouped_w8a8_tensor_uniform;
 };
 
+struct ftq_metal_moe_table {
+    const ftq_metal_ctx *owner = nullptr;
+    uint32_t max_slots = 0u;
+    uint32_t n_parts = 0u;
+    bool is_dynamic = false;
+    std::atomic<uint64_t> generation{0ull};
+    std::vector<std::unique_ptr<ftq_metal_moe_part>> parts;
+    std::vector<ftq_buf> dyn_chunks;
+    std::unique_ptr<std::atomic<uint8_t>[]> slot_quarantined;
+};
+
 namespace ftq_metal_internal {
+
+struct BorrowedEncoderState {
+    Command cmd = nil;
+    Encoder enc = nil;
+    bool concurrent = false;
+};
+
+struct ScopedMetalCmdEncoder {
+    BorrowedEncoderState prev{};
+    ScopedMetalCmdEncoder(Command cmd, Encoder enc, bool concurrent);
+    ~ScopedMetalCmdEncoder();
+    ScopedMetalCmdEncoder(const ScopedMetalCmdEncoder &) = delete;
+    ScopedMetalCmdEncoder &operator=(const ScopedMetalCmdEncoder &) = delete;
+};
+
+struct MetalMoeDesc {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint32_t prec_flags;
+    uint32_t n_tokens;
+    uint32_t top_k;
+    uint32_t n_x_slots;
+    uint32_t n_logical_experts;
+    uint64_t ids_slot_stride_bytes;
+    uint64_t ids_token_stride_bytes;
+    uint64_t x_slot_stride_bytes;
+    uint64_t x_token_stride_bytes;
+    uint64_t y_slot_stride_bytes;
+    uint64_t y_token_stride_bytes;
+};
+
+/* ---------- Internal compute entry points wired through g_metal_vtable ---------- */
+FTQ_METAL_HIDDEN ftq_status metal_encode_gemv_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
+                                                  Buffer bx, size_t off_x, Buffer by, size_t off_y,
+                                                  uint32_t prec_flags);
+FTQ_METAL_HIDDEN ftq_status metal_encode_gemm_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
+                                                  uint32_t batch, Buffer bx, size_t off_x,
+                                                  ptrdiff_t x_row_stride_bytes, Buffer by, size_t off_y,
+                                                  ptrdiff_t y_row_stride_bytes, uint32_t prec_flags);
+
+FTQ_METAL_HIDDEN ftq_status metal_get_rows_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
+                                                const ftq_get_rows_op *op);
+FTQ_METAL_HIDDEN ftq_status metal_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
+                                              const ftq_decode_op *op);
+FTQ_METAL_HIDDEN ftq_status metal_fwht128_exec(ftq_metal_ctx *c, Command cmd, const ftq_fwht128_op *op);
+
+FTQ_METAL_HIDDEN ftq_status metal_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc *desc,
+                                                        void **out_tbl_impl, ftq_moe_table_info *out_info);
+FTQ_METAL_HIDDEN ftq_status metal_moe_table_update_slot_impl(void *ctx_impl, void *tbl_impl, uint32_t slot,
+                                                             uint64_t generation, const ftq_slot_part_span *parts,
+                                                             uint32_t n_parts, ftq_slot_update_report *out_report,
+                                                             ftq_moe_table_info *inout_info);
+FTQ_METAL_HIDDEN ftq_status metal_moe_table_evict_slot_impl(void *ctx_impl, void *tbl_impl, uint32_t slot,
+                                                            uint64_t generation, ftq_slot_update_report *out_report,
+                                                            ftq_moe_table_info *inout_info);
+FTQ_METAL_HIDDEN ftq_status metal_moe_table_get_info_impl(const void *ctx_impl, const void *tbl_impl,
+                                                          uint32_t part, ftq_moe_table_info *out_info);
+FTQ_METAL_HIDDEN void       metal_moe_table_destroy_impl(void *ctx_impl, void *tbl_impl);
+
+FTQ_METAL_HIDDEN ftq_status metal_encode_moe_gemm_f32(ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, Command cmd,
+                                                      const MetalMoeDesc *desc, Buffer bids, size_t off_ids,
+                                                      Buffer be2s, size_t off_e2s, Buffer bx, size_t off_x,
+                                                      Buffer by, size_t off_y);
+FTQ_METAL_HIDDEN ftq_status metal_validate_epilogue_header(const ftq_epilogue *ep, bool is_moe);
+FTQ_METAL_HIDDEN ftq_status metal_encode_gemm_f32_with_epilogue(
+    ftq_metal_ctx *c, const ftq_metal_tensor *w, const ftq_metal_tensor *w_gate, Command cmd, uint32_t batch,
+    Buffer bx, size_t off_x, ptrdiff_t x_row_stride_bytes, Buffer by, size_t off_y, ptrdiff_t y_row_stride_bytes,
+    uint32_t prec_flags, const ftq_epilogue *epilogue);
+FTQ_METAL_HIDDEN ftq_status metal_encode_moe_gemm_f32_with_epilogue(
+    ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, const ftq_metal_moe_part *tbl_gate, Command cmd,
+    const MetalMoeDesc *desc, Buffer bids, size_t off_ids, Buffer be2s, size_t off_e2s, Buffer bx, size_t off_x,
+    Buffer by, size_t off_y, const ftq_epilogue *epilogue);
+FTQ_METAL_HIDDEN ftq_status metal_encode_moe_gemm_f32_weighted_reduce(
+    ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, Command cmd, const MetalMoeDesc *desc, Buffer bids,
+    size_t off_ids, Buffer be2s, size_t off_e2s, Buffer bx, size_t off_x, Buffer bprobs, size_t off_probs,
+    uint64_t probs_slot_stride_bytes, uint64_t probs_token_stride_bytes, Buffer bres, size_t off_res,
+    uint64_t residual_row_stride_bytes, Buffer by, size_t off_y, uint64_t y_row_stride_bytes);
+
+FTQ_METAL_HIDDEN ftq_status metal_resolve_linear_check(const ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                                       const ftq_linear_op *op, uint32_t is_concurrent,
+                                                       ftq_op_requirements *out_req);
+FTQ_METAL_HIDDEN ftq_status metal_resolve_moe_check(const ftq_metal_ctx *c, const ftq_metal_moe_part *tbl,
+                                                    const ftq_moe_routed_op *op, uint32_t is_concurrent,
+                                                    ftq_op_requirements *out_req);
 
 /* ---------- Shared helpers (defined in ftq_metal_context.mm) ---------- */
 FTQ_METAL_HIDDEN Pipeline pipeline(ftq_metal_ctx *c, id<MTLLibrary> library, NSString *name,
                                    MTLFunctionConstantValues *constants = nil);
+
+static inline ftq_status check_mtl_ftq_buf(const ftq_buf &b, id<MTLDevice> dev,
+                                           size_t need_bytes, size_t align,
+                                           bool optional = false) {
+    if (b.handle == 0u) {
+        if (b.offset != 0u || b.size != 0u) return FTQ_ERROR_INVALID_ARG;
+        return optional ? FTQ_OK : FTQ_ERROR_INVALID_ARG;
+    }
+    if (b.size == 0u) return FTQ_ERROR_INVALID_ARG;
+    if (b.size != FTQ_BUF_UNSIZED && b.size < need_bytes) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)(void *)(uintptr_t)b.handle;
+    if (!mb || mb.device != dev) return FTQ_ERROR_INVALID_ARG;
+    if (align > 1u && (size_t(b.offset) % align) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    if (need_bytes > mb.length || b.offset > mb.length - need_bytes) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    return FTQ_OK;
+}
 FTQ_METAL_HIDDEN Buffer allocate(ftq_metal_ctx *c, size_t bytes, const void *source = nullptr);
 FTQ_METAL_HIDDEN Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes);
 FTQ_METAL_HIDDEN Encoder acquire_encoder(const ftq_metal_ctx *c, Command cmd, bool *out_owned, bool *out_concurrent);
@@ -330,14 +434,15 @@ FTQ_METAL_HIDDEN bool resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint
                                          const void *custom_lut, uint16_t out[FTQ_LUT_MAX_ENTRIES],
                                          uint32_t *out_entries);
 
-inline void stage_barrier(Encoder e, bool concurrent, id<MTLResource> r0, id<MTLResource> r1 = nil) {
+inline void stage_barrier(Encoder e, bool concurrent, id<MTLResource> r0, id<MTLResource> r1 = nil,
+                          id<MTLResource> r2 = nil) {
     if (!concurrent) return;
-    if (r0 && r1) {
-        id<MTLResource> res[2] = {r0, r1};
-        [e memoryBarrierWithResources:res count:2u];
-    } else if (r0) {
-        [e memoryBarrierWithResources:&r0 count:1u];
-    }
+    id<MTLResource> res[3];
+    NSUInteger n = 0;
+    if (r0) res[n++] = r0;
+    if (r1) res[n++] = r1;
+    if (r2) res[n++] = r2;
+    if (n) [e memoryBarrierWithResources:res count:n];
 }
 
 inline ftq_status finish(Command cmd) {
@@ -423,7 +528,7 @@ FTQ_METAL_BRIDGE_API id<MTLComputePipelineState> ctx_pipeline(const ftq_metal_ct
 /* Returns false when w is NULL or not owned by c. */
 FTQ_METAL_BRIDGE_API bool tensor_view(const ftq_metal_ctx *c, const ftq_metal_tensor *w, TensorView *out);
 /* Returns false when tbl is NULL or not owned by c. */
-FTQ_METAL_BRIDGE_API bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, MoeTableView *out);
+FTQ_METAL_BRIDGE_API bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, MoeTableView *out);
 FTQ_METAL_BRIDGE_API id<MTLBuffer> checkout_scratch(const ftq_metal_ctx *c, id<MTLCommandBuffer> cmd, size_t bytes);
 FTQ_METAL_BRIDGE_API id<MTLComputeCommandEncoder> acquire_encoder(const ftq_metal_ctx *c, id<MTLCommandBuffer> cmd,
                                                                  bool *out_owned, bool *out_concurrent);
@@ -456,7 +561,7 @@ struct MoeRawPrep {
 };
 
 FTQ_METAL_BRIDGE_API MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c,
-                                                             const ftq_metal_moe_table *tbl,
+                                                             const ftq_metal_moe_part *tbl,
                                                              uint32_t flags,
                                                              uint32_t n_tokens,
                                                              uint32_t n_pairs);
@@ -472,9 +577,10 @@ FTQ_METAL_BRIDGE_API ftq_status encode_dense_gemm_raw_f32(ftq_metal_ctx *c, cons
                                                           ptrdiff_t y_row_stride_bytes, uint32_t gemm_flags,
                                                           const DenseRawPrep *shared_prep);
 FTQ_METAL_BRIDGE_API ftq_status encode_moe_gemm_raw_f32(
-    ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, id<MTLCommandBuffer> cmd, const ftq_moe_gemm_desc *desc,
-    id<MTLBuffer> bids, size_t off_ids, id<MTLBuffer> be2s, size_t off_expert_to_slot, id<MTLBuffer> bx, size_t off_x,
-    id<MTLBuffer> y_rot, size_t off_y_rot, const MoeRawPrep *shared_prep, MoeRawPrep *out_prep);
+    ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, id<MTLCommandBuffer> cmd,
+    const ftq_metal_internal::MetalMoeDesc *desc, id<MTLBuffer> bids, size_t off_ids, id<MTLBuffer> be2s,
+    size_t off_expert_to_slot, id<MTLBuffer> bx, size_t off_x, id<MTLBuffer> y_rot, size_t off_y_rot,
+    const MoeRawPrep *shared_prep, MoeRawPrep *out_prep);
 
 } // namespace ftq_metal_bridge
 

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "test_common.hpp"
+#include "test_cpu_v2_helpers.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -141,7 +142,7 @@ int check_adaptive_closure() {
         }
         auto loss = [&](const ftq::OwnedTensor &t) {
             auto tv = t.view();
-            if (ftq_decode_f32(&tv, 0, 0, decoded.data(), 512, 0, nullptr) != FTQ_OK) return -1.0;
+            if (ftq_test::cpu_decode_f32(&tv, 0, 0, decoded.data(), 512, 0, nullptr) != FTQ_OK) return -1.0;
             double sum = 0;
             for (size_t i = 0; i < w.size(); ++i) {
                 double d = double(w[i]) - decoded[i];
@@ -165,7 +166,7 @@ int check_exact_fixed_boundary() {
                                nullptr, nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
     const auto tv = enc.view();
     auto error = [&]() {
-        if (ftq_decode_f32(&tv, 0, 0, decoded.data(), 512, 0, nullptr) != FTQ_OK) return -1.0;
+        if (ftq_test::cpu_decode_f32(&tv, 0, 0, decoded.data(), 512, 0, nullptr) != FTQ_OK) return -1.0;
         double sse = 0;
         for (size_t i = 0; i < w.size(); ++i) {
             double d = double(w[i]) - decoded[i];
@@ -187,37 +188,54 @@ int check_external_up() {
     std::vector<float> w(256, 0.25f), x(32, 0.5f), gate(32), up(40), y(40);
     const auto enc = ftq::encode_f32(w.data(), 16, 16, 16, 0, FTQ_QUALITY_FAST);
     const auto tv = enc.view();
-    CHECK(ftq_gemm_f32(&tv, 2, x.data(), 64, gate.data(), 64, nullptr) == FTQ_OK, "gate reference");
+    CHECK(ftq_test::cpu_gemm_f32(&tv, 2, x.data(), 64, gate.data(), 64, nullptr) == FTQ_OK, "gate reference");
     for (size_t i = 0; i < up.size(); ++i) up[i] = (float)i - 12.f;
-    ftq_epilogue_desc ep{};
-    ftq_epilogue_desc_init(&ep);
+    ftq_epilogue ep{};
+    ftq_epilogue_init(&ep);
     ep.glu_op = FTQ_GLU_SWIGLU;
-    ep.flags = FTQ_EPILOGUE_EXT_UP;
+    ep.flags = FTQ_EPI_EXT_UP;
+    ep.bias_kind = FTQ_BIAS_NONE;
     for (bool full : {false, true}) {
-        ep.bias_kind = full ? FTQ_BIAS_FULL : FTQ_BIAS_BCAST;
-        ep.bias_row_stride_bytes = full ? 80 : 0;
+        ep.external_up = full ? ftq_buf_ptr(y.data(), y.size() * sizeof(float))
+                              : ftq_buf_ptr(up.data(), up.size() * sizeof(float));
+        ep.external_up_row_stride_bytes = full ? 80u : 0u;
         y = up;
-        CHECK(ftq_gemm_f32_with_epilogue(&tv, nullptr, 2, x.data(), 64, full ? y.data() : up.data(),
-                                         nullptr, &ep, y.data(), 80, nullptr) == FTQ_OK, "external up");
+        ftq_linear_op lop{};
+        ftq_linear_op_init(&lop);
+        lop.batch = 2u;
+        lop.x = ftq_buf_ptr(x.data(), x.size() * sizeof(float));
+        lop.y = ftq_buf_ptr(y.data(), y.size() * sizeof(float));
+        lop.x_row_stride_bytes = 64u;
+        lop.y_row_stride_bytes = 80u;
+        lop.epilogue = &ep;
+        CHECK(ftq_cpu_linear_view(&tv, nullptr, &lop, nullptr) == FTQ_OK, "external up");
         for (size_t i = 0; i < gate.size(); ++i) {
             const size_t out = (i / 16) * 20 + i % 16;
-            const float ref = gate[i] / (1.f + std::exp(-gate[i])) * up[full ? out : i % 16];
+            const float ref = gate[i] / (1.f + std::exp(-gate[i])) * up[full ? out : i];
             CHECK(std::fabs(y[out] - ref) < 1e-5f, "external up matches reference");
         }
     }
-    CHECK(ftq_gemm_f32_with_epilogue(&tv, &tv, 2, x.data(), 64, up.data(), nullptr, &ep,
-                                     y.data(), 80, nullptr) == FTQ_ERROR_INVALID_ARG, "external up rejects second gate");
-    ep.glu_op = FTQ_GLU_SITU;
-    CHECK(ftq_gemm_f32_with_epilogue(&tv, nullptr, 2, x.data(), 64, up.data(), nullptr, &ep,
-                                     y.data(), 80, nullptr) == FTQ_ERROR_INVALID_ARG, "external up requires SITU alpha");
-    ep.glu_alpha = 1.f;
-    ep.glu_limit = -1.f;
-    CHECK(ftq_gemm_f32_with_epilogue(&tv, nullptr, 2, x.data(), 64, up.data(), nullptr, &ep,
-                                     y.data(), 80, nullptr) == FTQ_ERROR_INVALID_ARG, "external up rejects negative SITU limit");
-    ep.glu_limit = 0.f;
-    ep.flags |= FTQ_EPILOGUE_PACKED_GATE_UP;
-    CHECK(ftq_gemm_f32_with_epilogue(&tv, nullptr, 2, x.data(), 64, up.data(), nullptr, &ep,
-                                     y.data(), 80, nullptr) == FTQ_ERROR_UNSUPPORTED, "external up rejects packed");
+    {
+        ftq_linear_op lop_bad{};
+        ftq_linear_op_init(&lop_bad);
+        lop_bad.batch = 2u;
+        lop_bad.x = ftq_buf_ptr(x.data(), x.size() * sizeof(float));
+        lop_bad.y = ftq_buf_ptr(y.data(), y.size() * sizeof(float));
+        lop_bad.x_row_stride_bytes = 64u;
+        lop_bad.y_row_stride_bytes = 80u;
+        lop_bad.epilogue = &ep;
+        ep.external_up = ftq_buf_ptr(up.data(), up.size() * sizeof(float));
+        CHECK(ftq_cpu_linear_view(&tv, &tv, &lop_bad, nullptr) == FTQ_ERROR_INVALID_ARG, "external up rejects second gate");
+        ep.glu_op = FTQ_GLU_SITU;
+        CHECK(ftq_cpu_linear_view(&tv, nullptr, &lop_bad, nullptr) == FTQ_ERROR_INVALID_ARG, "external up requires SITU alpha/limit flags");
+        ep.flags |= FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT;
+        ep.glu_alpha = 1.f;
+        ep.glu_limit = -1.f;
+        CHECK(ftq_cpu_linear_view(&tv, nullptr, &lop_bad, nullptr) == FTQ_ERROR_INVALID_ARG, "external up rejects negative SITU limit");
+        ep.glu_limit = 0.f;
+        ep.flags |= FTQ_EPI_PACKED_GATE_UP;
+        CHECK(ftq_cpu_linear_view(&tv, nullptr, &lop_bad, nullptr) == FTQ_ERROR_UNSUPPORTED, "external up rejects packed");
+    }
     return 0;
 }
 } // namespace
@@ -298,7 +316,7 @@ int ftq_test_cpu_codec(void) {
 
         /* Decode full matrix */
         std::vector<float> Wrec((size_t)R * C, 0.0f);
-        CHECK(ftq_decode_f32(&parsed, 0, 0, Wrec.data(), (ptrdiff_t)C * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "decode_f32");
+        CHECK(ftq_test::cpu_decode_f32(&parsed, 0, 0, Wrec.data(), (ptrdiff_t)C * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "decode_f32");
         double snr = ftq_test::calc_snr_db(W, Wrec);
         CHECK(snr >= min_snr_i8[ti], "INT8-1024 SNR meets threshold");
         CHECK(snr > prev_snr, "SNR strictly monotonic");
@@ -306,10 +324,10 @@ int ftq_test_cpu_codec(void) {
 
         /* Verify exact INT8 grid dequant_i8 reconstruction matches decode_f32(KEEP_ROTATED) within tolerance */
         std::vector<float> Wrot((size_t)R * C, 0.0f);
-        CHECK(ftq_decode_f32(&parsed, 0, 0, Wrot.data(), (ptrdiff_t)C * sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "decode_f32 rot");
+        CHECK(ftq_test::cpu_decode_f32(&parsed, 0, 0, Wrot.data(), (ptrdiff_t)C * sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "decode_f32 rot");
         std::vector<int8_t> q8((size_t)R * C);
         std::vector<float> sc8(R);
-        CHECK(ftq_dequant_i8(&parsed, 0, 0, q8.data(), (ptrdiff_t)C, sc8.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "dequant_i8");
+        CHECK(ftq_test::cpu_dequant_i8(&parsed, 0, 0, q8.data(), (ptrdiff_t)C, sc8.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "dequant_i8");
         double max_i8_diff = 0.0;
         for (uint32_t r = 0; r < R; r++) {
             for (uint32_t c = 0; c < C; c++) {
@@ -321,7 +339,7 @@ int ftq_test_cpu_codec(void) {
 
         /* Fused GEMV matches decoded matrix matvec to < 1e-4 relative error */
         std::vector<float> y_gemv(R, 0.0f), y_dec(R, 0.0f);
-        CHECK(ftq_gemv_f32(&parsed, x.data(), y_gemv.data(), nullptr) == FTQ_OK, "gemv_f32");
+        CHECK(ftq_test::cpu_gemv_f32(&parsed, x.data(), y_gemv.data(), nullptr) == FTQ_OK, "gemv_f32");
         for (uint32_t r = 0; r < R; r++) {
             double acc = 0;
             for (uint32_t c = 0; c < C; c++) acc += (double)Wrec[(size_t)r * C + c] * x[c];
@@ -342,7 +360,7 @@ int ftq_test_cpu_codec(void) {
                                          nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
             auto tv16 = enc16.view();
             std::vector<float> W16((size_t)R * C, 0.0f);
-            CHECK(ftq_decode_f32(&tv16, 0, 0, W16.data(), (ptrdiff_t)C * sizeof(float), 0, nullptr) == FTQ_OK, "fp16 decode");
+            CHECK(ftq_test::cpu_decode_f32(&tv16, 0, 0, W16.data(), (ptrdiff_t)C * sizeof(float), 0, nullptr) == FTQ_OK, "fp16 decode");
             double snr16 = ftq_test::calc_snr_db(W, W16);
             CHECK(snr16 >= min_snr_fp16[ti], "FP16-1024 SNR meets SOTA threshold");
         }
@@ -380,11 +398,11 @@ int ftq_test_cpu_codec(void) {
         auto tv = enc.view();
         CHECK(ftq_tensor_validate(&tv) == FTQ_OK, "var-rate valid");
         std::vector<float> Wrec((size_t)VR * VC);
-        CHECK(ftq_decode_f32(&tv, 0, 0, Wrec.data(), (ptrdiff_t)VC * sizeof(float), 0, nullptr) == FTQ_OK, "var-rate decode");
+        CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, Wrec.data(), (ptrdiff_t)VC * sizeof(float), 0, nullptr) == FTQ_OK, "var-rate decode");
         /* Logical-size dequant_i8 must NOT overflow a VR x VC buffer */
         std::vector<int8_t> q8((size_t)VR * VC + 16, 0x55);
         std::vector<float> sc8(VR + 4, -99.0f);
-        CHECK(ftq_dequant_i8(&tv, 0, 0, q8.data(), (ptrdiff_t)VC, sc8.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "logical dequant_i8");
+        CHECK(ftq_test::cpu_dequant_i8(&tv, 0, 0, q8.data(), (ptrdiff_t)VC, sc8.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "logical dequant_i8");
         CHECK(q8[(size_t)VR * VC] == 0x55 && sc8[VR] == -99.0f, "logical dequant_i8 does not write past logical bounds");
         double snrs[3];
         for (int tr = 0; tr < 3; tr++) {
@@ -418,8 +436,8 @@ int ftq_test_cpu_codec(void) {
 
         std::vector<float> r_g((size_t)HR * HC), r_c((size_t)HR * HC);
         auto tvg = e_gauss.view(), tvc = e_cust.view();
-        CHECK(ftq_decode_f32(&tvg, 0, 0, r_g.data(), (ptrdiff_t)HC * sizeof(float), 0, nullptr) == FTQ_OK, "decode gauss");
-        CHECK(ftq_decode_f32(&tvc, 0, 0, r_c.data(), (ptrdiff_t)HC * sizeof(float), 0, nullptr) == FTQ_OK, "decode custom");
+        CHECK(ftq_test::cpu_decode_f32(&tvg, 0, 0, r_g.data(), (ptrdiff_t)HC * sizeof(float), 0, nullptr) == FTQ_OK, "decode gauss");
+        CHECK(ftq_test::cpu_decode_f32(&tvc, 0, 0, r_c.data(), (ptrdiff_t)HC * sizeof(float), 0, nullptr) == FTQ_OK, "decode custom");
 
         double werr_g = 0, werr_c = 0;
         for (uint32_t r = 0; r < HR; r++)
@@ -494,10 +512,10 @@ int ftq_test_cpu_codec(void) {
 
             std::vector<uint16_t> s_f16((size_t)out_r * out_c), m_f16((size_t)out_r * out_c);
             std::vector<float> s_f32((size_t)out_r * out_c), m_f32((size_t)out_r * out_c);
-            CHECK(ftq_decode_f16(&tv, 0, 0, s_f16.data(), (ptrdiff_t)(out_c * sizeof(uint16_t)), cs.df, nullptr) == FTQ_OK, "st f16");
-            CHECK(ftq_decode_f16(&tv, 0, 0, m_f16.data(), (ptrdiff_t)(out_c * sizeof(uint16_t)), cs.df, &ex8) == FTQ_OK, "mt f16");
-            CHECK(ftq_decode_f32(&tv, 0, 0, s_f32.data(), (ptrdiff_t)(out_c * sizeof(float)), cs.df, nullptr) == FTQ_OK, "st f32");
-            CHECK(ftq_decode_f32(&tv, 0, 0, m_f32.data(), (ptrdiff_t)(out_c * sizeof(float)), cs.df, &ex8) == FTQ_OK, "mt f32");
+            CHECK(ftq_test::cpu_decode_f16(&tv, 0, 0, s_f16.data(), (ptrdiff_t)(out_c * sizeof(uint16_t)), cs.df, nullptr) == FTQ_OK, "st f16");
+            CHECK(ftq_test::cpu_decode_f16(&tv, 0, 0, m_f16.data(), (ptrdiff_t)(out_c * sizeof(uint16_t)), cs.df, &ex8) == FTQ_OK, "mt f16");
+            CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, s_f32.data(), (ptrdiff_t)(out_c * sizeof(float)), cs.df, nullptr) == FTQ_OK, "st f32");
+            CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, m_f32.data(), (ptrdiff_t)(out_c * sizeof(float)), cs.df, &ex8) == FTQ_OK, "mt f32");
             CHECK(std::memcmp(s_f16.data(), m_f16.data(), s_f16.size() * sizeof(uint16_t)) == 0,
                   "MT decode_f16 bit-identical to single-thread");
             for (size_t i = 0; i < s_f32.size(); ++i) {
@@ -530,8 +548,8 @@ int ftq_test_cpu_codec(void) {
                     const uint32_t out_c = (df & FTQ_DECODE_PADDED) ? sz.padded_cols : Cq;
                     std::vector<int8_t> sq((size_t)out_r * out_c), mq((size_t)out_r * out_c);
                     std::vector<float> ssc(out_r), msc(out_r);
-                    CHECK(ftq_dequant_i8(&tv, 0, 0, sq.data(), (ptrdiff_t)out_c, ssc.data(), df, nullptr) == FTQ_OK, "st dq");
-                    CHECK(ftq_dequant_i8(&tv, 0, 0, mq.data(), (ptrdiff_t)out_c, msc.data(), df, &ex8) == FTQ_OK, "mt dq");
+                    CHECK(ftq_test::cpu_dequant_i8(&tv, 0, 0, sq.data(), (ptrdiff_t)out_c, ssc.data(), df, nullptr) == FTQ_OK, "st dq");
+                    CHECK(ftq_test::cpu_dequant_i8(&tv, 0, 0, mq.data(), (ptrdiff_t)out_c, msc.data(), df, &ex8) == FTQ_OK, "mt dq");
                     CHECK(std::memcmp(sq.data(), mq.data(), sq.size()) == 0, "MT dequant_i8 codes bit-identical to ST");
                     for (uint32_t r = 0; r < out_r; ++r)
                         CHECK(ssc[r] == msc[r], "MT dequant_i8 scales bit-identical to ST");
@@ -549,15 +567,15 @@ int ftq_test_cpu_codec(void) {
             auto tv_g = enc_g.view();
             std::vector<int8_t> sq((size_t)GR * GC), mq((size_t)GR * GC);
             std::vector<float> ssc(GR), msc(GR);
-            CHECK(ftq_dequant_i8(&tv_g, 0, 0, sq.data(), (ptrdiff_t)GC, ssc.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "grid st dq");
-            CHECK(ftq_dequant_i8(&tv_g, 0, 0, mq.data(), (ptrdiff_t)GC, msc.data(), FTQ_DECODE_DEFAULT, &ex8) == FTQ_OK, "grid mt dq");
+            CHECK(ftq_test::cpu_dequant_i8(&tv_g, 0, 0, sq.data(), (ptrdiff_t)GC, ssc.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "grid st dq");
+            CHECK(ftq_test::cpu_dequant_i8(&tv_g, 0, 0, mq.data(), (ptrdiff_t)GC, msc.data(), FTQ_DECODE_DEFAULT, &ex8) == FTQ_OK, "grid mt dq");
             CHECK(std::memcmp(sq.data(), mq.data(), sq.size()) == 0, "N3 half_step>128 mt==st");
             for (uint32_t r = 0; r < GR; ++r) {
                 CHECK(ssc[r] == msc[r], "N3 half_step>128 scale mt==st");
             }
             std::vector<float> dec32((size_t)GR * GC);
-            CHECK(ftq_decode_f32(&tv_g, 0, 0, dec32.data(), (ptrdiff_t)(GC * sizeof(float)),
-                                 FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "grid f32 ref");
+            CHECK(ftq_test::cpu_decode_f32(&tv_g, 0, 0, dec32.data(), (ptrdiff_t)(GC * sizeof(float)),
+                                           FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "grid f32 ref");
             bool clipped = false;
             for (uint32_t r = 0; r < GR; ++r) {
                 const float grid = fp16_to_f32_ref(((const uint16_t *)tv_g.scales)[r]) / 64.f;
@@ -588,10 +606,10 @@ int ftq_test_cpu_codec(void) {
                 std::vector<uint16_t> df16((size_t)RR * RC);
                 std::vector<int8_t> dq((size_t)RR * RC);
                 std::vector<float> dsc(RR);
-                CHECK(ftq_decode_f32(&tv_r, 0, 0, df32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_OK, "ring dec f32");
-                CHECK(ftq_decode_f16(&tv_r, 0, 0, df16.data(), (ptrdiff_t)(RC * sizeof(uint16_t)), 0u, &ex8) == FTQ_OK, "ring dec f16");
-                CHECK(ftq_dequant_i8(&tv_r, 0, 0, dq.data(), (ptrdiff_t)RC, dsc.data(), 0u, &ex8) == FTQ_OK, "ring dq i8");
-                CHECK(ftq_gemv_f32(&tv_r, RX.data(), y.data(), &ex8) == FTQ_OK, "ring gemv");
+                CHECK(ftq_test::cpu_decode_f32(&tv_r, 0, 0, df32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_OK, "ring dec f32");
+                CHECK(ftq_test::cpu_decode_f16(&tv_r, 0, 0, df16.data(), (ptrdiff_t)(RC * sizeof(uint16_t)), 0u, &ex8) == FTQ_OK, "ring dec f16");
+                CHECK(ftq_test::cpu_dequant_i8(&tv_r, 0, 0, dq.data(), (ptrdiff_t)RC, dsc.data(), 0u, &ex8) == FTQ_OK, "ring dq i8");
+                CHECK(ftq_test::cpu_gemv_f32(&tv_r, RX.data(), y.data(), &ex8) == FTQ_OK, "ring gemv");
                 for (uint32_t r = 0; r < RR; ++r) {
                     double dot = 0.0;
                     for (uint32_t c = 0; c < RC; ++c) dot += (double)df32[(size_t)r * RC + c] * RX[c];
@@ -602,15 +620,15 @@ int ftq_test_cpu_codec(void) {
             ftq::OwnedTensor enc_p = ftq::encode_f32(RW.data(), RR, RC, 32u, FTQ_FLAG_ROT_OUT_128, FTQ_QUALITY_FAST, &pool8);
             auto tv_p = enc_p.view();
             std::vector<float> pf32((size_t)128u * RC);
-            CHECK(ftq_decode_f32(&tv_p, 1u, 8u, pf32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_ERROR_INVALID_ARG,
+            CHECK(ftq_test::cpu_decode_f32(&tv_p, 1u, 8u, pf32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_ERROR_INVALID_ARG,
                   "ROT_OUT partial unaligned tile_row_begin rejected");
-            CHECK(ftq_decode_f32(&tv_p, 0u, 8u, pf32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_OK,
+            CHECK(ftq_test::cpu_decode_f32(&tv_p, 0u, 8u, pf32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_OK,
                   "ROT_OUT partial 8-aligned range succeeds");
         }
         printf("[PASS] 9. Multi-threaded CPU/NEON decode_f16 & dequant_i8 parity (frac nc, odd shapes, half_step>128) verified\n");
     }
 
-    /* 10. Cross-row GEMM aliasing & bounded blob header parser + descriptor init */
+    /* 10. Cross-row GEMM aliasing & bounded reader inspect + descriptor init */
     {
         /* 10a. ftq_gemm_f32 cross-row aliasing (K=16, N=16, batch=2, y = x + 16) */
         const uint32_t N = 16u, K = 16u, batch = 2u;
@@ -621,21 +639,21 @@ int ftq_test_cpu_codec(void) {
 
         std::vector<float> x_ref((size_t)batch * K), y_ref((size_t)batch * N, 0.0f);
         for (float &v : x_ref) v = rng.grand();
-        CHECK(ftq_gemm_f32(&tv, batch, x_ref.data(), (ptrdiff_t)(K * sizeof(float)),
-                           y_ref.data(), (ptrdiff_t)(N * sizeof(float)), nullptr) == FTQ_OK,
+        CHECK(ftq_test::cpu_gemm_f32(&tv, batch, x_ref.data(), (ptrdiff_t)(K * sizeof(float)),
+                                     y_ref.data(), (ptrdiff_t)(N * sizeof(float)), nullptr) == FTQ_OK,
               "gemm non-overlapping ref");
 
         std::vector<float> buf((size_t)(batch + 1u) * K, 0.0f);
         std::memcpy(buf.data(), x_ref.data(), (size_t)batch * K * sizeof(float));
         float *x_alias = buf.data();
         float *y_alias = buf.data() + K;
-        CHECK(ftq_gemm_f32(&tv, batch, x_alias, (ptrdiff_t)(K * sizeof(float)),
-                           y_alias, (ptrdiff_t)(N * sizeof(float)), nullptr) == FTQ_OK,
+        CHECK(ftq_test::cpu_gemm_f32(&tv, batch, x_alias, (ptrdiff_t)(K * sizeof(float)),
+                                     y_alias, (ptrdiff_t)(N * sizeof(float)), nullptr) == FTQ_OK,
               "gemm cross-row aliased");
         CHECK(std::memcmp(y_alias, y_ref.data(), (size_t)batch * N * sizeof(float)) == 0,
               "gemm cross-row aliased output bit-identical to non-overlapping ref");
 
-        /* 10b. ftq_blob_parse_header_bounded & ftq_moe_gemm_desc_init */
+        /* 10b. ftq_inspect_blob & ftq_moe_routed_op_init */
         uint64_t exact_size = 0u, bw = 0u;
         CHECK(ftq_blob_size(&tv, &exact_size) == FTQ_OK, "blob_size for bounded header test");
         std::vector<uint64_t> blob64((size_t)((exact_size + 7u) / 8u), 0);
@@ -644,33 +662,42 @@ int ftq_test_cpu_codec(void) {
               "blob_write for bounded header test");
 
         ftq_blob_layout lay_exact{};
-        CHECK(ftq_blob_parse_header_bounded(blob, exact_size, &lay_exact) == FTQ_OK,
-              "parse_header_bounded succeeds on exact_size");
-        CHECK(lay_exact.blob_bytes == exact_size, "parse_header_bounded exact_size blob_bytes");
+        uint8_t hdr_ex[64]{};
+        ftq_reader rd_ex{};
+        ftq_reader_init_mem(&rd_ex, blob, exact_size);
+        CHECK(ftq_inspect_blob(&rd_ex, 0u, FTQ_INSPECT_DEFAULT, &lay_exact, hdr_ex) == FTQ_OK,
+              "inspect_blob succeeds on exact_size");
+        CHECK(lay_exact.blob_bytes == exact_size, "inspect_blob exact_size blob_bytes");
 
         ftq_blob_layout lay_over{};
-        CHECK(ftq_blob_parse_header_bounded(blob, exact_size + 256u, &lay_over) == FTQ_OK,
-              "parse_header_bounded succeeds on exact_size + 256");
-        CHECK(lay_over.blob_bytes == exact_size, "parse_header_bounded exact_size + 256 sets exact blob_bytes");
+        ftq_reader rd_ov{};
+        ftq_reader_init_mem(&rd_ov, blob, exact_size + 256u);
+        CHECK(ftq_inspect_blob(&rd_ov, 0u, FTQ_INSPECT_DEFAULT, &lay_over, hdr_ex) == FTQ_OK,
+              "inspect_blob succeeds on exact_size + 256");
+        CHECK(lay_over.blob_bytes == exact_size, "inspect_blob exact_size + 256 sets exact blob_bytes");
 
         ftq_blob_layout lay_small{};
-        CHECK(ftq_blob_parse_header_bounded(blob, exact_size - 1u, &lay_small) != FTQ_OK,
-              "parse_header_bounded fails on exact_size - 1");
-        CHECK(ftq_blob_parse_header_bounded(blob, 0u, &lay_small) == FTQ_ERROR_BUFFER_TOO_SMALL,
-              "parse_header_bounded fails on max_bytes=0");
-        CHECK(ftq_blob_parse_header_bounded(blob, 63u, &lay_small) == FTQ_ERROR_BUFFER_TOO_SMALL,
-              "parse_header_bounded fails on max_bytes=63");
+        ftq_reader rd_sm{};
+        ftq_reader_init_mem(&rd_sm, blob, exact_size - 1u);
+        CHECK(ftq_inspect_blob(&rd_sm, 0u, FTQ_INSPECT_DEFAULT, &lay_small, hdr_ex) != FTQ_OK,
+              "inspect_blob fails on exact_size - 1");
+        ftq_reader_init_mem(&rd_sm, blob, 0u);
+        CHECK(ftq_inspect_blob(&rd_sm, 0u, FTQ_INSPECT_DEFAULT, &lay_small, hdr_ex) == FTQ_ERROR_BUFFER_TOO_SMALL,
+              "inspect_blob fails on max_bytes=0");
+        ftq_reader_init_mem(&rd_sm, blob, 63u);
+        CHECK(ftq_inspect_blob(&rd_sm, 0u, FTQ_INSPECT_DEFAULT, &lay_small, hdr_ex) == FTQ_ERROR_BUFFER_TOO_SMALL,
+              "inspect_blob fails on max_bytes=63");
 
-        ftq_moe_gemm_desc mdesc{};
+        ftq_moe_routed_op mdesc{};
         std::memset(&mdesc, 0xA5, sizeof(mdesc));
-        ftq_moe_gemm_desc_init(&mdesc);
-        CHECK(mdesc.struct_size == sizeof(ftq_moe_gemm_desc) && mdesc.flags == FTQ_GEMM_DEFAULT &&
-              mdesc.n_tokens == 0u && mdesc.top_k == 0u && mdesc.n_x_slots == 0u &&
+        ftq_moe_routed_op_init(&mdesc);
+        CHECK(mdesc.struct_size == sizeof(ftq_moe_routed_op) && mdesc.flags == FTQ_MOE_DEFAULT &&
+              mdesc.n_tokens == 0u && mdesc.top_k == 0u && mdesc.n_x_slots == 1u &&
               mdesc.n_logical_experts == 0u && mdesc.ids_slot_stride_bytes == 0u &&
               mdesc.ids_token_stride_bytes == 0u && mdesc.x_slot_stride_bytes == 0u &&
               mdesc.x_token_stride_bytes == 0u && mdesc.y_slot_stride_bytes == 0u &&
               mdesc.y_token_stride_bytes == 0u,
-              "ftq_moe_gemm_desc_init zeroes all fields and sets struct_size");
+              "ftq_moe_routed_op_init zeroes fields cleanly and sets struct_size");
 
         printf("[PASS] 10. Cross-row GEMM aliasing & bounded blob header parser + descriptor init verified\n");
     }
@@ -710,14 +737,14 @@ int ftq_test_cpu_codec(void) {
         CHECK(ftq_tensor_validate(&t) == FTQ_OK, "tiny-scale custom INT8 LUT tensor valid");
 
         std::vector<float> dec32(16u * 16u, 0.0f);
-        CHECK(ftq_decode_f32(&t, 0, 0, dec32.data(), (ptrdiff_t)(16u * sizeof(float)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+        CHECK(ftq_test::cpu_decode_f32(&t, 0, 0, dec32.data(), (ptrdiff_t)(16u * sizeof(float)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
               "tiny-scale decode_f32");
         CHECK(dec32[0] > 4.6e-38f && dec32[0] < 4.7e-38f, "tiny-scale decoded[0] ~ 4.65e-38");
         CHECK(dec32[1] > 2.3e-38f && dec32[1] < 2.4e-38f, "tiny-scale decoded[1] ~ 2.34e-38");
 
         std::vector<int8_t> q8(16u * 16u, 0);
         std::vector<float> sc8(16u, -1.0f);
-        CHECK(ftq_dequant_i8(&t, 0, 0, q8.data(), (ptrdiff_t)16, sc8.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+        CHECK(ftq_test::cpu_dequant_i8(&t, 0, 0, q8.data(), (ptrdiff_t)16, sc8.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
               "tiny-scale dequant_i8 (16-col SIMD path)");
         CHECK(q8[0] == 127 && q8[1] == 64, "tiny-scale dequant_i8 produces [127, 64] rather than [127, 127]");
         CHECK(std::isfinite(sc8[0]) && sc8[0] > 0.0f && std::fpclassify(sc8[0]) == FP_SUBNORMAL,
@@ -729,7 +756,7 @@ int ftq_test_cpu_codec(void) {
         t_tail.fmt.cols = 10u;
         std::vector<int8_t> q8_tail(16u * 10u, 0);
         std::vector<float> sc8_tail(16u, -1.0f);
-        CHECK(ftq_dequant_i8(&t_tail, 0, 0, q8_tail.data(), (ptrdiff_t)10, sc8_tail.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+        CHECK(ftq_test::cpu_dequant_i8(&t_tail, 0, 0, q8_tail.data(), (ptrdiff_t)10, sc8_tail.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
               "tiny-scale dequant_i8 (10-col scalar tail path)");
         CHECK(q8_tail[0] == 127 && q8_tail[1] == 64, "tiny-scale scalar tail produces [127, 64]");
         CHECK(sc8_tail[0] == sc8[0], "tiny-scale scalar tail scale matches SIMD scale");
@@ -743,12 +770,12 @@ int ftq_test_cpu_codec(void) {
             auto enc512 = ftq::encode_f32(W512.data(), R512, C512, 24u, 0u, FTQ_QUALITY_FAST, &pool, nullptr, lk, FTQ_SCALE_FP16);
             auto tv512 = enc512.view();
             std::vector<float> Wdec((size_t)R512 * C512);
-            CHECK(ftq_decode_f32(&tv512, 0, 0, Wdec.data(), (ptrdiff_t)(C512 * sizeof(float)), 0u, nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_decode_f32(&tv512, 0, 0, Wdec.data(), (ptrdiff_t)(C512 * sizeof(float)), 0u, nullptr) == FTQ_OK,
                   "512-LUT decode_f32");
             std::vector<float> Y_gemv(R512, 0.0f), Y_gemm((size_t)B512 * R512, 0.0f);
-            CHECK(ftq_gemv_f32(&tv512, X512.data(), Y_gemv.data(), nullptr) == FTQ_OK, "512-LUT gemv_f32");
-            CHECK(ftq_gemm_f32(&tv512, B512, X512.data(), (ptrdiff_t)(C512 * sizeof(float)),
-                               Y_gemm.data(), (ptrdiff_t)(R512 * sizeof(float)), nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_gemv_f32(&tv512, X512.data(), Y_gemv.data(), nullptr) == FTQ_OK, "512-LUT gemv_f32");
+            CHECK(ftq_test::cpu_gemm_f32(&tv512, B512, X512.data(), (ptrdiff_t)(C512 * sizeof(float)),
+                                         Y_gemm.data(), (ptrdiff_t)(R512 * sizeof(float)), nullptr) == FTQ_OK,
                   "512-LUT gemm_f32");
             for (uint32_t b = 0; b < B512; ++b) {
                 for (uint32_t r = 0; r < R512; ++r) {
@@ -827,9 +854,9 @@ int ftq_test_cpu_codec(void) {
 
             std::vector<float> dec32((size_t)rc.R * rc.C);
             std::vector<uint16_t> dec16((size_t)rc.R * rc.C);
-            CHECK(ftq_decode_f32(&tv, 0, 0, dec32.data(), (ptrdiff_t)(rc.C * sizeof(float)), FTQ_DECODE_DEFAULT, &ex) == FTQ_OK,
+            CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, dec32.data(), (ptrdiff_t)(rc.C * sizeof(float)), FTQ_DECODE_DEFAULT, &ex) == FTQ_OK,
                   "row_tile decode_f32");
-            CHECK(ftq_decode_f16(&tv, 0, 0, dec16.data(), (ptrdiff_t)(rc.C * sizeof(uint16_t)), FTQ_DECODE_DEFAULT, &ex) == FTQ_OK,
+            CHECK(ftq_test::cpu_decode_f16(&tv, 0, 0, dec16.data(), (ptrdiff_t)(rc.C * sizeof(uint16_t)), FTQ_DECODE_DEFAULT, &ex) == FTQ_OK,
                   "row_tile decode_f16");
             double snr = ftq_test::calc_snr_db(W, dec32);
             CHECK(snr >= rc.min_snr, "row_tile SNR above floor");
@@ -840,23 +867,26 @@ int ftq_test_cpu_codec(void) {
             std::vector<uint8_t> blob((size_t)bsz);
             CHECK(ftq_blob_write(&tv, blob.data(), bsz, &written) == FTQ_OK && written == bsz, "row_tile blob_write");
             ftq_blob_layout lay{};
-            CHECK(ftq_blob_parse_header(blob.data(), bsz, &lay) == FTQ_OK && lay.blob_bytes == bsz, "row_tile parse_header");
+            uint8_t hdr_rt[64]{};
+            ftq_reader rd_rt{};
+            ftq_reader_init_mem(&rd_rt, blob.data(), bsz);
+            CHECK(ftq_inspect_blob(&rd_rt, 0u, FTQ_INSPECT_DEFAULT, &lay, hdr_rt) == FTQ_OK && lay.blob_bytes == bsz, "row_tile inspect_blob");
             ftq_tensor tv_blob{};
             CHECK(ftq_blob_read(blob.data(), bsz, &tv_blob) == FTQ_OK, "row_tile blob_read");
             std::vector<float> dec_blob((size_t)rc.R * rc.C);
-            CHECK(ftq_decode_f32(&tv_blob, 0, 0, dec_blob.data(), (ptrdiff_t)(rc.C * sizeof(float)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_decode_f32(&tv_blob, 0, 0, dec_blob.data(), (ptrdiff_t)(rc.C * sizeof(float)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
                   "row_tile blob decode");
             CHECK(std::memcmp(dec32.data(), dec_blob.data(), dec32.size() * sizeof(float)) == 0, "row_tile blob decode bit-exact");
 
-            /* ftq_get_rows_f32 & ftq_get_rows_f16 with duplicate/reordered IDs & padded dst stride */
+            /* ftq_get_rows F32 & F16 with duplicate/reordered IDs & padded dst stride */
             const int32_t ids[] = {5, 0, 6, 2, 0};
             const uint32_t n_ids = 5u;
             const uint32_t dst_cols = rc.C + 11u;
             std::vector<float> gr32((size_t)n_ids * dst_cols, -99.0f);
             std::vector<uint16_t> gr16((size_t)n_ids * dst_cols, 0xFFFFu);
-            CHECK(ftq_get_rows_f32(&tv, ids, n_ids, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), &ex) == FTQ_OK,
+            CHECK(ftq_test::cpu_get_rows_f32(&tv, ids, n_ids, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), FTQ_GET_ROWS_STRICT_OOB, &ex) == FTQ_OK,
                   "row_tile get_rows_f32");
-            CHECK(ftq_get_rows_f16(&tv, ids, n_ids, gr16.data(), (ptrdiff_t)(dst_cols * sizeof(uint16_t)), &ex) == FTQ_OK,
+            CHECK(ftq_test::cpu_get_rows_f16(&tv, ids, n_ids, gr16.data(), (ptrdiff_t)(dst_cols * sizeof(uint16_t)), FTQ_GET_ROWS_STRICT_OOB, &ex) == FTQ_OK,
                   "row_tile get_rows_f16");
             for (uint32_t k = 0; k < n_ids; ++k) {
                 uint32_t r = (uint32_t)ids[k];
@@ -865,33 +895,36 @@ int ftq_test_cpu_codec(void) {
                 CHECK(std::memcmp(&gr16[(size_t)k * dst_cols], &dec16[(size_t)r * rc.C], rc.C * sizeof(uint16_t)) == 0,
                       "row_tile get_rows_f16 matches decode_f16");
             }
-            CHECK(ftq_get_rows_f32(&tv, nullptr, 0u, nullptr, (ptrdiff_t)(rc.C * sizeof(float)), nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_get_rows_f32(&tv, nullptr, 0u, nullptr, (ptrdiff_t)(rc.C * sizeof(float)), FTQ_GET_ROWS_DEFAULT, nullptr) == FTQ_OK,
                   "row_tile get_rows n_rows=0");
             const int32_t bad_neg = -1, bad_oob = (int32_t)rc.R;
-            CHECK(ftq_get_rows_f32(&tv, &bad_neg, 1u, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), nullptr) == FTQ_ERROR_INVALID_ARG,
-                  "row_tile get_rows rejects negative id");
-            CHECK(ftq_get_rows_f32(&tv, &bad_oob, 1u, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), nullptr) == FTQ_ERROR_INVALID_ARG,
-                  "row_tile get_rows rejects oob id");
-            CHECK(ftq_get_rows_f32(&tv, reinterpret_cast<const int32_t *>(gr32.data()), 1u, gr32.data(),
-                                   (ptrdiff_t)(dst_cols * sizeof(float)), nullptr) == FTQ_ERROR_INVALID_ARG,
+            CHECK(ftq_test::cpu_get_rows_f32(&tv, &bad_neg, 1u, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), FTQ_GET_ROWS_DEFAULT, nullptr) == FTQ_OK,
+                  "row_tile get_rows default zero-fills negative id");
+            CHECK(gr32[0] == 0.0f && gr32[rc.C - 1u] == 0.0f, "negative id zero-filled");
+            CHECK(ftq_test::cpu_get_rows_f32(&tv, &bad_neg, 1u, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), FTQ_GET_ROWS_STRICT_OOB, nullptr) == FTQ_ERROR_INVALID_ARG,
+                  "row_tile get_rows STRICT_OOB rejects negative id");
+            CHECK(ftq_test::cpu_get_rows_f32(&tv, &bad_oob, 1u, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), FTQ_GET_ROWS_STRICT_OOB, nullptr) == FTQ_ERROR_INVALID_ARG,
+                  "row_tile get_rows STRICT_OOB rejects oob id");
+            CHECK(ftq_test::cpu_get_rows_f32(&tv, reinterpret_cast<const int32_t *>(gr32.data()), 1u, gr32.data(),
+                                             (ptrdiff_t)(dst_cols * sizeof(float)), FTQ_GET_ROWS_STRICT_OOB, nullptr) == FTQ_ERROR_INVALID_ARG,
                   "row_tile get_rows rejects overlapping row_ids/dst");
 
-            /* Unsupported compute/GEMV ops reject ROW_TILE cleanly */
+            /* Unsupported compute ops reject ROW_TILE cleanly */
             size_t ws_b = 0, ws_a = 0;
-            CHECK(ftq_workspace_size(FTQ_OP_GEMV, &tv.fmt, nullptr, 1u, &ws_b, &ws_a) == FTQ_ERROR_UNSUPPORTED,
-                  "workspace_size(GEMV) rejects ROW_TILE");
+            CHECK(ftq_workspace_size(FTQ_OP_LINEAR, &tv.fmt, nullptr, 1u, &ws_b, &ws_a) == FTQ_ERROR_UNSUPPORTED,
+                  "workspace_size(LINEAR) rejects ROW_TILE");
             std::vector<float> dummy_x(rc.C, 1.0f), dummy_y(rc.R, 0.0f), dummy_sc(rc.R, 0.0f);
             std::vector<int8_t> dummy_q8((size_t)rc.R * rc.C, 0);
-            CHECK(ftq_dequant_i8(&tv, 0, 0, dummy_q8.data(), (ptrdiff_t)rc.C, dummy_sc.data(), 0u, nullptr) == FTQ_ERROR_UNSUPPORTED,
+            CHECK(ftq_test::cpu_dequant_i8(&tv, 0, 0, dummy_q8.data(), (ptrdiff_t)rc.C, dummy_sc.data(), 0u, nullptr) == FTQ_ERROR_UNSUPPORTED,
                   "dequant_i8 rejects ROW_TILE");
-            CHECK(ftq_gemv_f32(&tv, dummy_x.data(), dummy_y.data(), nullptr) == FTQ_ERROR_UNSUPPORTED,
+            CHECK(ftq_test::cpu_gemv_f32(&tv, dummy_x.data(), dummy_y.data(), nullptr) == FTQ_ERROR_UNSUPPORTED,
                   "gemv_f32 rejects ROW_TILE");
-            CHECK(ftq_gemm_f32(&tv, 1u, dummy_x.data(), (ptrdiff_t)(rc.C * sizeof(float)),
-                               dummy_y.data(), (ptrdiff_t)(rc.R * sizeof(float)), nullptr) == FTQ_ERROR_UNSUPPORTED,
+            CHECK(ftq_test::cpu_gemm_f32(&tv, 1u, dummy_x.data(), (ptrdiff_t)(rc.C * sizeof(float)),
+                                         dummy_y.data(), (ptrdiff_t)(rc.R * sizeof(float)), nullptr) == FTQ_ERROR_UNSUPPORTED,
                   "gemm_f32 rejects ROW_TILE");
         }
 
-        /* 12c. ftq_get_rows_f32/f16 also supports 16x16 tensors with ROT_BOTH_128 */
+        /* 12c. ftq_get_rows also supports 16x16 tensors with ROT_BOTH_128 */
         const uint32_t Rm = 19u, Cm = 135u;
         std::vector<float> Wm((size_t)Rm * Cm);
         for (float &v : Wm) v = rng.grand();
@@ -902,11 +935,11 @@ int ftq_test_cpu_codec(void) {
         ex16.pfor = ftq_pool_parallel_for;
         ex16.pfor_ctx = pool.raw();
         ex16.n_workers = 4u;
-        CHECK(ftq_decode_f32(&tv16, 0, 0, dec16_f32.data(), (ptrdiff_t)(Cm * sizeof(float)), FTQ_DECODE_DEFAULT, &ex16) == FTQ_OK,
+        CHECK(ftq_test::cpu_decode_f32(&tv16, 0, 0, dec16_f32.data(), (ptrdiff_t)(Cm * sizeof(float)), FTQ_DECODE_DEFAULT, &ex16) == FTQ_OK,
               "16x16 rot_both decode");
         const int32_t ids16[] = {18, 0, 15, 16, 3};
         std::vector<float> gr16_f32(5u * Cm, 0.0f);
-        CHECK(ftq_get_rows_f32(&tv16, ids16, 5u, gr16_f32.data(), (ptrdiff_t)(Cm * sizeof(float)), &ex16) == FTQ_OK,
+        CHECK(ftq_test::cpu_get_rows_f32(&tv16, ids16, 5u, gr16_f32.data(), (ptrdiff_t)(Cm * sizeof(float)), FTQ_GET_ROWS_STRICT_OOB, &ex16) == FTQ_OK,
               "16x16 rot_both get_rows_f32");
         for (uint32_t k = 0; k < 5u; ++k) {
             for (uint32_t c = 0; c < Cm; ++c) {
@@ -920,13 +953,18 @@ int ftq_test_cpu_codec(void) {
         auto enc_ok = ftq::encode_f32(Wok.data(), 16u, 128u, 16u, 0u, FTQ_QUALITY_FAST, &pool);
         auto enc_gt_rt = ftq::encode_f32(Wgt.data(), 16u, 128u, 16u, FTQ_FLAG_ROW_TILE, FTQ_QUALITY_FAST, &pool);
         auto tv_ok = enc_ok.view(), tv_gt_rt = enc_gt_rt.view();
-        ftq_epilogue_desc ep_rt{};
-        ftq_epilogue_desc_init(&ep_rt);
+        ftq_epilogue ep_rt{};
+        ftq_epilogue_init(&ep_rt);
         ep_rt.glu_op = FTQ_GLU_SWIGLU;
         std::vector<float> xe(128u, 1.0f), ye(16u, 0.0f);
-        CHECK(ftq_gemm_f32_with_epilogue(&tv_ok, &tv_gt_rt, 0u, xe.data(), (ptrdiff_t)(128u * sizeof(float)),
-                                         nullptr, nullptr, &ep_rt, ye.data(), (ptrdiff_t)(16u * sizeof(float)), nullptr) == FTQ_ERROR_UNSUPPORTED,
-              "gemm_f32_with_epilogue rejects w_gate ROW_TILE even at batch=0");
+        ftq_linear_op lop_rt{};
+        ftq_linear_op_init(&lop_rt);
+        lop_rt.batch = 0u;
+        lop_rt.x = ftq_buf_ptr(xe.data(), xe.size() * sizeof(float));
+        lop_rt.y = ftq_buf_ptr(ye.data(), ye.size() * sizeof(float));
+        lop_rt.epilogue = &ep_rt;
+        CHECK(ftq_cpu_linear_view(&tv_ok, &tv_gt_rt, &lop_rt, nullptr) == FTQ_ERROR_UNSUPPORTED,
+              "cpu_linear_view rejects w_gate ROW_TILE even at batch=0");
         printf("[PASS] 12. Row-trellis (1x128, FTQ_FLAG_ROW_TILE) & ftq_get_rows_f32/f16 (incl. 16x16 ROT_BOTH_128) verified\n");
     }
 
@@ -962,24 +1000,37 @@ int ftq_test_cpu_codec(void) {
         CHECK(ftq_blob_read_nocrc(ag, bsz_g - 1u, &bad) == FTQ_ERROR_CORRUPT && bad.payload == nullptr,
               "nocrc length guard");
 
-        ftq_moe_class_desc cls{};
-        CHECK(ftq_moe_class_desc_from_header(ag, &cls) == FTQ_OK, "class_desc_from_header");
-        CHECK(cls.rows == R && cls.cols == C && cls.rate_q3 == FTQ_BPW_2_000 && cls.flags == 0u,
+        ftq_reader rd_g{};
+        ftq_reader_init_mem(&rd_g, ag, bsz_g);
+        uint8_t hdr_g[64]{};
+        ftq_span_info sinfo{};
+        ftq_span_info_init(&sinfo);
+        uint64_t off_g[2] = {0u, 0u};
+        CHECK(ftq_inspect_span(&rd_g, 0u, 1u, R, C, 0u, FTQ_INSPECT_DEFAULT,
+                               &sinfo, off_g, sizeof(off_g), hdr_g, sizeof(hdr_g)) == FTQ_OK &&
+              off_g[0] == 0u && off_g[1] == bsz_g, "inspect_span class desc");
+        CHECK(sinfo.common_class.rows == R && sinfo.common_class.cols == C &&
+              sinfo.common_class.rate_q3 == FTQ_BPW_2_000 && sinfo.common_class.flags == 0u,
               "class_desc fields match");
 
-        ftq_epilogue_desc ep{};
-        ftq_epilogue_desc_init(&ep);
+        ftq_epilogue ep{};
+        ftq_epilogue_init(&ep);
         ep.glu_op = FTQ_GLU_SWIGLU;
         std::vector<float> y_ref((size_t)B * R, 0.0f), y_ws((size_t)B * R, 0.0f);
         std::vector<float> ws((size_t)B * R * 2u + 64u, 0.0f);
-        ftq_exec ex{};
-        ex.ws = ws.data();
-        ex.ws_bytes = ws.size() * sizeof(float);
-        CHECK(ftq_gemm_f32_with_epilogue(&ref_u, &ref_g, B, x.data(), (ptrdiff_t)(C * sizeof(float)),
-                                         nullptr, nullptr, &ep, y_ref.data(), (ptrdiff_t)(R * sizeof(float)), nullptr) == FTQ_OK,
+        ftq_linear_op lop{};
+        ftq_linear_op_init(&lop);
+        lop.batch = B;
+        lop.x = ftq_buf_ptr(x.data(), x.size() * sizeof(float));
+        lop.x_row_stride_bytes = (uint64_t)C * sizeof(float);
+        lop.y_row_stride_bytes = (uint64_t)R * sizeof(float);
+        lop.epilogue = &ep;
+        lop.y = ftq_buf_ptr(y_ref.data(), y_ref.size() * sizeof(float));
+        CHECK(ftq_cpu_linear_view(&ref_u, &ref_g, &lop, nullptr) == FTQ_OK,
               "epilogue gemm ref");
-        CHECK(ftq_gemm_f32_with_epilogue(&nc_u, &nc_g, B, x.data(), (ptrdiff_t)(C * sizeof(float)),
-                                         nullptr, nullptr, &ep, y_ws.data(), (ptrdiff_t)(R * sizeof(float)), &ex) == FTQ_OK,
+        lop.y = ftq_buf_ptr(y_ws.data(), y_ws.size() * sizeof(float));
+        ftq_cmd ws_cmd = ftq_cmd_cpu(nullptr, nullptr, 1u, ftq_buf_ptr(ws.data(), ws.size() * sizeof(float)));
+        CHECK(ftq_cpu_linear_view(&nc_u, &nc_g, &lop, &ws_cmd) == FTQ_OK,
               "epilogue gemm nocrc + workspace");
         CHECK(std::memcmp(y_ref.data(), y_ws.data(), y_ref.size() * sizeof(float)) == 0,
               "nocrc + workspace dual-GLU output matches bit-for-bit");

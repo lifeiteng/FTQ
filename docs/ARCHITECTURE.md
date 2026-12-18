@@ -6,10 +6,10 @@ A key design question for a cross-platform quantization library is whether to wr
 
 | Layer | Implementation Language | Rationale |
 |---|---|---|
-| **Public ABI (`include/ftq/ftq.h`)** | Pure **C11** (`extern "C"`, fixed POD structs, `struct_size` + `abi_version`) | Universal FFI target across C, C++, Rust, Python, Go, Swift, Zig, llama.cpp, PyTorch, and TensorRT-LLM with zero name mangling and stable ABI. |
+| **Public ABI (`include/ftq/ftq_format.h`, `ftq.h`)** | Pure **C11** (`extern "C"`, fixed POD structs, `struct_size` + `abi_version`) | Universal FFI target across C, C++, Rust, Python, Go, Swift, Zig, llama.cpp, PyTorch, and TensorRT-LLM with zero name mangling and stable ABI (`FTQ_ABI_VERSION = 2` over frozen `FTQ1` wire format). |
 | **Core Engine (`src/core/`)** | **C++17** restricted subset (`-fno-exceptions -fno-rtti`) | Enables compile-time template specialization and clean RAII internals with C-equivalent binary footprint and zero runtime overhead. |
 | **CPU SIMD (`src/simd/`)** | Per-ISA C++17 translation units (**NEON**, **AVX2+FMA**, **AVX-512**) | Separate compilation units prevent COMDAT ISA instruction bleed; runtime CPUID/feature dispatch selects the fastest kernel safely on every host. |
-| **GPU Backends (`src/metal/`, `src/cuda/`)** | **Objective-C++ / MSL** (Apple Silicon) & **CUDA C++17** (`sm_80/86/89/120`) | Direct native access to Metal simdgroup shuffles, CUDA `__hfma2` / `__shfl_sync`, and zero-copy device pointers without FFI marshaling overhead. |
+| **GPU Backends (`src/metal/`, `src/cuda/`, `src/vulkan/`, `src/webgpu/`)** | **Objective-C++ / MSL**, **CUDA C++17**, **Vulkan / SPIR-V**, & **WebGPU / WGSL** | Unified v2 runtime dispatch (`ftq_ctx`, stateless `ftq_cmd`, `ftq_buf`) with direct native access to Metal simdgroup shuffles, CUDA `__hfma2` / `__shfl_sync`, Vulkan subgroups, and zero-copy device buffers. |
 | **High-Level Wrappers** | **C++17 (`ftq.hpp`)**, **Python (`ctypes` + NumPy)**, **Rust (`ftq-sys` + safe `ftq`)** | Zero-copy views over caller-owned buffers and `.ftq` blobs; Python releases the GIL automatically around all C calls. |
 
 Why not pure Rust for the core? Both **CUDA** (`nvcc`) and **Apple Metal** (`Objective-C++`) are native C/C++ ecosystems, and major inference engines (`llama.cpp`, `ccv`, `vLLM`/`PyTorch`, `TensorRT-LLM`) link directly against C/C++ static/shared libraries. Writing the core in C11/C++17 with thin idiomatic Rust (`ftq-sys` + `ftq`) and Python bindings gives **100% native speed in every ecosystem** from a single source of truth.
@@ -30,7 +30,7 @@ Why not pure Rust for the core? Both **CUDA** (`nvcc`) and **Apple Metal** (`Obj
    - **Coalesced 16-lane row-per-lane mapping**: 16 consecutive lanes decode the 16 rows of one tile in lockstep; row `r` obtains row `(r - 1) & 15`'s coarse word via 1-cycle warp shuffle (`simd_shuffle` / `__shfl_sync`) with zero redundant global memory reads.
    - **Half2 fused coarse + fine dot**: fine sub-planes decompose algebraically via tiny shared-memory `half4`/`half2` LUTs (`f1[16]` 128 B, `f2[16]` 64 B, `f4[256]` 1 KB), eliminating scalar int-to-float conversions and bit-merging.
    - **On-GPU warp-shuffle FWHT-128**: 32 lanes × 4 floats/lane, 5 XOR shuffle stages + 2 register butterfly stages, zero shared memory.
-4. **Caller-Owned Workspace & Pluggable Concurrency**:
-   - Hot inference and encode APIs (`ftq_decode_f32`, `ftq_gemv_f32`, `ftq_encode_f32`) accept an `ftq_exec` carrying caller-owned scratch workspace (queried via `ftq_workspace_size`) and a pluggable `parallel_for` callback (or built-in `ftq_pool`).
+4. **Caller-Owned Scratch & Stateless Command Dispatch**:
+   - Unified compute verbs (`ftq_linear`, `ftq_moe_routed`, `ftq_moe_grouped`, `ftq_get_rows`, `ftq_decode`, `ftq_fwht128`, `ftq_quantize_act`) accept a stateless per-call `ftq_cmd` carrying the backend stream/encoder, caller-owned scratch slice (sized cold via `ftq_op_check`), and pluggable CPU `parallel_for` callback (or built-in `ftq_pool`). Host offline encoding (`ftq_encode_f32`) uses `ftq_exec` + `ftq_workspace_size`.
 5. **PyTorch + Triton / MPS Offline Encoder (`bindings/python/ftq/torch_encode.py`)**:
    - Offline model quantization runs directly on GPU in PyTorch `>=2.10` (with fused Triton kernels on CUDA and vectorized PyTorch fallback on Apple Silicon MPS), natively consuming `FP32`, `BF16`, `FP16`, block-scaled `FP8`, `MXFP4`, and `NVFP4` tensors and emitting bit-exact `FTQ1` blobs consumed directly by the C/Metal/CUDA runtime.

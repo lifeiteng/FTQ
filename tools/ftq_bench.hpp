@@ -72,13 +72,13 @@ inline TimingStats summarize_timings(std::vector<double> &samples_us) {
     return s;
 }
 
-inline uint32_t gemm_flags_for_mode(GemmMode m) {
+inline uint32_t prec_flags_for_mode(GemmMode m) {
     switch (m) {
-        case GemmMode::W8A8: return FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16;
-        case GemmMode::Fp16: return FTQ_GEMM_ALLOW_FP16;
-        case GemmMode::F32:  return FTQ_GEMM_DEFAULT;
+        case GemmMode::W8A8: return FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16;
+        case GemmMode::Fp16: return FTQ_PREC_ALLOW_FP16;
+        case GemmMode::F32:  return FTQ_PREC_F32;
     }
-    return FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16;
+    return FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16;
 }
 
 inline const char *mode_name(GemmMode m) {

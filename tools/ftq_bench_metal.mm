@@ -57,7 +57,8 @@ kernel void bench_gather_f16_to_f32(
 )";
 
 struct MetalBenchEnv {
-    ftq_metal_ctx *ctx = nullptr;
+    ftq_ctx *ctx = nullptr;
+    ftq_ctx_info info{};
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> flush_pso = nil;
@@ -66,14 +67,20 @@ struct MetalBenchEnv {
     uint32_t flush_words = 0u;
 
     ~MetalBenchEnv() {
-        if (ctx) ftq_metal_destroy(ctx);
+        if (ctx) ftq_ctx_destroy(ctx);
     }
 };
 
 bool init_metal_env(const ftq_bench::BenchConfig &cfg, MetalBenchEnv &env) {
-    ftq_status st = ftq_metal_create(&env.ctx);
+    ftq_status st = ftq_ctx_create_metal(nil, &env.ctx);
     if (st != FTQ_OK || !env.ctx) {
-        std::fprintf(stderr, "ftq_metal_create failed: %s\n", ftq_strerror(st));
+        std::fprintf(stderr, "ftq_ctx_create_metal failed: %s\n", ftq_strerror(st));
+        return false;
+    }
+    ftq_ctx_info_init(&env.info);
+    st = ftq_ctx_get_info(env.ctx, &env.info);
+    if (st != FTQ_OK) {
+        std::fprintf(stderr, "ftq_ctx_get_info failed: %s\n", ftq_strerror(st));
         return false;
     }
     env.dev = (__bridge id<MTLDevice>)ftq_metal_device(env.ctx);
@@ -212,23 +219,29 @@ int run_metal_row_tile(MetalBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
 
     std::printf("\n================================================================================\n");
     std::printf("[Metal Row-Tile Gather] device=\"%s\" vocab=%u dim=%u cold_flush=%uMB iters=%u\n",
-                ftq_metal_device_name(env.ctx), cfg.vocab, cfg.dim, cfg.cold_mb, cfg.iters);
+                env.info.device_name, cfg.vocab, cfg.dim, cfg.cold_mb, cfg.iters);
     std::printf("  FP16 table footprint: %.2f MiB\n", ftq_bench::payload_mib(fp16_bytes));
 
     for (uint16_t q3 : cfg.rates_q3) {
         auto h16 = ftq_bench::make_synth_ftq_tensor(cfg.vocab, cfg.dim, q3, 0u, 0x1000u + q3, 0u, 0u);
         auto hrt = ftq_bench::make_synth_ftq_tensor(cfg.vocab, cfg.dim, q3, FTQ_FLAG_ROW_TILE, 0x2000u + q3, 0u, 0u);
-        ftq_metal_tensor *w16 = nullptr;
-        ftq_metal_tensor *wrt = nullptr;
-        ftq_status st = ftq_metal_tensor_create(env.ctx, &h16.view, &w16);
-        if (st != FTQ_OK) {
-            std::fprintf(stderr, "ftq_metal_tensor_create(16x16) failed: %s\n", ftq_strerror(st));
-            return 1;
-        }
-        st = ftq_metal_tensor_create(env.ctx, &hrt.view, &wrt);
-        if (st != FTQ_OK) {
-            std::fprintf(stderr, "ftq_metal_tensor_create(row_tile) failed: %s\n", ftq_strerror(st));
-            ftq_metal_tensor_destroy(w16);
+        ftq_weight *w16 = nullptr;
+        ftq_weight *wrt = nullptr;
+        auto bind_host = [&](const ftq_bench::SynthFtqTensor &ht, ftq_weight **out_w, const char *label) -> bool {
+            ftq_weight_bind_desc bd{};
+            ftq_weight_bind_desc_init(&bd);
+            bd.flags = FTQ_BIND_FROM_HOST_TENSOR;
+            bd.host_tensor = &ht.view;
+            const ftq_status b_st = ftq_weight_bind(env.ctx, &bd, out_w);
+            if (b_st != FTQ_OK) {
+                std::fprintf(stderr, "ftq_weight_bind(%s) failed: %s\n", label, ftq_strerror(b_st));
+                return false;
+            }
+            return true;
+        };
+        if (!bind_host(h16, &w16, "16x16")) return 1;
+        if (!bind_host(hrt, &wrt, "row_tile")) {
+            ftq_weight_destroy(w16);
             return 1;
         }
 
@@ -257,14 +270,20 @@ int run_metal_row_tile(MetalBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
                 [enc endEncoding];
                 return FTQ_OK;
             });
-            const auto s_16 = bench_metal_cb(env, cfg.warmup, cfg.iters, [&](id<MTLCommandBuffer> cb) -> ftq_status {
-                return ftq_metal_encode_get_rows_f32(
-                    env.ctx, w16, (__bridge void *)cb, (__bridge void *)bid, 0, n_rows, (__bridge void *)buf_dst, 0, 0);
-            });
-            const auto s_rt = bench_metal_cb(env, cfg.warmup, cfg.iters, [&](id<MTLCommandBuffer> cb) -> ftq_status {
-                return ftq_metal_encode_get_rows_f32(
-                    env.ctx, wrt, (__bridge void *)cb, (__bridge void *)bid, 0, n_rows, (__bridge void *)buf_dst, 0, 0);
-            });
+            auto run_rows = [&](const ftq_weight *w) {
+                ftq_get_rows_op op{};
+                ftq_get_rows_op_init(&op);
+                op.n_rows = n_rows;
+                op.dst_dtype = FTQ_DTYPE_F32;
+                op.row_ids = ftq_buf_mtl((__bridge void *)bid, 0u, [bid length]);
+                op.dst = ftq_buf_mtl((__bridge void *)buf_dst, 0u, [buf_dst length]);
+                return bench_metal_cb(env, cfg.warmup, cfg.iters, [&](id<MTLCommandBuffer> cb) -> ftq_status {
+                    ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+                    return ftq_get_rows(env.ctx, &cmd, w, &op);
+                });
+            };
+            const auto s_16 = run_rows(w16);
+            const auto s_rt = run_rows(wrt);
             const uint64_t row_bytes = uint64_t(n_rows) * ((uint64_t(cfg.dim) * q3) / 8u + sizeof(uint16_t) + uint64_t(cfg.dim) * sizeof(float));
             std::printf("  %7u | %10.1f | %10.1f | %10.1f | %8.2fx | %8.2fx | %9.1f\n",
                         n_rows, s_fp16.min_us, s_16.min_us, s_rt.min_us,
@@ -272,20 +291,20 @@ int run_metal_row_tile(MetalBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
                         s_fp16.min_us / std::max(1e-6, s_rt.min_us),
                         ftq_bench::effective_gbps(row_bytes, s_rt.min_us));
         }
-        ftq_metal_tensor_destroy(wrt);
-        ftq_metal_tensor_destroy(w16);
+        ftq_weight_destroy(wrt);
+        ftq_weight_destroy(w16);
     }
     return 0;
 }
 
 int run_metal_moe_rot(MetalBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
     const uint32_t max_tok = *std::max_element(cfg.tokens.begin(), cfg.tokens.end());
-    const uint32_t gemm_flags = ftq_bench::gemm_flags_for_mode(cfg.mode);
+    const uint32_t prec_flags = ftq_bench::prec_flags_for_mode(cfg.mode);
 
     auto run_subsuite = [&](const char *title, uint32_t rows, uint32_t cols, uint32_t n_x_slots, bool is_out_side) -> int {
         std::printf("\n================================================================================\n");
         std::printf("[Metal MoE %s] device=\"%s\" E=%u top_k=%u shape=[%u,%u] n_x_slots=%u mode=%s cold=%uMB iters=%u\n",
-                    title, ftq_metal_device_name(env.ctx), cfg.experts, cfg.top_k, rows, cols,
+                    title, env.info.device_name, cfg.experts, cfg.top_k, rows, cols,
                     n_x_slots, ftq_bench::mode_name(cfg.mode), cfg.cold_mb, cfg.iters);
 
         const uint32_t pr_max = ((rows + 127u) / 128u) * 128u;
@@ -310,42 +329,76 @@ int run_metal_moe_rot(MetalBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
             auto pack_per   = ftq_bench::build_moe_blob_pack(cfg.experts, rows, cols, q3, rot_flag, false, 0x4000u + q3);
             auto pack_share = ftq_bench::build_moe_blob_pack(cfg.experts, rows, cols, q3, rot_flag, true,  0x5000u + q3);
 
-            auto create_tbl = [&](const ftq_bench::MoeBlobPack &pk, id<MTLBuffer> __strong &out_buf, ftq_metal_moe_table **out_tbl) -> bool {
+            auto create_tbl = [&](const ftq_bench::MoeBlobPack &pk, id<MTLBuffer> __strong &out_buf, ftq_moe_table **out_tbl) -> bool {
                 out_buf = [env.dev newBufferWithBytes:pk.blobs.data() length:pk.blobs.size() options:MTLResourceStorageModeShared];
                 if (!out_buf) return false;
-                const ftq_status st = ftq_metal_moe_table_from_blob_buffer(
-                    env.ctx, cfg.experts, pk.headers64.data(), (__bridge void *)out_buf, 0, 0, out_tbl);
+                ftq_moe_part_desc pd{};
+                ftq_moe_part_desc_init(&pd);
+                pd.base = ftq_buf_mtl((__bridge void *)out_buf, 0u, [out_buf length]);
+                ftq_moe_table_desc td{};
+                ftq_moe_table_desc_init(&td);
+                td.mode = FTQ_MOE_TABLE_STATIC;
+                td.n_slots = cfg.experts;
+                td.n_parts = 1u;
+                td.parts = &pd;
+                td.host_headers64 = pk.headers64.data();
+                const ftq_status st = ftq_moe_table_create(env.ctx, &td, out_tbl);
                 if (st != FTQ_OK) {
-                    std::fprintf(stderr, "ftq_metal_moe_table_from_blob_buffer failed: %s\n", ftq_strerror(st));
+                    std::fprintf(stderr, "ftq_moe_table_create failed: %s\n", ftq_strerror(st));
                     return false;
                 }
                 return true;
             };
 
             id<MTLBuffer> b_unrot = nil, b_per = nil, b_share = nil;
-            ftq_metal_moe_table *t_unrot = nullptr, *t_per = nullptr, *t_share = nullptr;
+            ftq_moe_table *t_unrot = nullptr, *t_per = nullptr, *t_share = nullptr;
             if (!create_tbl(pack_unrot, b_unrot, &t_unrot) ||
                 !create_tbl(pack_per, b_per, &t_per) ||
                 !create_tbl(pack_share, b_share, &t_share)) {
+                if (t_share) ftq_moe_table_destroy(t_share);
+                if (t_per) ftq_moe_table_destroy(t_per);
+                if (t_unrot) ftq_moe_table_destroy(t_unrot);
+                return 1;
+            }
+
+            auto get_caps = [&](const ftq_moe_table *tbl, uint32_t &out_caps) -> bool {
+                ftq_moe_table_info ti{};
+                ftq_moe_table_info_init(&ti);
+                if (ftq_moe_table_get_info(tbl, 0u, &ti) != FTQ_OK) return false;
+                out_caps = ti.caps;
+                return true;
+            };
+            uint32_t caps_per = 0u, caps_share = 0u;
+            if (!get_caps(t_per, caps_per) || !get_caps(t_share, caps_share)) {
+                std::fprintf(stderr, "ftq_moe_table_get_info failed\n");
+                ftq_moe_table_destroy(t_share);
+                ftq_moe_table_destroy(t_per);
+                ftq_moe_table_destroy(t_unrot);
                 return 1;
             }
 
             if (is_out_side) {
-                if (ftq_metal_moe_table_has_shared_rot_out(t_per) != 0 ||
-                    ftq_metal_moe_table_has_shared_rot_out(t_share) != 1) {
+                if ((caps_per & FTQ_MOE_CAP_SHARED_ROT_OUT) != 0u ||
+                    (caps_share & FTQ_MOE_CAP_SHARED_ROT_OUT) == 0u) {
                     std::fprintf(stderr, "Metal shared_rot_out introspection mismatch\n");
+                    ftq_moe_table_destroy(t_share);
+                    ftq_moe_table_destroy(t_per);
+                    ftq_moe_table_destroy(t_unrot);
                     return 1;
                 }
             } else {
-                if (ftq_metal_moe_table_has_shared_rot_in(t_per) != 0 ||
-                    ftq_metal_moe_table_has_shared_rot_in(t_share) != 1) {
+                if ((caps_per & FTQ_MOE_CAP_SHARED_ROT_IN) != 0u ||
+                    (caps_share & FTQ_MOE_CAP_SHARED_ROT_IN) == 0u) {
                     std::fprintf(stderr, "Metal shared_rot_in introspection mismatch\n");
+                    ftq_moe_table_destroy(t_share);
+                    ftq_moe_table_destroy(t_per);
+                    ftq_moe_table_destroy(t_unrot);
                     return 1;
                 }
             }
 
             std::printf("\n--- rate_q3=%u (%.3f bpw) | w8a8_eligible=%d ---\n",
-                        q3, double(q3) / 8.0, ftq_metal_moe_table_is_w8a8_eligible(t_share));
+                        q3, double(q3) / 8.0, (caps_share & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u ? 1 : 0);
             std::printf("  %6s | %10s | %10s | %10s | %10s | %9s | %10s\n",
                         "tokens", "unrot(us)", "perExp(us)",
                         is_out_side ? "keepRO(us)" : "shared(us)",
@@ -355,21 +408,26 @@ int run_metal_moe_rot(MetalBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
                 const uint32_t nt = cfg.tokens[ti];
                 id<MTLBuffer> bid = buf_ids_vec[ti];
 
-                auto run_tbl = [&](const ftq_metal_moe_table *tbl, uint32_t extra_flags) {
-                    ftq_moe_gemm_desc d{};
-                    ftq_moe_gemm_desc_init(&d);
-                    d.flags = gemm_flags | extra_flags;
-                    d.n_tokens = nt;
-                    d.top_k = cfg.top_k;
-                    d.n_x_slots = n_x_slots;
+                auto run_tbl = [&](const ftq_moe_table *tbl, uint32_t extra_flags) {
+                    ftq_moe_routed_op op{};
+                    ftq_moe_routed_op_init(&op);
+                    op.n_tokens = nt;
+                    op.top_k = cfg.top_k;
+                    op.n_x_slots = n_x_slots;
+                    op.x_dtype = FTQ_DTYPE_F32;
+                    op.y_dtype = FTQ_DTYPE_F32;
+                    op.prec_flags = prec_flags;
+                    op.output_mode = FTQ_MOE_OUT_SLOTS;
+                    op.flags = extra_flags;
+                    op.ids = ftq_buf_mtl((__bridge void *)bid, 0u, [bid length]);
+                    op.x = ftq_buf_mtl((__bridge void *)buf_x, 0u, [buf_x length]);
+                    op.y = ftq_buf_mtl((__bridge void *)buf_y, 0u, [buf_y length]);
                     if ((extra_flags & FTQ_MOE_KEEP_ROT_OUT) != 0u) {
-                        d.y_slot_stride_bytes = uint64_t(pr_max) * sizeof(float);
+                        op.y_slot_stride_bytes = uint64_t(pr_max) * sizeof(float);
                     }
                     return bench_metal_cb(env, cfg.warmup, cfg.iters, [&](id<MTLCommandBuffer> cb) -> ftq_status {
-                        return ftq_metal_encode_moe_gemm_f32(
-                            env.ctx, tbl, (__bridge void *)cb, &d,
-                            (__bridge void *)bid, 0, nullptr, 0,
-                            (__bridge void *)buf_x, 0, (__bridge void *)buf_y, 0);
+                        ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+                        return ftq_moe_routed(env.ctx, &cmd, ftq_proj(tbl, 0u), &op);
                     });
                 };
 
@@ -388,9 +446,9 @@ int run_metal_moe_rot(MetalBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
                             vs_unrot_pct, saved_pct);
             }
 
-            ftq_metal_moe_table_destroy(t_share);
-            ftq_metal_moe_table_destroy(t_per);
-            ftq_metal_moe_table_destroy(t_unrot);
+            ftq_moe_table_destroy(t_share);
+            ftq_moe_table_destroy(t_per);
+            ftq_moe_table_destroy(t_unrot);
         }
         return 0;
     };

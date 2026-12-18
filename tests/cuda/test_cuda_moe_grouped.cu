@@ -6,83 +6,117 @@
 using namespace ftq_cuda_test;
 
 int ftq_test_cuda_moe_grouped(void) {
-    ftq_cuda_ctx *ctx = nullptr;
-    CCHECK(ftq_cuda_create(0, &ctx) == FTQ_OK && ctx != nullptr, "grouped moe cuda_create");
-    CCHECK(ftq_cuda_warmup(ctx) == FTQ_OK, "cuda_warmup");
+    ftq_ctx *ctx = nullptr;
+    CCHECK(ftq_ctx_create_cuda(0, &ctx) == FTQ_OK && ctx != nullptr, "grouped moe ctx_create_cuda");
+    CCHECK(ftq_ctx_warmup(ctx) == FTQ_OK, "ctx_warmup");
 
     cudaStream_t stream = nullptr;
     CCHECK(cudaStreamCreate(&stream) == cudaSuccess, "stream create");
     ftq::ThreadPool pool(2);
 
-    /* Negative validation checks */
+    /* Negative validation checks via ftq_op_check and ftq_moe_grouped */
     {
-        ftq_moe_grouped_desc bad{};
-        ftq_moe_grouped_desc_init(&bad);
+        ftq_moe_grouped_op bad{};
+        ftq_moe_grouped_op_init(&bad);
         bad.max_groups = 2u;
         bad.max_entries = 2u;
         bad.weight_class.rows = 32u;
         bad.weight_class.cols = 64u;
         bad.weight_class.flags = FTQ_FLAG_ROT_IN_128;
-        size_t wb = 123u, wa = 456u;
-        CCHECK(ftq_cuda_moe_grouped_workspace_size(ctx, &bad, nullptr, &wb, &wa) == FTQ_ERROR_UNSUPPORTED &&
-               wb == 0u && wa == 0u,
+
+        ftq_op_check_arg chk{};
+        ftq_op_check_arg_init(&chk, FTQ_OP_MOE_GROUPED);
+        chk.op_desc = &bad;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        req.scratch_bytes = 123u;
+        req.scratch_align = 456u;
+        CCHECK(ftq_op_check(ctx, &chk, &req) == FTQ_OK && req.supported == 0u &&
+               req.reject_reason == FTQ_ERROR_UNSUPPORTED &&
+               req.scratch_bytes == 0u && req.scratch_align == 0u,
                "reject rotated weight_class and zero outputs");
         bad.weight_class.flags = 0u;
 
-        bad.weight_class.struct_size = sizeof(ftq_moe_class_desc) + 4u;
-        CCHECK(ftq_cuda_moe_grouped_workspace_size(ctx, &bad, nullptr, &wb, &wa) == FTQ_ERROR_ABI_MISMATCH,
+        bad.weight_class.struct_size = uint32_t(sizeof(ftq_moe_class_desc) + 4u);
+        CCHECK(ftq_op_check(ctx, &chk, &req) == FTQ_OK && req.supported == 0u &&
+               req.reject_reason == FTQ_ERROR_ABI_MISMATCH,
                "reject embedded weight_class struct_size != 32");
-        bad.weight_class.struct_size = sizeof(ftq_moe_class_desc);
+        bad.weight_class.struct_size = uint32_t(sizeof(ftq_moe_class_desc));
 
-        bad.reserved[0] = 1u;
-        CCHECK(ftq_cuda_moe_grouped_workspace_size(ctx, &bad, nullptr, &wb, &wa) == FTQ_ERROR_UNSUPPORTED,
-               "reject non-zero reserved in grouped desc");
-        bad.reserved[0] = 0u;
+        bad.weight_class.reserved[0] = 1u;
+        CCHECK(ftq_op_check(ctx, &chk, &req) == FTQ_OK && req.supported == 0u &&
+               req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+               "reject non-zero reserved in weight_class");
+        bad.weight_class.reserved[0] = 0u;
+
+        bad.route_mem_domain = FTQ_ROUTE_DOMAIN_HOST_CSR;
+        CCHECK(ftq_op_check(ctx, &chk, &req) == FTQ_OK && req.supported == 0u &&
+               req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+               "reject HOST_CSR route_mem_domain in grouped CUDA");
+        bad.route_mem_domain = FTQ_ROUTE_DOMAIN_DEVICE_CSR;
 
         bad.blob_offset_bytes = 4u;
-        CCHECK(ftq_cuda_moe_grouped_workspace_size(ctx, &bad, nullptr, &wb, &wa) == FTQ_ERROR_BAD_ALIGNMENT,
+        CCHECK(ftq_op_check(ctx, &chk, &req) == FTQ_OK && req.supported == 0u &&
+               req.reject_reason == FTQ_ERROR_BAD_ALIGNMENT,
                "reject unaligned blob_offset_bytes");
         bad.blob_offset_bytes = 0u;
 
         bad.gate_blob_offset_bytes = 16u;
-        CCHECK(ftq_cuda_moe_grouped_workspace_size(ctx, &bad, nullptr, &wb, &wa) == FTQ_ERROR_INVALID_ARG,
+        CCHECK(ftq_op_check(ctx, &chk, &req) == FTQ_OK && req.supported == 0u &&
+               req.reject_reason == FTQ_ERROR_INVALID_ARG,
                "reject gate_blob_offset_bytes with FTQ_GLU_NONE");
         bad.gate_blob_offset_bytes = 0u;
 
-        ftq_epilogue_desc bep{};
-        ftq_epilogue_desc_init(&bep);
+        ftq_epilogue bep{};
+        ftq_epilogue_init(&bep);
         bep.bias_kind = FTQ_BIAS_BCAST;
-        CCHECK(ftq_cuda_moe_grouped_workspace_size(ctx, &bad, &bep, &wb, &wa) == FTQ_ERROR_UNSUPPORTED,
-               "reject bias in v1 grouped");
+        bad.epilogue = &bep;
+        CCHECK(ftq_op_check(ctx, &chk, &req) == FTQ_OK && req.supported == 0u &&
+               req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+               "reject bias in v2 grouped");
+
+        ftq_epilogue situ_bad{};
+        ftq_epilogue_init(&situ_bad);
+        situ_bad.glu_op = FTQ_GLU_SITU;
+        bad.epilogue = &situ_bad;
+        CCHECK(ftq_op_check(ctx, &chk, &req) == FTQ_OK && req.supported == 0u &&
+               req.reject_reason == FTQ_ERROR_INVALID_ARG,
+               "reject FTQ_GLU_SITU missing alpha/limit flags");
+        bad.epilogue = nullptr;
 
         const void *dummy_ptr = nullptr;
         int32_t dummy_i32 = 0;
         float dummy_f32 = 0.0f;
         const void **dummy_ptrs = reinterpret_cast<const void **>(&dummy_ptr);
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(
-                   ctx, &bad, nullptr, dummy_ptrs, dummy_ptrs, &dummy_i32, nullptr, nullptr, nullptr,
-                   &dummy_f32, &dummy_f32, nullptr, 0u, nullptr, stream) == FTQ_ERROR_INVALID_ARG,
-               "reject d_gate_group_ptrs with FTQ_GLU_NONE");
+        ftq_cmd cmd = ftq_cmd_cuda(stream, ftq_buf_null(), FTQ_CMD_DEFAULT);
 
-        ftq_epilogue_desc swi{};
-        ftq_epilogue_desc_init(&swi);
+        bad.group_ptrs = ftq_buf_ptr(dummy_ptrs, 2u * sizeof(void *));
+        bad.gate_group_ptrs = ftq_buf_ptr(dummy_ptrs, 2u * sizeof(void *));
+        bad.group_starts = ftq_buf_ptr(&dummy_i32, 3u * sizeof(int32_t));
+        bad.x = ftq_buf_ptr(&dummy_f32, 2u * 64u * sizeof(float));
+        bad.y = ftq_buf_ptr(&dummy_f32, 2u * 32u * sizeof(float));
+        CCHECK(ftq_moe_grouped(ctx, &cmd, &bad) == FTQ_ERROR_INVALID_ARG,
+               "reject gate_group_ptrs with FTQ_GLU_NONE");
+        bad.gate_group_ptrs = ftq_buf_null();
+
+        ftq_epilogue swi{};
+        ftq_epilogue_init(&swi);
         swi.glu_op = FTQ_GLU_SWIGLU;
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(
-                   ctx, &bad, &swi, dummy_ptrs, nullptr, &dummy_i32, nullptr, nullptr, nullptr,
-                   &dummy_f32, &dummy_f32, nullptr, 0u, nullptr, stream) == FTQ_ERROR_INVALID_ARG,
-               "reject gate/up aliasing when d_gate_group_ptrs==nullptr and equal offsets");
+        bad.epilogue = &swi;
+        CCHECK(ftq_moe_grouped(ctx, &cmd, &bad) == FTQ_ERROR_INVALID_ARG,
+               "reject gate/up aliasing when gate_group_ptrs==null and equal offsets");
+        bad.epilogue = nullptr;
 
         bad.y_rows = 2u;
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(
-                   ctx, &bad, nullptr, dummy_ptrs, nullptr, &dummy_i32, nullptr, &dummy_i32, nullptr,
-                   &dummy_f32, &dummy_f32, nullptr, 0u, nullptr, stream) == FTQ_ERROR_INVALID_ARG,
-               "reject x_rows == 0 with non-null d_entry_tok");
+        bad.entry_tok = ftq_buf_ptr(&dummy_i32, 2u * sizeof(int32_t));
+        CCHECK(ftq_moe_grouped(ctx, &cmd, &bad) == FTQ_ERROR_INVALID_ARG,
+               "reject x_rows == 0 with non-null entry_tok");
+        bad.entry_tok = ftq_buf_null();
         bad.x_rows = 2u;
         bad.y_rows = 0u;
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(
-                   ctx, &bad, nullptr, dummy_ptrs, nullptr, &dummy_i32, nullptr, nullptr, &dummy_i32,
-                   &dummy_f32, &dummy_f32, nullptr, 0u, nullptr, stream) == FTQ_ERROR_INVALID_ARG,
-               "reject y_rows == 0 with non-null d_entry_dst");
+        bad.entry_dst = ftq_buf_ptr(&dummy_i32, 2u * sizeof(int32_t));
+        CCHECK(ftq_moe_grouped(ctx, &cmd, &bad) == FTQ_ERROR_INVALID_ARG,
+               "reject y_rows == 0 with non-null entry_dst");
     }
 
     const uint32_t R = 70u, C = 140u; /* non-multiple of 16 to test padding guards */
@@ -127,7 +161,7 @@ int ftq_test_cuda_moe_grouped(void) {
     ftq_moe_class_desc cls{};
     CCHECK(ftq_moe_class_desc_from_header(blobs_u[0].data(), &cls) == FTQ_OK, "class_desc_from_header");
 
-    /* Cases (a)-(e): Single & Dual-SwiGLU, NULL group ptr skip, d_n_groups + grid_groups striding, pinned PCIe host pointer */
+    /* Cases (a)-(g): Single & Dual-SwiGLU, NULL group ptr skip, d_n_groups + grid_groups striding, pinned PCIe host pointer */
     {
         const uint32_t max_entries = 12u, T = 5u;
         std::vector<float> h_x((size_t)T * C);
@@ -185,24 +219,38 @@ int ftq_test_cuda_moe_grouped(void) {
         CCHECK(cudaMemcpy(d_x, h_x.data(), (size_t)T * C * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "cu x");
 
         /* (a) Single matrix with grid_groups = 2 < max_groups + default zeroing on missing Group 1 */
-        ftq_moe_grouped_desc gd{};
-        ftq_moe_grouped_desc_init(&gd);
+        ftq_moe_grouped_op gd{};
+        ftq_moe_grouped_op_init(&gd);
         gd.max_groups = G;
         gd.max_entries = max_entries;
         gd.grid_groups = 2u;
         gd.x_rows = T;
         gd.y_rows = uint32_t(y_rows);
         gd.weight_class = cls;
+        gd.group_ptrs = ftq_buf_ptr(d_ptrs_u, G * sizeof(void *));
+        gd.group_starts = ftq_buf_ptr(d_starts, (G + 1u) * sizeof(int32_t));
+        gd.d_n_groups = ftq_buf_ptr(d_ng, sizeof(int32_t));
+        gd.entry_tok = ftq_buf_ptr(d_tok, max_entries * sizeof(int32_t));
+        gd.entry_dst = ftq_buf_ptr(d_dst, max_entries * sizeof(int32_t));
+        gd.x = ftq_buf_ptr(d_x, (size_t)T * C * sizeof(float));
+        gd.y = ftq_buf_ptr(d_y, y_rows * R * sizeof(float));
+        gd.status = ftq_buf_ptr(d_status, sizeof(uint32_t));
 
-        size_t ws_b = 0u, ws_a = 0u;
-        CCHECK(ftq_cuda_moe_grouped_workspace_size(ctx, &gd, nullptr, &ws_b, &ws_a) == FTQ_OK, "ws_size single");
+        ftq_op_check_arg chk{};
+        ftq_op_check_arg_init(&chk, FTQ_OP_MOE_GROUPED);
+        chk.op_desc = &gd;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        CCHECK(ftq_op_check(ctx, &chk, &req) == FTQ_OK && req.supported == 1u &&
+               req.selected_path == FTQ_PATH_F32 && req.extra_launches == 0u,
+               "op_check single grouped");
+
+        ftq_cmd cmd = ftq_cmd_cuda(stream, ftq_buf_null(), FTQ_CMD_DEFAULT);
         std::vector<float> h_y_init(y_rows * R, 7.5f);
         CCHECK(cudaMemsetAsync(d_status, 0, sizeof(uint32_t), stream) == cudaSuccess, "zero st");
         CCHECK(cudaMemcpyAsync(d_y, h_y_init.data(), y_rows * R * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess,
                "prefill y sentinel");
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(ctx, &gd, nullptr, d_ptrs_u, nullptr, d_starts, d_ng,
-                                                    d_tok, d_dst, d_x, d_y, nullptr, ws_b, d_status, stream) == FTQ_OK,
-               "launch single grouped");
+        CCHECK(ftq_moe_grouped(ctx, &cmd, &gd) == FTQ_OK, "launch single grouped");
         CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync single");
         uint32_t h_st = 99u;
         CCHECK(cudaMemcpy(&h_st, d_status, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess && h_st == 0u, "status clean");
@@ -218,7 +266,7 @@ int ftq_test_cuda_moe_grouped(void) {
                     continue;
                 }
                 std::vector<float> ref(R, 0.0f);
-                CCHECK(ftq_gemv_f32(&views_u[g], &h_x[(size_t)h_tok[e] * C], ref.data(), nullptr) == FTQ_OK, "cpu ref single");
+                CCHECK(ftq_test::cpu_gemv_f32(&views_u[g], &h_x[(size_t)h_tok[e] * C], ref.data(), nullptr) == FTQ_OK, "cpu ref single");
                 for (uint32_t r = 0; r < R; ++r) {
                     float got = h_y[(size_t)h_dst[e] * R + r];
                     CCHECK(std::fabs(got - ref[r]) <= 1e-4f * (1.0f + std::fabs(ref[r])), "single grouped parity");
@@ -228,13 +276,11 @@ int ftq_test_cuda_moe_grouped(void) {
         /* Group 5 was masked by d_n_groups = 5, so dst 9 retains 7.5f; re-run with FTQ_MOE_SKIP_MISSING leaves Group 1 untouched */
         CCHECK(h_y[9u * R] == 7.5f, "masked group untouched");
         {
-            ftq_moe_grouped_desc gd_skip = gd;
+            ftq_moe_grouped_op gd_skip = gd;
             gd_skip.flags = FTQ_MOE_SKIP_MISSING;
             CCHECK(cudaMemcpyAsync(d_y, h_y_init.data(), y_rows * R * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess,
                    "prefill y sentinel skip");
-            CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(ctx, &gd_skip, nullptr, d_ptrs_u, nullptr, d_starts, d_ng,
-                                                        d_tok, d_dst, d_x, d_y, nullptr, ws_b, d_status, stream) == FTQ_OK,
-                   "launch single grouped skip");
+            CCHECK(ftq_moe_grouped(ctx, &cmd, &gd_skip) == FTQ_OK, "launch single grouped skip");
             CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync single skip");
             CCHECK(cudaMemcpy(h_y.data(), d_y, y_rows * R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "d2h skip");
             for (int32_t e = h_starts[1]; e < h_starts[2]; ++e) {
@@ -244,22 +290,23 @@ int ftq_test_cuda_moe_grouped(void) {
             }
         }
 
-        /* (b) Dual SwiGLU with explicit d_gate_group_ptrs */
-        ftq_epilogue_desc ep{};
-        ftq_epilogue_desc_init(&ep);
+        /* (b) Dual SwiGLU with explicit gate_group_ptrs */
+        ftq_epilogue ep{};
+        ftq_epilogue_init(&ep);
         ep.glu_op = FTQ_GLU_SWIGLU;
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(ctx, &gd, &ep, d_ptrs_u, d_ptrs_g, d_starts, d_ng,
-                                                    d_tok, d_dst, d_x, d_y, nullptr, ws_b, d_status, stream) == FTQ_OK,
-               "launch dual swiglu");
+        ftq_moe_grouped_op gd_dual = gd;
+        gd_dual.gate_group_ptrs = ftq_buf_ptr(d_ptrs_g, G * sizeof(void *));
+        gd_dual.epilogue = &ep;
+        CCHECK(ftq_moe_grouped(ctx, &cmd, &gd_dual) == FTQ_OK, "launch dual swiglu");
         CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync dual");
         CCHECK(cudaMemcpy(h_y.data(), d_y, y_rows * R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "d2h dual");
         for (int32_t g = 0; g < h_ng; ++g) {
             if (g == 1) continue;
             for (int32_t e = h_starts[g]; e < h_starts[g + 1]; ++e) {
                 std::vector<float> ref(R, 0.0f);
-                CCHECK(ftq_gemm_f32_with_epilogue(&views_u[g], &views_g[g], 1u, &h_x[(size_t)h_tok[e] * C],
-                                                  ptrdiff_t(C * sizeof(float)), nullptr, nullptr, &ep,
-                                                  ref.data(), ptrdiff_t(R * sizeof(float)), nullptr) == FTQ_OK, "cpu ref dual");
+                CCHECK(ftq_test::cpu_gemm_f32_with_epilogue(&views_u[g], &views_g[g], 1u, &h_x[(size_t)h_tok[e] * C],
+                                                            ptrdiff_t(C * sizeof(float)), nullptr, nullptr, &ep,
+                                                            ref.data(), ptrdiff_t(R * sizeof(float)), nullptr) == FTQ_OK, "cpu ref dual");
                 for (uint32_t r = 0; r < R; ++r) {
                     float got = h_y[(size_t)h_dst[e] * R + r];
                     CCHECK(std::fabs(got - ref[r]) <= 1e-4f * (1.0f + std::fabs(ref[r])), "dual swiglu parity");
@@ -274,10 +321,9 @@ int ftq_test_cuda_moe_grouped(void) {
         const auto h_ptrs_g_orig = h_ptrs_g;
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t gexec = nullptr;
+        ftq_cmd cmd_cap = ftq_cmd_cuda(stream, ftq_buf_null(), FTQ_CMD_DEBUG_ASSERT_GRAPH);
         CCHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess, "begin capture");
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(ctx, &gd, &ep, d_ptrs_u, d_ptrs_g, d_starts, d_ng,
-                                                    d_tok, d_dst, d_x, d_y, nullptr, ws_b, d_status, stream) == FTQ_OK,
-               "capture grouped swiglu");
+        CCHECK(ftq_moe_grouped(ctx, &cmd_cap, &gd_dual) == FTQ_OK, "capture grouped swiglu");
         CCHECK(cudaStreamEndCapture(stream, &graph) == cudaSuccess, "end capture");
         CCHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0) == cudaSuccess, "graph instantiate");
 
@@ -296,9 +342,9 @@ int ftq_test_cuda_moe_grouped(void) {
         CCHECK(cudaMemcpy(h_y.data(), d_y, y_rows * R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "d2h graph");
         {
             std::vector<float> ref(R, 0.0f);
-            CCHECK(ftq_gemm_f32_with_epilogue(&views_u[4], &views_g[4], 1u, &h_x[(size_t)h_tok[0] * C],
-                                              ptrdiff_t(C * sizeof(float)), nullptr, nullptr, &ep,
-                                              ref.data(), ptrdiff_t(R * sizeof(float)), nullptr) == FTQ_OK, "cpu ref graph");
+            CCHECK(ftq_test::cpu_gemm_f32_with_epilogue(&views_u[4], &views_g[4], 1u, &h_x[(size_t)h_tok[0] * C],
+                                                        ptrdiff_t(C * sizeof(float)), nullptr, nullptr, &ep,
+                                                        ref.data(), ptrdiff_t(R * sizeof(float)), nullptr) == FTQ_OK, "cpu ref graph");
             for (uint32_t r = 0; r < R; ++r) {
                 float got = h_y[(size_t)h_dst[0] * R + r];
                 CCHECK(std::fabs(got - ref[r]) <= 1e-4f * (1.0f + std::fabs(ref[r])), "graph mutated replay parity");
@@ -307,7 +353,7 @@ int ftq_test_cuda_moe_grouped(void) {
         cudaGraphExecDestroy(gexec);
         cudaGraphDestroy(graph);
 
-        /* (f2) Single-array dual-SwiGLU (d_gate_group_ptrs == nullptr, constant byte offsets from d_group_ptrs) */
+        /* (f2) Single-array dual-SwiGLU (gate_group_ptrs == null, constant byte offsets from group_ptrs) */
         {
             std::vector<const void *> h_slot_base(G, nullptr);
             for (uint32_t g = 0; g < G; ++g) {
@@ -318,21 +364,20 @@ int ftq_test_cuda_moe_grouped(void) {
             h_ng = 6;
             CCHECK(cudaMemcpy(d_starts, h_starts.data(), (G + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "single-arr st");
             CCHECK(cudaMemcpy(d_ng, &h_ng, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "single-arr ng");
-            ftq_moe_grouped_desc gd_pack = gd;
+            ftq_moe_grouped_op gd_pack = gd;
             gd_pack.blob_offset_bytes = (blob_sz + 15u) & ~size_t(15u);
             gd_pack.gate_blob_offset_bytes = 0u;
+            gd_pack.epilogue = &ep;
             CCHECK(cudaMemsetAsync(d_y, 0, y_rows * R * sizeof(float), stream) == cudaSuccess, "zero y single-arr");
-            CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(ctx, &gd_pack, &ep, d_ptrs_u, nullptr, d_starts, d_ng,
-                                                        d_tok, d_dst, d_x, d_y, nullptr, ws_b, d_status, stream) == FTQ_OK,
-                   "launch single-array dual swiglu");
+            CCHECK(ftq_moe_grouped(ctx, &cmd, &gd_pack) == FTQ_OK, "launch single-array dual swiglu");
             CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync single-arr");
             CCHECK(cudaMemcpy(h_y.data(), d_y, y_rows * R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "d2h single-arr");
             for (int32_t g : {0, 4}) {
                 for (int32_t e = h_starts[g]; e < h_starts[g + 1]; ++e) {
                     std::vector<float> ref(R, 0.0f);
-                    CCHECK(ftq_gemm_f32_with_epilogue(&views_u[g], &views_g[g], 1u, &h_x[(size_t)h_tok[e] * C],
-                                                      ptrdiff_t(C * sizeof(float)), nullptr, nullptr, &ep,
-                                                      ref.data(), ptrdiff_t(R * sizeof(float)), nullptr) == FTQ_OK, "cpu ref single-arr");
+                    CCHECK(ftq_test::cpu_gemm_f32_with_epilogue(&views_u[g], &views_g[g], 1u, &h_x[(size_t)h_tok[e] * C],
+                                                                ptrdiff_t(C * sizeof(float)), nullptr, nullptr, &ep,
+                                                                ref.data(), ptrdiff_t(R * sizeof(float)), nullptr) == FTQ_OK, "cpu ref single-arr");
                     for (uint32_t r = 0; r < R; ++r) {
                         float got = h_y[(size_t)h_dst[e] * R + r];
                         CCHECK(std::fabs(got - ref[r]) <= 1e-4f * (1.0f + std::fabs(ref[r])), "single-arr dual swiglu parity");
@@ -366,9 +411,7 @@ int ftq_test_cuda_moe_grouped(void) {
         CCHECK(cudaMemcpyAsync(d_y, h_y_init.data(), y_rows * R * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess,
                "prefill y mismatch");
         CCHECK(cudaMemsetAsync(d_status, 0, sizeof(uint32_t), stream) == cudaSuccess, "zero st mismatch");
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(ctx, &gd, nullptr, d_ptrs_u, nullptr, d_starts, d_ng,
-                                                    d_tok, d_dst, d_x, d_y, nullptr, ws_b, d_status, stream) == FTQ_OK,
-               "launch mismatch");
+        CCHECK(ftq_moe_grouped(ctx, &cmd, &gd) == FTQ_OK, "launch mismatch");
         CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync mismatch");
         CCHECK(cudaMemcpy(&h_st, d_status, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess, "read mismatch status");
         CCHECK((h_st & FTQ_MOE_STATUS_CLASS_MISMATCH) != 0u, "d_status recorded CLASS_MISMATCH");
@@ -393,9 +436,7 @@ int ftq_test_cuda_moe_grouped(void) {
         CCHECK(cudaMemsetAsync(d_status, 0, sizeof(uint32_t), stream) == cudaSuccess, "zero st corrupt/oob");
         CCHECK(cudaMemcpyAsync(d_y, h_y_init.data(), y_rows * R * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess,
                "prefill y corrupt");
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(ctx, &gd, nullptr, d_ptrs_u, nullptr, d_starts, d_ng,
-                                                    d_tok, d_dst, d_x, d_y, nullptr, ws_b, d_status, stream) == FTQ_OK,
-               "launch bad_header + oob");
+        CCHECK(ftq_moe_grouped(ctx, &cmd, &gd) == FTQ_OK, "launch bad_header + oob");
         CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync bad_header + oob");
         CCHECK(cudaMemcpy(&h_st, d_status, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess, "read st corrupt/oob");
         CCHECK((h_st & FTQ_MOE_STATUS_BAD_HEADER) != 0u && (h_st & FTQ_MOE_STATUS_OOB_INDEX) != 0u,
@@ -453,19 +494,28 @@ int ftq_test_cuda_moe_grouped(void) {
         CCHECK(cudaMemcpy(d_ds, h_dst.data(), N_ent * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "cbig ds");
         CCHECK(cudaMemcpy(d_x, h_x.data(), (size_t)T_big * C * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "cbig x");
 
-        ftq_moe_grouped_desc gd{};
-        ftq_moe_grouped_desc_init(&gd);
+        ftq_moe_grouped_op gd{};
+        ftq_moe_grouped_op_init(&gd);
         gd.max_groups = E_big;
         gd.max_entries = N_ent;
         gd.x_rows = T_big;
         gd.y_rows = N_ent;
         gd.weight_class = cls;
-        ftq_epilogue_desc ep{};
-        ftq_epilogue_desc_init(&ep);
+        gd.group_ptrs = ftq_buf_ptr(d_pu, E_big * sizeof(void *));
+        gd.gate_group_ptrs = ftq_buf_ptr(d_pg, E_big * sizeof(void *));
+        gd.group_starts = ftq_buf_ptr(d_st, (E_big + 1u) * sizeof(int32_t));
+        gd.entry_tok = ftq_buf_ptr(d_tk, N_ent * sizeof(int32_t));
+        gd.entry_dst = ftq_buf_ptr(d_ds, N_ent * sizeof(int32_t));
+        gd.x = ftq_buf_ptr(d_x, (size_t)T_big * C * sizeof(float));
+        gd.y = ftq_buf_ptr(d_y, (size_t)N_ent * R * sizeof(float));
+
+        ftq_epilogue ep{};
+        ftq_epilogue_init(&ep);
         ep.glu_op = FTQ_GLU_SWIGLU;
-        CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(ctx, &gd, &ep, d_pu, d_pg, d_st, nullptr,
-                                                    d_tk, d_ds, d_x, d_y, nullptr, 0u, nullptr, stream) == FTQ_OK,
-               "launch big prefill grouped");
+        gd.epilogue = &ep;
+
+        ftq_cmd cmd = ftq_cmd_cuda(stream, ftq_buf_null(), FTQ_CMD_DEFAULT);
+        CCHECK(ftq_moe_grouped(ctx, &cmd, &gd) == FTQ_OK, "launch big prefill grouped");
         CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync big prefill");
         std::vector<float> h_y((size_t)N_ent * R);
         CCHECK(cudaMemcpy(h_y.data(), d_y, (size_t)N_ent * R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "d2h big");
@@ -473,9 +523,9 @@ int ftq_test_cuda_moe_grouped(void) {
         for (uint32_t e = 0; e < N_ent; e += N_ent / 8u) {
             uint32_t g = (e / (N_ent / E_big)) % G;
             std::vector<float> ref(R, 0.0f);
-            CCHECK(ftq_gemm_f32_with_epilogue(&views_u[g], &views_g[g], 1u, &h_x[(size_t)h_tok[e] * C],
-                                              ptrdiff_t(C * sizeof(float)), nullptr, nullptr, &ep,
-                                              ref.data(), ptrdiff_t(R * sizeof(float)), nullptr) == FTQ_OK, "cpu ref big");
+            CCHECK(ftq_test::cpu_gemm_f32_with_epilogue(&views_u[g], &views_g[g], 1u, &h_x[(size_t)h_tok[e] * C],
+                                                        ptrdiff_t(C * sizeof(float)), nullptr, nullptr, &ep,
+                                                        ref.data(), ptrdiff_t(R * sizeof(float)), nullptr) == FTQ_OK, "cpu ref big");
             for (uint32_t r = 0; r < R; ++r) {
                 float got = h_y[(size_t)h_dst[e] * R + r];
                 CCHECK(std::fabs(got - ref[r]) <= 1e-4f * (1.0f + std::fabs(ref[r])), "big prefill grouped parity");
@@ -486,6 +536,7 @@ int ftq_test_cuda_moe_grouped(void) {
     }
 
     /* (i) Rate, scale_kind, GLU variant, strided I/O & NULL tok/dst sweep (<32,0>, <32,1>, <32,2>, generic <38,0>, FP32 scales) */
+    /* + (j) v2 features: F16/BLOCK_I8 inputs, F16 output, beta accumulation, row slice, SITU, host_n_groups, caller scratch */
     {
         struct GroupedCase {
             uint16_t rate_q3;
@@ -562,8 +613,13 @@ int ftq_test_cuda_moe_grouped(void) {
             CCHECK(cudaMemsetAsync(d_stat, 0, sizeof(uint32_t), stream) == cudaSuccess &&
                    cudaMemsetAsync(d_y, 0, (size_t)Ts * yf * sizeof(float), stream) == cudaSuccess, "sweep zero");
 
-            ftq_moe_grouped_desc gds{};
-            ftq_moe_grouped_desc_init(&gds);
+            ftq_epilogue eps{};
+            ftq_epilogue_init(&eps);
+            eps.glu_op = gc.glu_op;
+            const bool dual_glu = (gc.glu_op != FTQ_GLU_NONE);
+
+            ftq_moe_grouped_op gds{};
+            ftq_moe_grouped_op_init(&gds);
             gds.max_groups = Gs;
             gds.max_entries = 3u;
             gds.x_rows = gc.null_tok_dst ? 0u : Ts;
@@ -571,16 +627,20 @@ int ftq_test_cuda_moe_grouped(void) {
             gds.x_row_stride_bytes = gc.strided ? uint64_t(xf * sizeof(float)) : 0u;
             gds.y_row_stride_bytes = gc.strided ? uint64_t(yf * sizeof(float)) : 0u;
             CCHECK(ftq_moe_class_desc_from_header(bu[0].data(), &gds.weight_class) == FTQ_OK, "sweep class");
+            gds.group_ptrs = ftq_buf_ptr(d_pu, 2 * sizeof(void *));
+            if (dual_glu) gds.gate_group_ptrs = ftq_buf_ptr(d_pg, 2 * sizeof(void *));
+            gds.group_starts = ftq_buf_ptr(d_st, 3 * sizeof(int32_t));
+            if (!gc.null_tok_dst) {
+                gds.entry_tok = ftq_buf_ptr(d_tk, 3 * sizeof(int32_t));
+                gds.entry_dst = ftq_buf_ptr(d_ds, 3 * sizeof(int32_t));
+            }
+            gds.x = ftq_buf_ptr(d_x, (size_t)Ts * xf * sizeof(float));
+            gds.y = ftq_buf_ptr(d_y, (size_t)Ts * yf * sizeof(float));
+            gds.status = ftq_buf_ptr(d_stat, sizeof(uint32_t));
+            gds.epilogue = dual_glu ? &eps : nullptr;
 
-            ftq_epilogue_desc eps{};
-            ftq_epilogue_desc_init(&eps);
-            eps.glu_op = gc.glu_op;
-            const bool dual_glu = (gc.glu_op != FTQ_GLU_NONE);
-            CCHECK(ftq_cuda_moe_grouped_gemm_f32_device(
-                       ctx, &gds, dual_glu ? &eps : nullptr, d_pu, dual_glu ? d_pg : nullptr, d_st, nullptr,
-                       gc.null_tok_dst ? nullptr : d_tk, gc.null_tok_dst ? nullptr : d_ds,
-                       d_x, d_y, nullptr, 0u, d_stat, stream) == FTQ_OK,
-                   "sweep launch");
+            ftq_cmd cmd = ftq_cmd_cuda(stream, ftq_buf_null(), FTQ_CMD_DEFAULT);
+            CCHECK(ftq_moe_grouped(ctx, &cmd, &gds) == FTQ_OK, "sweep launch");
             CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sweep sync");
             uint32_t st_out = 99u;
             CCHECK(cudaMemcpy(&st_out, d_stat, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess && st_out == 0u,
@@ -593,12 +653,12 @@ int ftq_test_cuda_moe_grouped(void) {
                     int32_t dst = gc.null_tok_dst ? e : h_ds[e];
                     std::vector<float> ref(Rs, 0.0f);
                     if (dual_glu) {
-                        CCHECK(ftq_gemm_f32_with_epilogue(&tv_u[g], &tv_g[g], 1u, &h_x[(size_t)tok * xf],
-                                                          ptrdiff_t(xf * sizeof(float)), nullptr, nullptr, &eps,
-                                                          ref.data(), ptrdiff_t(Rs * sizeof(float)), nullptr) == FTQ_OK,
+                        CCHECK(ftq_test::cpu_gemm_f32_with_epilogue(&tv_u[g], &tv_g[g], 1u, &h_x[(size_t)tok * xf],
+                                                                    ptrdiff_t(xf * sizeof(float)), nullptr, nullptr, &eps,
+                                                                    ref.data(), ptrdiff_t(Rs * sizeof(float)), nullptr) == FTQ_OK,
                                "sweep cpu ep ref");
                     } else {
-                        CCHECK(ftq_gemv_f32(&tv_u[g], &h_x[(size_t)tok * xf], ref.data(), nullptr) == FTQ_OK, "sweep cpu ref");
+                        CCHECK(ftq_test::cpu_gemv_f32(&tv_u[g], &h_x[(size_t)tok * xf], ref.data(), nullptr) == FTQ_OK, "sweep cpu ref");
                     }
                     for (uint32_t r = 0; r < Rs; ++r) {
                         float got = h_y[(size_t)dst * yf + r];
@@ -606,6 +666,162 @@ int ftq_test_cuda_moe_grouped(void) {
                     }
                 }
             }
+
+            /* On the first dual-SwiGLU case, also test v2 F16/BLOCK_I8 + SITU + beta + row slice + host_n_groups */
+            if (gc.glu_op == FTQ_GLU_SWIGLU) {
+                const uint32_t row_b = 8u, row_e = 40u, n_sl = row_e - row_b;
+                const float beta_val = 0.5f;
+                ftq_epilogue situ{};
+                ftq_epilogue_init(&situ);
+                situ.glu_op = FTQ_GLU_SITU;
+                situ.flags = FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT;
+                situ.glu_alpha = 1.702f;
+                situ.glu_limit = 7.0f;
+
+                /* (j1) F16 input + F16 output + beta=0.5 + row_begin..row_end + host_n_groups=1 + SITU + caller scratch */
+                std::vector<uint16_t> h_x16((size_t)Ts * Cs), h_y16_init((size_t)Ts * n_sl);
+                std::vector<float> h_x16_f((size_t)Ts * Cs), h_y16_init_f((size_t)Ts * n_sl);
+                for (size_t i = 0; i < h_x16.size(); ++i) {
+                    float v = nd(rng);
+                    h_x16[i] = f32_to_f16(v);
+                    h_x16_f[i] = f16_to_f32(h_x16[i]);
+                }
+                for (size_t i = 0; i < h_y16_init.size(); ++i) {
+                    float v = nd(rng);
+                    h_y16_init[i] = f32_to_f16(v);
+                    h_y16_init_f[i] = f16_to_f32(h_y16_init[i]);
+                }
+                uint16_t *d_x16 = nullptr, *d_y16 = nullptr;
+                CCHECK(cudaMalloc(&d_x16, h_x16.size() * sizeof(uint16_t)) == cudaSuccess &&
+                       cudaMalloc(&d_y16, h_y16_init.size() * sizeof(uint16_t)) == cudaSuccess, "j1 malloc");
+                CCHECK(cudaMemcpy(d_x16, h_x16.data(), h_x16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_y16, h_y16_init.data(), h_y16_init.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess,
+                       "j1 h2d");
+
+                ftq_moe_grouped_op gd16{};
+                ftq_moe_grouped_op_init(&gd16);
+                gd16.max_groups = Gs;
+                gd16.host_n_groups = 1u; /* execute only group 0; group 1 entry dst=1 must keep initial y */
+                gd16.max_entries = 3u;
+                gd16.x_rows = Ts;
+                gd16.y_rows = Ts;
+                gd16.x_dtype = FTQ_DTYPE_F16;
+                gd16.y_dtype = FTQ_DTYPE_F16;
+                gd16.row_begin = row_b;
+                gd16.row_end = row_e;
+                gd16.beta = beta_val;
+                gd16.weight_class = gds.weight_class;
+                gd16.group_ptrs = gds.group_ptrs;
+                gd16.gate_group_ptrs = gds.gate_group_ptrs;
+                gd16.group_starts = gds.group_starts;
+                gd16.entry_tok = gds.entry_tok;
+                gd16.entry_dst = gds.entry_dst;
+                gd16.x = ftq_buf_ptr(d_x16, h_x16.size() * sizeof(uint16_t));
+                gd16.y = ftq_buf_ptr(d_y16, h_y16_init.size() * sizeof(uint16_t));
+                gd16.epilogue = &situ;
+
+                ftq_op_check_arg chk16{};
+                ftq_op_check_arg_init(&chk16, FTQ_OP_MOE_GROUPED);
+                chk16.op_desc = &gd16;
+                ftq_op_requirements req16{};
+                ftq_op_requirements_init(&req16);
+                CCHECK(ftq_op_check(ctx, &chk16, &req16) == FTQ_OK && req16.supported == 1u &&
+                       req16.extra_launches == 1u && req16.scratch_bytes > 0u,
+                       "op_check f16 grouped scratch");
+                void *d_scr = nullptr;
+                CCHECK(cudaMalloc(&d_scr, size_t(req16.scratch_bytes)) == cudaSuccess, "j1 scratch");
+                ftq_cmd cmd_scr = ftq_cmd_cuda(stream, ftq_buf_ptr(d_scr, req16.scratch_bytes), FTQ_CMD_DEBUG_ASSERT_GRAPH);
+                CCHECK(ftq_moe_grouped(ctx, &cmd_scr, &gd16) == FTQ_OK, "j1 launch");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "j1 sync");
+
+                std::vector<uint16_t> h_y16(h_y16_init.size());
+                CCHECK(cudaMemcpy(h_y16.data(), d_y16, h_y16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess, "j1 d2h");
+                /* Group 0 entries (0, 1) -> computed with SITU + beta; Group 1 entry (2 -> dst 1) -> masked out by host_n_groups=1 */
+                for (int32_t e = h_st[0]; e < h_st[1]; ++e) {
+                    std::vector<float> ref_full(Rs, 0.0f);
+                    CCHECK(ftq_test::cpu_gemm_f32_with_epilogue(&tv_u[0], &tv_g[0], 1u, &h_x16_f[(size_t)h_tk[e] * Cs],
+                                                                ptrdiff_t(Cs * sizeof(float)), nullptr, nullptr, &situ,
+                                                                ref_full.data(), ptrdiff_t(Rs * sizeof(float)), nullptr) == FTQ_OK, "j1 cpu ref");
+                    for (uint32_t r = 0; r < n_sl; ++r) {
+                        float got = f16_to_f32(h_y16[(size_t)h_ds[e] * n_sl + r]);
+                        float exp_v = ref_full[row_b + r] + beta_val * h_y16_init_f[(size_t)h_ds[e] * n_sl + r];
+                        CCHECK(std::fabs(got - exp_v) <= 5e-3f * (1.0f + std::fabs(exp_v)), "j1 f16+situ+beta+slice parity");
+                    }
+                }
+                for (uint32_t r = 0; r < n_sl; ++r) {
+                    CCHECK(h_y16[(size_t)h_ds[2] * n_sl + r] == h_y16_init[(size_t)h_ds[2] * n_sl + r],
+                           "j1 host_n_groups=1 preserves group 1 dst");
+                }
+
+                /* (j2) FTQ_DTYPE_BLOCK_I8 input (q8_1: 32-elem 36B blocks) */
+                ftq_act_block_i8_desc bdesc{};
+                ftq_act_block_i8_desc_init_q8_1(&bdesc);
+                const uint32_t n_blk = Cs / bdesc.block_elems;
+                const size_t blk_row_b = size_t(n_blk) * bdesc.block_bytes;
+                std::vector<uint8_t> h_x_blk((size_t)Ts * blk_row_b, 0u);
+                std::vector<float> h_x_deq((size_t)Ts * Cs, 0.0f);
+                for (uint32_t t = 0; t < Ts; ++t) {
+                    for (uint32_t b = 0; b < n_blk; ++b) {
+                        uint8_t *bp = &h_x_blk[(size_t)t * blk_row_b + size_t(b) * bdesc.block_bytes];
+                        float sc_raw = 0.05f * float(1u + ((t + b) % 5u));
+                        uint16_t sc16 = f32_to_f16(sc_raw);
+                        float sc = f16_to_f32(sc16);
+                        std::memcpy(bp + bdesc.scale_offset, &sc16, sizeof(sc16));
+                        for (uint32_t k = 0; k < bdesc.block_elems; ++k) {
+                            int8_t qv = int8_t(((int(t * 7u + b * 13u + k * 5u) % 21) - 10) * 6);
+                            std::memcpy(bp + bdesc.data_offset + k, &qv, 1);
+                            h_x_deq[(size_t)t * Cs + size_t(b) * bdesc.block_elems + k] = sc * float(qv);
+                        }
+                    }
+                }
+                uint8_t *d_x_blk = nullptr;
+                float *d_y_blk = nullptr;
+                CCHECK(cudaMalloc(&d_x_blk, h_x_blk.size()) == cudaSuccess &&
+                       cudaMalloc(&d_y_blk, (size_t)Ts * Rs * sizeof(float)) == cudaSuccess, "j2 malloc");
+                CCHECK(cudaMemcpy(d_x_blk, h_x_blk.data(), h_x_blk.size(), cudaMemcpyHostToDevice) == cudaSuccess, "j2 h2d");
+                CCHECK(cudaMemsetAsync(d_y_blk, 0, (size_t)Ts * Rs * sizeof(float), stream) == cudaSuccess, "j2 zero");
+
+                ftq_moe_grouped_op gdb{};
+                ftq_moe_grouped_op_init(&gdb);
+                gdb.max_groups = Gs;
+                gdb.max_entries = 3u;
+                gdb.x_rows = Ts;
+                gdb.y_rows = Ts;
+                gdb.x_dtype = FTQ_DTYPE_BLOCK_I8;
+                gdb.act_block_i8 = &bdesc;
+                gdb.weight_class = gds.weight_class;
+                gdb.group_ptrs = gds.group_ptrs;
+                gdb.gate_group_ptrs = gds.gate_group_ptrs;
+                gdb.group_starts = gds.group_starts;
+                gdb.entry_tok = gds.entry_tok;
+                gdb.entry_dst = gds.entry_dst;
+                gdb.x = ftq_buf_ptr(d_x_blk, h_x_blk.size());
+                gdb.y = ftq_buf_ptr(d_y_blk, (size_t)Ts * Rs * sizeof(float));
+                gdb.epilogue = &eps;
+
+                CCHECK(ftq_moe_grouped(ctx, &cmd_scr, &gdb) == FTQ_OK, "j2 block_i8 grouped launch");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "j2 sync");
+                std::vector<float> h_yb((size_t)Ts * Rs);
+                CCHECK(cudaMemcpy(h_yb.data(), d_y_blk, h_yb.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "j2 d2h");
+                for (uint32_t g = 0; g < Gs; ++g) {
+                    for (int32_t e = h_st[g]; e < h_st[g + 1]; ++e) {
+                        std::vector<float> ref(Rs, 0.0f);
+                        CCHECK(ftq_test::cpu_gemm_f32_with_epilogue(&tv_u[g], &tv_g[g], 1u, &h_x_deq[(size_t)h_tk[e] * Cs],
+                                                                    ptrdiff_t(Cs * sizeof(float)), nullptr, nullptr, &eps,
+                                                                    ref.data(), ptrdiff_t(Rs * sizeof(float)), nullptr) == FTQ_OK, "j2 cpu ref");
+                        for (uint32_t r = 0; r < Rs; ++r) {
+                            float got = h_yb[(size_t)h_ds[e] * Rs + r];
+                            CCHECK(std::fabs(got - ref[r]) <= 1e-4f * (1.0f + std::fabs(ref[r])), "j2 block_i8 grouped parity");
+                        }
+                    }
+                }
+                cudaFree(d_x_blk);
+                cudaFree(d_y_blk);
+                cudaFree(d_scr);
+                cudaFree(d_x16);
+                cudaFree(d_y16);
+            }
+
             for (uint32_t g = 0; g < Gs; ++g) { cudaFree(du[g]); cudaFree(dg[g]); }
             cudaFree(d_pu); cudaFree(d_pg); cudaFree(d_st); cudaFree(d_tk); cudaFree(d_ds);
             cudaFree(d_x); cudaFree(d_y); cudaFree(d_stat);
@@ -614,7 +830,7 @@ int ftq_test_cuda_moe_grouped(void) {
 
     cudaFree(d_arena);
     cudaStreamDestroy(stream);
-    ftq_cuda_destroy(ctx);
-    printf("[PASS] CUDA warmup & pointer-driven grouped MoE (single, dual-SwiGLU, PCIe mapped host, CUDA Graph capture, T=512 prefill) verified\n");
+    ftq_ctx_destroy(ctx);
+    printf("[PASS] CUDA warmup & pointer-driven grouped MoE (single, dual-SwiGLU, PCIe mapped host, CUDA Graph capture, T=512 prefill, v2 F16/BLOCK_I8/SITU/beta/slice) verified\n");
     return 0;
 }

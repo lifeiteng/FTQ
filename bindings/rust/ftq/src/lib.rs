@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
-//! Safe, zero-copy Rust wrapper over `libftq` (Flexible Trellis Quantization v1.0).
+//! Safe, zero-copy Rust wrapper over `libftq` (Flexible Trellis Quantization v2.0 C11 ABI).
 
 use core::ffi::{c_void, CStr};
 use core::fmt;
@@ -108,6 +108,286 @@ impl Default for EncodeOptions {
             refine_iters: sys::FTQ_DEFAULT_REFINE_ITERS,
         }
     }
+}
+
+/// Safe RAII wrapper over a v2 `ftq_ctx` execution context.
+pub struct Context {
+    raw: *mut sys::ftq_ctx,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { sys::ftq_ctx_destroy(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+impl Context {
+    pub fn create_cpu(n_threads: u32) -> Result<Self, Error> {
+        ensure_abi()?;
+        let cfg = sys::ftq_cpu_cfg {
+            n_threads,
+            ..Default::default()
+        };
+        let mut raw = ptr::null_mut();
+        check(unsafe { sys::ftq_ctx_create_cpu(&cfg, &mut raw) })?;
+        Ok(Self { raw })
+    }
+
+    pub fn raw(&self) -> *mut sys::ftq_ctx {
+        self.raw
+    }
+
+    pub fn info(&self) -> Result<sys::ftq_ctx_info, Error> {
+        let mut out = sys::ftq_ctx_info::default();
+        check(unsafe { sys::ftq_ctx_get_info(self.raw, &mut out) })?;
+        Ok(out)
+    }
+
+    pub fn warmup(&mut self) -> Result<(), Error> {
+        check(unsafe { sys::ftq_ctx_warmup(self.raw) })
+    }
+
+    /// Bind a host `TensorView` without copying (`FTQ_BIND_FROM_HOST_TENSOR`).
+    pub fn bind_view<'a>(&'a self, view: &'a TensorView<'a>, generation: u64) -> Result<Weight<'a>, Error> {
+        let mut desc = sys::ftq_weight_bind_desc::default();
+        desc.flags = sys::FTQ_BIND_FROM_HOST_TENSOR;
+        desc.host_tensor = &view.raw;
+        desc.generation = generation;
+        let mut w = ptr::null_mut();
+        check(unsafe { sys::ftq_weight_bind(self.raw, &desc, &mut w) })?;
+        Ok(Weight { raw: w, _marker: PhantomData })
+    }
+
+    /// Bind an 8-byte aligned `.ftq` blob slice (`FTQ_BIND_VERIFY_CRC` optional; `copy=true` owns copy).
+    pub fn bind_blob<'a>(
+        &'a self,
+        blob: &'a [u8],
+        verify_crc: bool,
+        copy: bool,
+        generation: u64,
+    ) -> Result<Weight<'a>, Error> {
+        if !copy && (blob.as_ptr() as usize % 8 != 0) {
+            return Err(Error::BadAlignment);
+        }
+        let mut desc = sys::ftq_weight_bind_desc::default();
+        desc.flags = (if verify_crc { sys::FTQ_BIND_VERIFY_CRC } else { 0 })
+            | (if copy { sys::FTQ_BIND_COPY } else { 0 });
+        desc.blob = sys::ftq_buf_ptr(blob.as_ptr().cast(), blob.len() as u64);
+        desc.generation = generation;
+        let mut w = ptr::null_mut();
+        check(unsafe { sys::ftq_weight_bind(self.raw, &desc, &mut w) })?;
+        Ok(Weight { raw: w, _marker: PhantomData })
+    }
+
+    pub fn op_check_linear(
+        &self,
+        weight: &Weight<'_>,
+        batch: u32,
+        x_dtype: u32,
+        y_dtype: u32,
+        prec_flags: u32,
+        beta: f32,
+    ) -> Result<sys::ftq_op_requirements, Error> {
+        let lop = sys::ftq_linear_op {
+            batch,
+            x_dtype,
+            y_dtype,
+            prec_flags,
+            beta,
+            ..Default::default()
+        };
+        let arg = sys::ftq_op_check_arg {
+            op_kind: sys::FTQ_OP_LINEAR,
+            weight: weight.raw,
+            op_desc: (&lop as *const sys::ftq_linear_op).cast(),
+            ..Default::default()
+        };
+        let mut req = sys::ftq_op_requirements::default();
+        check(unsafe { sys::ftq_op_check(self.raw, &arg, &mut req) })?;
+        Ok(req)
+    }
+
+    pub fn linear_f32(
+        &self,
+        weight: &Weight<'_>,
+        batch: u32,
+        x: &[f32],
+        y: &mut [f32],
+        prec_flags: u32,
+        beta: f32,
+    ) -> Result<(), Error> {
+        let wi = weight.info()?;
+        let rows = wi.fmt.rows as usize;
+        let cols = wi.fmt.cols as usize;
+        let need_x = (batch as usize).checked_mul(cols).ok_or(Error::BadShape)?;
+        let need_y = (batch as usize).checked_mul(rows).ok_or(Error::BadShape)?;
+        if x.len() < need_x || y.len() < need_y {
+            return Err(Error::InvalidArg);
+        }
+        let op = sys::ftq_linear_op {
+            batch,
+            x_dtype: sys::FTQ_DTYPE_F32,
+            y_dtype: sys::FTQ_DTYPE_F32,
+            prec_flags,
+            beta,
+            x: if batch > 0 {
+                sys::ftq_buf_ptr(x.as_ptr().cast(), (need_x * 4) as u64)
+            } else {
+                sys::ftq_buf_null()
+            },
+            y: if batch > 0 {
+                sys::ftq_buf_ptr(y.as_mut_ptr().cast(), (need_y * 4) as u64)
+            } else {
+                sys::ftq_buf_null()
+            },
+            x_row_stride_bytes: (cols * 4) as u64,
+            y_row_stride_bytes: (rows * 4) as u64,
+            ..Default::default()
+        };
+        check(unsafe { sys::ftq_linear(self.raw, ptr::null(), weight.raw, &op) })
+    }
+
+    pub fn decode_f32(&self, weight: &Weight<'_>, decode_flags: u32) -> Result<Vec<f32>, Error> {
+        let wi = weight.info()?;
+        let padded = (decode_flags & sys::FTQ_DECODE_PADDED) != 0;
+        let keep_rot = (decode_flags & sys::FTQ_DECODE_KEEP_ROTATED) != 0;
+        if padded && !keep_rot {
+            return Err(Error::InvalidArg);
+        }
+        let (rows, cols) = if padded {
+            (wi.padded_rows as usize, wi.padded_cols as usize)
+        } else {
+            (wi.fmt.rows as usize, wi.fmt.cols as usize)
+        };
+        let elems = rows.checked_mul(cols).ok_or(Error::BadShape)?;
+        let mut dst = vec![0.0f32; elems];
+        let op = sys::ftq_decode_op {
+            dst_dtype: sys::FTQ_DTYPE_F32,
+            domain: if keep_rot { sys::FTQ_DOMAIN_STORED } else { sys::FTQ_DOMAIN_LOGICAL },
+            flags: decode_flags,
+            dst: sys::ftq_buf_ptr(dst.as_mut_ptr().cast(), (elems * 4) as u64),
+            dst_row_stride_bytes: (cols * 4) as u64,
+            ..Default::default()
+        };
+        check(unsafe { sys::ftq_decode(self.raw, ptr::null(), weight.raw, &op) })?;
+        Ok(dst)
+    }
+
+    pub fn get_rows_f32(
+        &self,
+        weight: &Weight<'_>,
+        row_ids: &[i32],
+        strict_oob: bool,
+    ) -> Result<Vec<f32>, Error> {
+        let wi = weight.info()?;
+        let n_rows = u32::try_from(row_ids.len()).map_err(|_| Error::InvalidArg)?;
+        let cols = wi.fmt.cols as usize;
+        let elems = (n_rows as usize).checked_mul(cols).ok_or(Error::BadShape)?;
+        let mut dst = vec![0.0f32; elems];
+        let op = sys::ftq_get_rows_op {
+            n_rows,
+            dst_dtype: sys::FTQ_DTYPE_F32,
+            flags: if strict_oob { sys::FTQ_GET_ROWS_STRICT_OOB } else { sys::FTQ_GET_ROWS_DEFAULT },
+            row_ids: if n_rows > 0 {
+                sys::ftq_buf_ptr(row_ids.as_ptr().cast(), (n_rows as u64) * 4)
+            } else {
+                sys::ftq_buf_null()
+            },
+            dst: if n_rows > 0 {
+                sys::ftq_buf_ptr(dst.as_mut_ptr().cast(), (elems as u64) * 4)
+            } else {
+                sys::ftq_buf_null()
+            },
+            dst_row_stride_bytes: (cols * 4) as u64,
+            ..Default::default()
+        };
+        check(unsafe { sys::ftq_get_rows(self.raw, ptr::null(), weight.raw, &op) })?;
+        Ok(dst)
+    }
+}
+
+/// Bound FTQ v2 weight handle owned by a `Context`.
+pub struct Weight<'a> {
+    raw: *mut sys::ftq_weight,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl Drop for Weight<'_> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { sys::ftq_weight_destroy(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+impl Weight<'_> {
+    pub fn raw(&self) -> *const sys::ftq_weight {
+        self.raw
+    }
+
+    pub fn info(&self) -> Result<sys::ftq_weight_info, Error> {
+        let mut out = sys::ftq_weight_info::default();
+        check(unsafe { sys::ftq_weight_get_info(self.raw, &mut out) })?;
+        Ok(out)
+    }
+}
+
+/// Bounded inspection of a single `.ftq` blob via `ftq_inspect_blob`.
+pub fn inspect_blob(
+    bytes: &[u8],
+    base_offset: u64,
+    verify_crc: bool,
+) -> Result<(sys::ftq_blob_layout, [u8; 64]), Error> {
+    ensure_abi()?;
+    let reader = sys::ftq_reader_mem(bytes);
+    let mut layout = sys::ftq_blob_layout::default();
+    let mut hdr64 = [0u8; 64];
+    let flags = if verify_crc { sys::FTQ_INSPECT_VERIFY_CRC } else { sys::FTQ_INSPECT_DEFAULT };
+    check(unsafe {
+        sys::ftq_inspect_blob(&reader, base_offset, flags, &mut layout, hdr64.as_mut_ptr())
+    })?;
+    Ok((layout, hdr64))
+}
+
+/// Bounded inspection of a span of `n_matrices` blobs via `ftq_inspect_span` (passing byte capacities).
+pub fn inspect_span(
+    bytes: &[u8],
+    base_offset: u64,
+    n_matrices: u32,
+    expected_rows: u32,
+    expected_cols: u32,
+    fixed_stride_bytes: u64,
+    inspect_flags: u32,
+) -> Result<(sys::ftq_span_info, Vec<u64>, Vec<[u8; 64]>), Error> {
+    ensure_abi()?;
+    if n_matrices == 0 {
+        return Err(Error::InvalidArg);
+    }
+    let reader = sys::ftq_reader_mem(bytes);
+    let mut info = sys::ftq_span_info::default();
+    let mut offsets = vec![0u64; (n_matrices as usize) + 1];
+    let mut hdrs = vec![[0u8; 64]; n_matrices as usize];
+    check(unsafe {
+        sys::ftq_inspect_span(
+            &reader,
+            base_offset,
+            n_matrices,
+            expected_rows,
+            expected_cols,
+            fixed_stride_bytes,
+            inspect_flags,
+            &mut info,
+            offsets.as_mut_ptr(),
+            (offsets.len() * core::mem::size_of::<u64>()) as u64,
+            hdrs.as_mut_ptr().cast(),
+            (hdrs.len() * 64) as u64,
+        )
+    })?;
+    Ok((info, offsets, hdrs))
 }
 
 /// Owned FTQ quantized tensor backed by aligned Rust vectors.
@@ -454,17 +734,21 @@ impl<'a> TensorView<'a> {
         let (rows, cols) = self.float_decode_dims(decode_flags)?;
         let elems = rows.checked_mul(cols).ok_or(Error::BadShape)?;
         let mut dst = vec![0.0f32; elems];
-        check(unsafe {
-            sys::ftq_decode_f32(
-                &self.raw,
-                0,
-                0,
-                dst.as_mut_ptr(),
-                (cols as isize) * 4,
-                decode_flags,
-                ptr::null(),
-            )
-        })?;
+        let ctx = Context::create_cpu(0)?;
+        let w = ctx.bind_view(self, 0)?;
+        let op = sys::ftq_decode_op {
+            dst_dtype: sys::FTQ_DTYPE_F32,
+            domain: if (decode_flags & sys::FTQ_DECODE_KEEP_ROTATED) != 0 {
+                sys::FTQ_DOMAIN_STORED
+            } else {
+                sys::FTQ_DOMAIN_LOGICAL
+            },
+            flags: decode_flags,
+            dst: sys::ftq_buf_ptr(dst.as_mut_ptr().cast(), (elems * 4) as u64),
+            dst_row_stride_bytes: (cols * 4) as u64,
+            ..Default::default()
+        };
+        check(unsafe { sys::ftq_decode(ctx.raw(), ptr::null(), w.raw(), &op) })?;
         Ok(dst)
     }
 
@@ -472,17 +756,21 @@ impl<'a> TensorView<'a> {
         let (rows, cols) = self.float_decode_dims(decode_flags)?;
         let elems = rows.checked_mul(cols).ok_or(Error::BadShape)?;
         let mut dst = vec![0u16; elems];
-        check(unsafe {
-            sys::ftq_decode_f16(
-                &self.raw,
-                0,
-                0,
-                dst.as_mut_ptr(),
-                (cols as isize) * 2,
-                decode_flags,
-                ptr::null(),
-            )
-        })?;
+        let ctx = Context::create_cpu(0)?;
+        let w = ctx.bind_view(self, 0)?;
+        let op = sys::ftq_decode_op {
+            dst_dtype: sys::FTQ_DTYPE_F16,
+            domain: if (decode_flags & sys::FTQ_DECODE_KEEP_ROTATED) != 0 {
+                sys::FTQ_DOMAIN_STORED
+            } else {
+                sys::FTQ_DOMAIN_LOGICAL
+            },
+            flags: decode_flags,
+            dst: sys::ftq_buf_ptr(dst.as_mut_ptr().cast(), (elems * 2) as u64),
+            dst_row_stride_bytes: (cols * 2) as u64,
+            ..Default::default()
+        };
+        check(unsafe { sys::ftq_decode(ctx.raw(), ptr::null(), w.raw(), &op) })?;
         Ok(dst)
     }
 
@@ -496,19 +784,25 @@ impl<'a> TensorView<'a> {
         let elems = rows.checked_mul(cols).ok_or(Error::BadShape)?;
         let mut q8 = vec![0i8; elems];
         let mut scales = vec![0.0f32; rows];
-        check(unsafe {
-            sys::ftq_dequant_i8(
-                &self.raw,
-                0,
-                0,
-                q8.as_mut_ptr(),
-                cols as isize,
-                scales.as_mut_ptr(),
-                decode_flags,
-                ptr::null(),
-            )
-        })?;
+        let ctx = Context::create_cpu(0)?;
+        let w = ctx.bind_view(self, 0)?;
+        let op = sys::ftq_decode_op {
+            dst_dtype: sys::FTQ_DTYPE_I8,
+            domain: sys::FTQ_DOMAIN_STORED,
+            flags: decode_flags | sys::FTQ_DECODE_KEEP_ROTATED,
+            dst: sys::ftq_buf_ptr(q8.as_mut_ptr().cast(), elems as u64),
+            dst_scales: sys::ftq_buf_ptr(scales.as_mut_ptr().cast(), (rows * 4) as u64),
+            dst_row_stride_bytes: cols as u64,
+            ..Default::default()
+        };
+        check(unsafe { sys::ftq_decode(ctx.raw(), ptr::null(), w.raw(), &op) })?;
         Ok((q8, scales))
+    }
+
+    pub fn get_rows_f32(&self, row_ids: &[i32], strict_oob: bool) -> Result<Vec<f32>, Error> {
+        let ctx = Context::create_cpu(0)?;
+        let w = ctx.bind_view(self, 0)?;
+        ctx.get_rows_f32(&w, row_ids, strict_oob)
     }
 
     pub fn gemv_f32(&self, x: &[f32]) -> Result<Vec<f32>, Error> {
@@ -519,7 +813,17 @@ impl<'a> TensorView<'a> {
             });
         }
         let mut y = vec![0.0f32; self.raw.fmt.rows as usize];
-        check(unsafe { sys::ftq_gemv_f32(&self.raw, x.as_ptr(), y.as_mut_ptr(), ptr::null()) })?;
+        let op = sys::ftq_linear_op {
+            batch: 1,
+            x_dtype: sys::FTQ_DTYPE_F32,
+            y_dtype: sys::FTQ_DTYPE_F32,
+            prec_flags: sys::FTQ_PREC_F32,
+            x: sys::ftq_buf_ptr(x.as_ptr().cast(), (self.raw.fmt.cols as u64) * 4),
+            y: sys::ftq_buf_ptr(y.as_mut_ptr().cast(), (self.raw.fmt.rows as u64) * 4),
+            ..Default::default()
+        };
+        let cmd = sys::ftq_cmd_cpu(None, ptr::null_mut(), 1, sys::ftq_buf_null());
+        check(unsafe { sys::ftq_cpu_linear_view(&self.raw, ptr::null(), &op, &cmd) })?;
         Ok(y)
     }
 
@@ -760,5 +1064,97 @@ mod tests {
         opts.quality = sys::FTQ_QUALITY_FAST;
         let t_override = OwnedTensor::encode_f32(&w, 16, 16, &opts, None).unwrap();
         assert_eq!(t_override.as_view().raw.fmt.lut_kind, sys::FTQ_LUT_INT8_1024 as u8);
+    }
+
+    #[test]
+    fn v2_abi_layout_sizes() {
+        assert_eq!(std::mem::size_of::<sys::ftq_buf>(), 24);
+        assert_eq!(std::mem::size_of::<sys::ftq_cmd>(), 72);
+        assert_eq!(std::mem::size_of::<sys::ftq_reader>(), 40);
+        assert_eq!(std::mem::size_of::<sys::ftq_act_i8_desc>(), 32);
+        assert_eq!(std::mem::size_of::<sys::ftq_act_block_i8_desc>(), 24);
+    }
+
+    #[test]
+    fn v2_context_weight_op_check_linear_get_rows_and_inspect_span() {
+        let w = gen_normal(32 * 128, 901);
+        let opts0 = EncodeOptions {
+            rate_q3: 16,
+            rot_in: true,
+            rot_out: true,
+            quality: sys::FTQ_QUALITY_FAST,
+            ..Default::default()
+        };
+        let opts1 = EncodeOptions {
+            rate_q3: 24,
+            rot_in: true,
+            rot_out: true,
+            quality: sys::FTQ_QUALITY_FAST,
+            ..Default::default()
+        };
+        let t0 = OwnedTensor::encode_f32(&w, 32, 128, &opts0, None).unwrap();
+        let t1 = OwnedTensor::encode_f32(&w, 32, 128, &opts1, None).unwrap();
+        let b0 = t0.to_blob().unwrap();
+        let b1 = t1.to_blob().unwrap();
+        let mut span = Vec::new();
+        let b0_bytes = unsafe {
+            core::slice::from_raw_parts(b0.as_ptr().cast::<u8>(), b0.len() * 8)
+        };
+        let b1_bytes = unsafe {
+            core::slice::from_raw_parts(b1.as_ptr().cast::<u8>(), b1.len() * 8)
+        };
+        span.extend_from_slice(b0_bytes);
+        span.extend_from_slice(b1_bytes);
+
+        let (lay, hdr) = inspect_blob(b0_bytes, 0, true).unwrap();
+        assert_eq!(lay.blob_bytes as usize, b0_bytes.len());
+        assert_eq!(&hdr[..], &b0_bytes[..64]);
+
+        let (sinfo, offsets, hdrs) = inspect_span(
+            &span,
+            0,
+            2,
+            32,
+            128,
+            0,
+            sys::FTQ_INSPECT_VERIFY_CRC,
+        )
+        .unwrap();
+        assert_eq!(sinfo.n_matrices, 2);
+        assert_eq!(sinfo.total_bytes as usize, span.len());
+        assert_eq!(offsets, vec![0, b0_bytes.len() as u64, span.len() as u64]);
+        assert_eq!(hdrs.len(), 2);
+
+        let mut ctx = Context::create_cpu(2).unwrap();
+        let ci = ctx.info().unwrap();
+        assert_eq!(ci.abi_version, sys::FTQ_ABI_VERSION);
+        assert_eq!(ci.backend, sys::FTQ_BACKEND_CPU);
+        ctx.warmup().unwrap();
+
+        let weight = ctx.bind_blob(b0_bytes, true, false, 1).unwrap();
+        let wi = weight.info().unwrap();
+        assert_eq!((wi.fmt.rows, wi.fmt.cols), (32, 128));
+        let req = ctx
+            .op_check_linear(&weight, 3, sys::FTQ_DTYPE_F32, sys::FTQ_DTYPE_F32, sys::FTQ_PREC_F32, 0.0)
+            .unwrap();
+        assert_eq!(req.supported, 1);
+        assert_eq!(req.reject_reason, sys::FTQ_OK);
+
+        let x = gen_normal(3 * 128, 902);
+        let mut y = vec![0.0f32; 3 * 32];
+        ctx.linear_f32(&weight, 3, &x, &mut y, sys::FTQ_PREC_F32, 0.0).unwrap();
+        let wd = ctx.decode_f32(&weight, sys::FTQ_DECODE_DEFAULT).unwrap();
+        for b in 0..3 {
+            for r in 0..32 {
+                let mut acc = 0.0f64;
+                for c in 0..128 {
+                    acc += (wd[r * 128 + c] as f64) * (x[b * 128 + c] as f64);
+                }
+                assert!((y[b * 32 + r] as f64 - acc).abs() < 1e-4);
+            }
+        }
+        let rows = ctx.get_rows_f32(&weight, &[5, 0, 31], true).unwrap();
+        assert_eq!(rows.len(), 3 * 128);
+        assert!((rows[..128].iter().zip(&wd[5 * 128..6 * 128]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)) < 1e-4);
     }
 }

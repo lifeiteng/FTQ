@@ -21,6 +21,32 @@ static inline size_t exact_worker_bytes(uint32_t quality) {
     return 65536u * ((3u + (closure_budget(quality) != 0u)) * sizeof(float) + 129u) + 4096u;
 }
 
+/* Wire constants decoupled from FTQ_ABI_VERSION */
+static inline ftq_status validate_ext_struct(const void *p, uint32_t struct_size,
+                                             uint32_t min_size, uint32_t max_size) {
+    if (!p) return FTQ_ERROR_INVALID_ARG;
+    if (struct_size < min_size || struct_size > max_size) return FTQ_ERROR_ABI_MISMATCH;
+    if (struct_size > min_size) {
+        const uint8_t *raw = static_cast<const uint8_t *>(p);
+        for (uint32_t i = min_size; i < struct_size; ++i) {
+            if (raw[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
+        }
+    }
+    return FTQ_OK;
+}
+
+static inline bool safe_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0u && b > UINT64_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static inline bool safe_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (b > UINT64_MAX - a) return false;
+    *out = a + b;
+    return true;
+}
+
 /* ---------- Alignment & Padding Helpers ---------- */
 static inline bool safe_mul_size(size_t a, size_t b, size_t *out) {
     if (a != 0u && b > (size_t)-1 / a) return false;
@@ -488,7 +514,22 @@ static inline float load_row_scale(const ftq_tensor *t, uint32_t row) {
 }
 
 /* CRC32 (IEEE 802.3 / zlib compatible) */
-uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len);
+inline uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
+    struct Crc32Table {
+        uint32_t entries[256];
+        Crc32Table() {
+            for (uint32_t i = 0; i < 256u; i++) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                entries[i] = c;
+            }
+        }
+    };
+    static const Crc32Table table;
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) crc = table.entries[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    return ~crc;
+}
 
 /* Parse a 64-byte FTQ1 header and derive its exact serialized byte length in out->blob_bytes.
  * If max_blob_bytes > 0, rejects headers whose total size exceeds max_blob_bytes. */
@@ -519,8 +560,9 @@ static inline bool advance_section_u64(uint64_t &off, uint64_t len, uint64_t lim
 
 static inline ftq_status parse_blob_header_bounded(const uint8_t hdr64[64], uint64_t max_blob_bytes,
                                                    ftq_blob_layout *out) {
-    uint64_t limit = (max_blob_bytes == 0u) ? UINT64_MAX : max_blob_bytes;
-    if (!hdr64 || !out || limit < 64u) return FTQ_ERROR_CORRUPT;
+    if (!hdr64 || !out) return FTQ_ERROR_INVALID_ARG;
+    if (max_blob_bytes < FTQ1_WIRE_HEADER_SIZE) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    const uint64_t limit = max_blob_bytes;
     if (load_le32(hdr64 + 0) != FTQ_MAGIC_U32) return FTQ_ERROR_CORRUPT;
     if (load_le32(hdr64 + 4) != FTQ_FORMAT_VERSION) return FTQ_ERROR_ABI_MISMATCH;
 
@@ -530,6 +572,10 @@ static inline ftq_status parse_blob_header_bounded(const uint8_t hdr64[64], uint
 
     std::memset(out, 0, sizeof(*out));
     deserialize_format_le(hdr64 + 8, out->fmt);
+    if (out->fmt.struct_size != FTQ1_WIRE_FORMAT_SIZE ||
+        out->fmt.abi_version != FTQ1_WIRE_FORMAT_ABI_VERSION) {
+        return FTQ_ERROR_ABI_MISMATCH;
+    }
     ftq_status st = ftq_format_validate(&out->fmt);
     if (st != FTQ_OK) return st;
     if (((out->fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0u) != (has_lut != 0u)) return FTQ_ERROR_CORRUPT;
@@ -674,6 +720,78 @@ static inline void run_parallel_for(const ftq_exec *exec, ftq_task_fn fn, void *
         fn(ctx, 0u, n_items, 0u);
     }
 }
+
+static inline ftq_status resolve_cpu_buf(const ftq_buf &b, uint64_t min_bytes, void **out_ptr) {
+    if (!out_ptr) return FTQ_ERROR_INVALID_ARG;
+    *out_ptr = nullptr;
+    if (b.handle == 0u) {
+        if (b.offset != 0u || b.size != 0u) return FTQ_ERROR_INVALID_ARG;
+        return FTQ_OK;
+    }
+    if (b.size == 0u) return FTQ_ERROR_INVALID_ARG;
+    if (b.size != FTQ_BUF_UNSIZED && b.size < min_bytes) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    uintptr_t base = (uintptr_t)b.handle;
+    if (b.offset > (uint64_t)(UINTPTR_MAX - base)) return FTQ_ERROR_INVALID_ARG;
+    *out_ptr = reinterpret_cast<void *>(base + (uintptr_t)b.offset);
+    return FTQ_OK;
+}
+
+static inline ftq_status resolve_cpu_buf_const(const ftq_buf &b, uint64_t min_bytes, const void **out_ptr) {
+    void *p = nullptr;
+    ftq_status st = resolve_cpu_buf(b, min_bytes, &p);
+    if (st == FTQ_OK && out_ptr) *out_ptr = p;
+    return st;
+}
+
+static inline ftq_status exec_from_cmd(const ftq_cmd *cmd, ftq_exec *out) {
+    if (!out) return FTQ_ERROR_INVALID_ARG;
+    std::memset(out, 0, sizeof(*out));
+    out->n_workers = 1u;
+    if (!cmd) return FTQ_OK;
+    ftq_status st = validate_ext_struct(cmd, cmd->struct_size, (uint32_t)sizeof(ftq_cmd), 4096u);
+    if (st != FTQ_OK) return st;
+    if (cmd->backend != 0u && cmd->backend != FTQ_BACKEND_CPU) return FTQ_ERROR_INVALID_ARG;
+    if (cmd->stream != 0u || cmd->encoder != 0u) return FTQ_ERROR_INVALID_ARG;
+    if (cmd->flags != 0u) return FTQ_ERROR_UNSUPPORTED;
+    void *ws_ptr = nullptr;
+    st = resolve_cpu_buf(cmd->scratch, 0u, &ws_ptr);
+    if (st != FTQ_OK) return st;
+    out->ws = ws_ptr;
+    if (ws_ptr != nullptr) {
+        out->ws_bytes = (cmd->scratch.size == FTQ_BUF_UNSIZED || cmd->scratch.size > (uint64_t)SIZE_MAX)
+            ? (size_t)SIZE_MAX
+            : (size_t)cmd->scratch.size;
+    }
+    out->pfor = cmd->pfor;
+    out->pfor_ctx = cmd->pfor_ctx;
+    out->n_workers = (cmd->n_workers == 0u) ? 1u : cmd->n_workers;
+    return FTQ_OK;
+}
+
+struct CpuWeightData {
+    ftq_tensor      tensor;
+    PairLutF32      lut;
+    uint32_t        padded_rows;
+    uint32_t        padded_cols;
+    uint32_t        caps;
+    uint8_t        *owned_blob; /* non-NULL only when FTQ_BIND_COPY was used */
+    uint64_t        owned_blob_bytes;
+};
+
+/* Pre-validated internal CPU execution entrypoints (skip O(rows) scale rescan). */
+ftq_status cpu_linear_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
+                           const ftq_tensor *w_gate, const PairLutF32 *w_gate_lut,
+                           const ftq_linear_op *op, const ftq_cmd *cmd,
+                           bool validate_tensors);
+ftq_status cpu_get_rows_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
+                             const ftq_get_rows_op *op, const ftq_cmd *cmd,
+                             bool validate_tensor);
+ftq_status cpu_decode_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
+                           const ftq_decode_op *op, const ftq_cmd *cmd,
+                           bool validate_tensor);
+ftq_status cpu_fwht128_impl(const ftq_fwht128_op *op);
+ftq_status cpu_quantize_act_impl(const ftq_quantize_act_op *op);
+ftq_status cpu_op_check_impl(const ftq_op_check_arg *arg, ftq_op_requirements *out_req);
 
 } // namespace ftq_internal
 

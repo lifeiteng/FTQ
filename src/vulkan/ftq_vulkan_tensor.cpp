@@ -265,70 +265,100 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
 
 } // namespace
 
-extern "C" {
+namespace ftq_vulkan_internal {
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_tensor_create(ftq_vulkan_ctx *ctx, const ftq_tensor *host_tensor,
-                                                   ftq_vulkan_tensor **out_tensor) {
-    if (!ctx || !host_tensor || !out_tensor) return FTQ_ERROR_INVALID_ARG;
-    *out_tensor = nullptr;
-    FTQ_VK_RETURN_IF_ERR(ftq_tensor_validate(host_tensor));
+ftq_status vulkan_tensor_bind_impl(void *ctx_impl, const ftq_weight_bind_desc *desc,
+                                   void **out_weight, ftq_weight_info *out_info) {
+    if (out_weight) *out_weight = nullptr;
+    ftq_vulkan_ctx *ctx = static_cast<ftq_vulkan_ctx *>(ctx_impl);
+    if (!ctx || !desc || !out_weight || !out_info) return FTQ_ERROR_INVALID_ARG;
+    FTQ_VK_RETURN_IF_ERR(ftq_internal::validate_ext_struct(
+        desc, desc->struct_size, static_cast<uint32_t>(sizeof(ftq_weight_bind_desc)), 4096u));
 
-    uint64_t blob_bytes = 0u;
-    FTQ_VK_RETURN_IF_ERR(ftq_blob_size(host_tensor, &blob_bytes));
-    if (blob_bytes > ctx->info.max_storage_buffer_range) return FTQ_ERROR_BAD_SHAPE;
-    if (blob_bytes > uint64_t(SIZE_MAX)) return FTQ_ERROR_OUT_OF_MEMORY;
-
-    std::unique_ptr<uint8_t[]> blob(new (std::nothrow) uint8_t[static_cast<size_t>(blob_bytes)]);
-    if (!blob) return FTQ_ERROR_OUT_OF_MEMORY;
-    uint64_t written = 0u;
-    FTQ_VK_RETURN_IF_ERR(ftq_blob_write(host_tensor, blob.get(), blob_bytes, &written));
-    ftq_blob_layout layout{};
-    FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(blob.get(), written, &layout));
-
-    ftq_vulkan_tensor *t = new (std::nothrow) ftq_vulkan_tensor();
-    if (!t) return FTQ_ERROR_OUT_OF_MEMORY;
-    t->deferred_blob_node = new (std::nothrow) DeferredBufferNode();
-    if (!t->deferred_blob_node) {
-        delete t;
-        return FTQ_ERROR_OUT_OF_MEMORY;
+    constexpr uint32_t kAllowedFlags =
+        FTQ_BIND_VERIFY_CRC | FTQ_BIND_COPY | FTQ_BIND_FROM_SECTIONS | FTQ_BIND_FROM_HOST_TENSOR;
+    if ((desc->flags & ~kAllowedFlags) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((desc->flags & FTQ_BIND_FROM_SECTIONS) != 0u &&
+        (desc->flags & FTQ_BIND_FROM_HOST_TENSOR) != 0u) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    if ((desc->flags & FTQ_BIND_FROM_SECTIONS) != 0u) {
+        return FTQ_ERROR_UNSUPPORTED;
     }
 
-    ftq_status st = upload_to_device_buffer(
-        ctx, blob.get(), written, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, t->owned_blob);
-    if (st != FTQ_OK) {
-        delete t;
-        return st;
+    if ((desc->flags & FTQ_BIND_FROM_HOST_TENSOR) != 0u) {
+        if (!desc->host_tensor || desc->blob.handle != 0u || desc->blob.offset != 0u ||
+            desc->blob.size != 0u || desc->host_hdr64 != nullptr ||
+            desc->fmt != nullptr || desc->sections != nullptr) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+        const ftq_tensor *host_tensor = desc->host_tensor;
+        FTQ_VK_RETURN_IF_ERR(ftq_tensor_validate(host_tensor));
+
+        uint64_t blob_bytes = 0u;
+        FTQ_VK_RETURN_IF_ERR(ftq_blob_size(host_tensor, &blob_bytes));
+        if (blob_bytes > ctx->info.max_storage_buffer_range) return FTQ_ERROR_BAD_SHAPE;
+        if (blob_bytes > uint64_t(SIZE_MAX)) return FTQ_ERROR_OUT_OF_MEMORY;
+
+        std::unique_ptr<uint8_t[]> blob(new (std::nothrow) uint8_t[static_cast<size_t>(blob_bytes)]);
+        if (!blob) return FTQ_ERROR_OUT_OF_MEMORY;
+        uint64_t written = 0u;
+        FTQ_VK_RETURN_IF_ERR(ftq_blob_write(host_tensor, blob.get(), blob_bytes, &written));
+        ftq_blob_layout layout{};
+        FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(blob.get(), written, &layout));
+
+        ftq_vulkan_tensor *t = new (std::nothrow) ftq_vulkan_tensor();
+        if (!t) return FTQ_ERROR_OUT_OF_MEMORY;
+        t->generation = desc->generation;
+        t->deferred_blob_node = new (std::nothrow) DeferredBufferNode();
+        if (!t->deferred_blob_node) {
+            delete t;
+            return FTQ_ERROR_OUT_OF_MEMORY;
+        }
+
+        ftq_status st = upload_to_device_buffer(
+            ctx, blob.get(), written, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, t->owned_blob);
+        if (st != FTQ_OK) {
+            delete t;
+            return st;
+        }
+
+        const void *custom_lut = (host_tensor->fmt.flags & FTQ_FLAG_CUSTOM_LUT) ? host_tensor->lut : nullptr;
+        st = populate_tensor_metadata(
+            ctx, t, layout,
+            ftq_vulkan_buffer_make(t->owned_blob.buffer, 0u, t->owned_blob.size),
+            custom_lut, host_tensor->row_meta);
+        if (st != FTQ_OK) {
+            delete t;
+            return st;
+        }
+        fill_weight_info_vulkan(t, out_info);
+        *out_weight = t;
+        return FTQ_OK;
     }
 
-    const void *custom_lut = (host_tensor->fmt.flags & FTQ_FLAG_CUSTOM_LUT) ? host_tensor->lut : nullptr;
-    st = populate_tensor_metadata(
-        ctx, t, layout,
-        ftq_vulkan_buffer_make(t->owned_blob.buffer, 0u, t->owned_blob.size),
-        custom_lut, host_tensor->row_meta);
-    if (st != FTQ_OK) {
-        delete t;
-        return st;
+    // Device-resident blob binding
+    if (desc->host_tensor != nullptr || desc->fmt != nullptr || desc->sections != nullptr) {
+        return FTQ_ERROR_INVALID_ARG;
     }
-    *out_tensor = t;
-    return FTQ_OK;
-}
+    if ((desc->flags & (FTQ_BIND_VERIFY_CRC | FTQ_BIND_COPY)) != 0u) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+    if (desc->blob.handle == 0u || !desc->host_hdr64) return FTQ_ERROR_INVALID_ARG;
+    if (desc->blob.size == 0u) return FTQ_ERROR_INVALID_ARG;
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_tensor_from_blob_buffer(ftq_vulkan_ctx *ctx, const uint8_t hdr64[64],
-                                                             ftq_vulkan_buffer blob_buf,
-                                                             ftq_vulkan_tensor **out_tensor) {
-    if (!ctx || !hdr64 || !out_tensor) return FTQ_ERROR_INVALID_ARG;
-    *out_tensor = nullptr;
-    if (blob_buf.buffer == VK_NULL_HANDLE) return FTQ_ERROR_INVALID_ARG;
+    ftq_vulkan_buffer blob_buf = vk_buf_from_ftq_buf(desc->blob);
     if ((blob_buf.offset & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
 
     ftq_blob_layout layout{};
-    FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(hdr64, blob_buf.size, &layout));
+    FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(desc->host_hdr64, blob_buf.size, &layout));
 
     SsboBinding dummy_check{};
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, blob_buf, layout.blob_bytes, 8u, &dummy_check));
 
     ftq_vulkan_tensor *t = new (std::nothrow) ftq_vulkan_tensor();
     if (!t) return FTQ_ERROR_OUT_OF_MEMORY;
+    t->generation = desc->generation;
     t->deferred_blob_node = new (std::nothrow) DeferredBufferNode();
     if (!t->deferred_blob_node) {
         delete t;
@@ -341,18 +371,40 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_tensor_from_blob_buffer(ftq_vulkan_ctx *ctx
         delete t;
         return st;
     }
-    *out_tensor = t;
+    fill_weight_info_vulkan(t, out_info);
+    *out_weight = t;
     return FTQ_OK;
 }
 
-FTQ_VULKAN_API void ftq_vulkan_tensor_destroy(ftq_vulkan_tensor *tensor) {
+void vulkan_tensor_destroy_impl(void *ctx_impl, void *weight_impl) {
+    (void)ctx_impl;
+    ftq_vulkan_tensor *tensor = static_cast<ftq_vulkan_tensor *>(weight_impl);
     if (!tensor) return;
     release_or_defer_buffer(tensor->owner, tensor->owned_blob, tensor->deferred_blob_node);
     delete tensor;
 }
 
-FTQ_VULKAN_API int ftq_vulkan_tensor_is_w8a8_eligible(const ftq_vulkan_tensor *w) {
-    return (w && w->w8a8_eligible) ? 1 : 0;
+void fill_weight_info_vulkan(const ftq_vulkan_tensor *w, ftq_weight_info *out_info) {
+    ftq_weight_info_init(out_info);
+    if (!w) return;
+    out_info->backend = FTQ_BACKEND_VULKAN;
+    out_info->padded_rows = w->pr;
+    out_info->padded_cols = w->pc;
+    uint32_t caps = 0u;
+    if (w->w8a8_eligible) caps |= FTQ_WEIGHT_CAP_W8A8_ELIGIBLE;
+    if (w->fp16_mma_safe) caps |= FTQ_WEIGHT_CAP_FP16_SAFE;
+    if (w->is_row_tile)   caps |= FTQ_WEIGHT_CAP_ROW_TILE;
+    out_info->caps = caps;
+    out_info->generation = w->generation;
+    out_info->fmt = w->fmt;
+    if (w->has_rot_in && w->signs_in_bytes > 0u) {
+        out_info->signs_in = ftq_buf_vk(
+            w->blob_buf.buffer, w->blob_buf.offset + w->signs_in_rel_off, w->signs_in_bytes);
+    }
+    if (w->has_rot_out && w->signs_out_bytes > 0u) {
+        out_info->signs_out = ftq_buf_vk(
+            w->blob_buf.buffer, w->blob_buf.offset + w->signs_out_rel_off, w->signs_out_bytes);
+    }
 }
 
-} // extern "C"
+} // namespace ftq_vulkan_internal

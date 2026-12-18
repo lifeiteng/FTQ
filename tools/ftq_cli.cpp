@@ -58,9 +58,30 @@ int main(int argc, char **argv) {
             auto enc = ftq::encode_f32(W.data(), R, C, q3, enable_rot ? FTQ_FLAG_ROT_BOTH_128 : 0u, FTQ_QUALITY_BALANCED, &pool);
             auto t1 = std::chrono::steady_clock::now();
             auto tv = enc.view();
-            ftq::check(ftq_decode_f32(&tv, 0, 0, Wrec.data(), (ptrdiff_t)C * (ptrdiff_t)sizeof(float), 0, nullptr));
+            auto ctx = ftq::Context::create_cpu(4u);
+            ftq_weight_bind_desc bdesc{};
+            ftq_weight_bind_desc_init(&bdesc);
+            bdesc.flags = FTQ_BIND_FROM_HOST_TENSOR;
+            bdesc.host_tensor = &tv;
+            auto w = ftq::Weight::bind(ctx.raw(), bdesc);
+
+            ftq_decode_op dop{};
+            ftq_decode_op_init(&dop);
+            dop.dst_dtype = FTQ_DTYPE_F32;
+            dop.domain = FTQ_DOMAIN_LOGICAL;
+            dop.dst = ftq_buf_ptr(Wrec.data(), uint64_t(Wrec.size()) * sizeof(float));
+            dop.dst_row_stride_bytes = uint64_t(C) * sizeof(float);
+            ftq::check(ftq_decode(ctx.raw(), nullptr, w.raw(), &dop));
             auto t2 = std::chrono::steady_clock::now();
-            ftq::check(ftq_gemv_f32(&tv, x.data(), y.data(), nullptr));
+
+            ftq_linear_op lop{};
+            ftq_linear_op_init(&lop);
+            lop.batch = 1u;
+            lop.x_dtype = FTQ_DTYPE_F32;
+            lop.y_dtype = FTQ_DTYPE_F32;
+            lop.x = ftq_buf_ptr(x.data(), uint64_t(x.size()) * sizeof(float));
+            lop.y = ftq_buf_ptr(y.data(), uint64_t(y.size()) * sizeof(float));
+            ftq::check(ftq_linear(ctx.raw(), nullptr, w.raw(), &lop));
             auto t3 = std::chrono::steady_clock::now();
 
             double sig = 0, err = 0;

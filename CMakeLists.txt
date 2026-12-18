@@ -2,7 +2,9 @@
 # Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 cmake_minimum_required(VERSION 3.22)
-project(ftq VERSION 1.0.0 LANGUAGES C CXX)
+project(ftq VERSION 3.0.0 LANGUAGES C CXX)
+set(FTQ_SOVERSION 3)
+set(FTQ_BUILD_ID_U64 "0x4654513033303030ull")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(FTQCompilerCache)
 
@@ -77,12 +79,21 @@ set(FTQ_CORE_SOURCES
     src/core/ftq_decode.cpp
     src/core/ftq_encode.cpp
     src/core/ftq_pool.cpp
+    src/core/ftq_dispatch.cpp
+    src/core/ftq_cpu_backend.cpp
 )
 
 add_library(ftq_core OBJECT ${FTQ_CORE_SOURCES})
-target_include_directories(ftq_core PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+target_include_directories(ftq_core
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/internal
+)
+target_compile_definitions(ftq_core PRIVATE
+    FTQ_BUILD_ID_U64=${FTQ_BUILD_ID_U64}
+    FTQ_VERSION_STRING="${PROJECT_VERSION}"
 )
 ftq_apply_flags(ftq_core)
 
@@ -149,8 +160,12 @@ if(FTQ_BUILD_SHARED)
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     )
-    target_compile_definitions(ftq PRIVATE FTQ_BUILDING_DLL INTERFACE $<$<BOOL:${WIN32}>:FTQ_USING_DLL>)
-    set_target_properties(ftq PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION 1)
+    target_compile_definitions(ftq PRIVATE
+        FTQ_BUILDING_DLL
+        FTQ_BUILD_ID_U64=${FTQ_BUILD_ID_U64}
+        FTQ_VERSION_STRING="${PROJECT_VERSION}"
+        INTERFACE $<$<BOOL:${WIN32}>:FTQ_USING_DLL>)
+    set_target_properties(ftq PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${FTQ_SOVERSION})
     target_link_libraries(ftq PRIVATE Threads::Threads)
     if(UNIX AND NOT APPLE)
         target_link_libraries(ftq PRIVATE m)
@@ -181,237 +196,11 @@ else()
     message(FATAL_ERROR "At least one of FTQ_BUILD_SHARED or FTQ_BUILD_STATIC must be ON")
 endif()
 
-# Optional Apple Metal Backend
-set(FTQ_METAL_SOURCES
-    src/metal/ftq_metal_shaders_core.mm
-    src/metal/ftq_metal_shaders_gemm.mm
-    src/metal/ftq_metal_context.mm
-    src/metal/ftq_metal_gemm.mm
-    src/metal/ftq_metal_decode.mm
-    src/metal/ftq_metal_moe_table.mm
-    src/metal/ftq_metal_moe_gemm.mm
-    src/metal/ftq_metal_epilogue.mm
-)
-if(FTQ_ENABLE_METAL AND APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/ftq_metal_context.mm")
-    enable_language(OBJCXX)
-    add_library(ftq_metal SHARED ${FTQ_METAL_SOURCES})
-    set_target_properties(ftq_metal PROPERTIES
-        VERSION ${PROJECT_VERSION}
-        SOVERSION 1
-        INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH}"
-    )
-    target_include_directories(ftq_metal PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-    )
-    target_include_directories(ftq_metal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
-    target_compile_options(ftq_metal PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-    if(FTQ_VERIFY_I8_OVERFLOW)
-        target_compile_definitions(ftq_metal PRIVATE FTQ_VERIFY_I8_OVERFLOW=1)
-    endif()
-    target_link_libraries(ftq_metal PRIVATE ${FTQ_GPU_LINK_TARGET} "-framework Foundation" "-framework Metal")
-endif()
-
-# Optional NVIDIA CUDA Backend
-set(FTQ_CUDA_SOURCES
-    src/cuda/ftq_cuda_context.cu
-    src/cuda/ftq_cuda_fwht.cu
-    src/cuda/ftq_cuda_gemm.cu
-    src/cuda/ftq_cuda_gemm_i8.cu
-    src/cuda/ftq_cuda_gemm_fused.cu
-    src/cuda/ftq_cuda_decode.cu
-    src/cuda/ftq_cuda_moe_table.cu
-    src/cuda/ftq_cuda_moe_gemm.cu
-    src/cuda/ftq_cuda_moe_grouped.cu
-    src/cuda/ftq_cuda_moe_prefill_fast.cu
-)
-if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_context.cu")
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES "80;86;89;120")
-    endif()
-    enable_language(CUDA)
-    add_library(ftq_cuda SHARED ${FTQ_CUDA_SOURCES})
-    set_target_properties(ftq_cuda PROPERTIES
-        VERSION 2.1.0
-        SOVERSION 2
-        CUDA_VISIBILITY_PRESET hidden
-        CXX_VISIBILITY_PRESET hidden
-        VISIBILITY_INLINES_HIDDEN ON
-        INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH}"
-    )
-    target_include_directories(ftq_cuda PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-    )
-    target_include_directories(ftq_cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
-    target_compile_definitions(ftq_cuda PRIVATE FTQ_BUILDING_CUDA_DLL INTERFACE $<$<BOOL:${WIN32}>:FTQ_USING_CUDA_DLL>)
-    if(FTQ_VERIFY_I8_OVERFLOW)
-        target_compile_definitions(ftq_cuda PRIVATE FTQ_VERIFY_I8_OVERFLOW=1)
-    endif()
-    target_compile_options(ftq_cuda PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:-O3>
-        $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${FTQ_CUDA_LINEINFO}>>:-lineinfo>
-    )
-    target_link_libraries(ftq_cuda PRIVATE ${FTQ_GPU_LINK_TARGET})
-endif()
-
-# Optional WebGPU Backend
-if(FTQ_ENABLE_WEBGPU AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/webgpu/ftq_webgpu_context.cpp")
-    if(NOT FTQ_WEBGPU_PROVIDER STREQUAL "wgpu-native")
-        message(FATAL_ERROR "Unsupported FTQ_WEBGPU_PROVIDER='${FTQ_WEBGPU_PROVIDER}' (expected 'wgpu-native')")
-    endif()
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-
-    set(_ftq_webgpu_hints)
-    if(FTQ_WEBGPU_ROOT)
-        list(APPEND _ftq_webgpu_hints "${FTQ_WEBGPU_ROOT}")
-    endif()
-    if(DEFINED ENV{FTQ_WEBGPU_ROOT} AND NOT "$ENV{FTQ_WEBGPU_ROOT}" STREQUAL "")
-        list(APPEND _ftq_webgpu_hints "$ENV{FTQ_WEBGPU_ROOT}")
-    endif()
-    if(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
-        list(APPEND _ftq_webgpu_hints
-            "$ENV{HOME}/.local/wgpu-native/v29.0.1.1"
-            "$ENV{HOME}/.local/wgpu-native")
-    endif()
-
-    find_path(FTQ_WEBGPU_INCLUDE_DIR
-        NAMES webgpu/webgpu.h
-        HINTS ${_ftq_webgpu_hints}
-        PATH_SUFFIXES include
-    )
-    find_library(FTQ_WEBGPU_LIBRARY
-        NAMES wgpu_native
-        HINTS ${_ftq_webgpu_hints}
-        PATH_SUFFIXES lib lib64
-    )
-    if(NOT FTQ_WEBGPU_INCLUDE_DIR OR NOT FTQ_WEBGPU_LIBRARY)
-        message(FATAL_ERROR "FTQ_ENABLE_WEBGPU=ON but wgpu-native was not found. Set -DFTQ_WEBGPU_ROOT=<sdk-dir>.")
-    endif()
-    get_filename_component(FTQ_WEBGPU_LIB_DIR "${FTQ_WEBGPU_LIBRARY}" DIRECTORY)
-
-    set(FTQ_WGSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/webgpu/shaders")
-    set(FTQ_WGSL_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/webgpu_generated")
-    set(FTQ_WGSL_HEADER "${FTQ_WGSL_GEN_DIR}/ftq_wgsl_shaders.hpp")
-    file(GLOB FTQ_WGSL_FILES CONFIGURE_DEPENDS "${FTQ_WGSL_DIR}/*.wgsl")
-    add_custom_command(
-        OUTPUT "${FTQ_WGSL_HEADER}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${FTQ_WGSL_GEN_DIR}"
-        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/src/webgpu/embed_wgsl.py"
-            --input_dir "${FTQ_WGSL_DIR}"
-            --output_file "${FTQ_WGSL_HEADER}"
-        DEPENDS ${FTQ_WGSL_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/src/webgpu/embed_wgsl.py"
-        COMMENT "Embedding FTQ WGSL shaders into ftq_wgsl_shaders.hpp"
-        VERBATIM
-    )
-    add_custom_target(ftq_webgpu_shaders DEPENDS "${FTQ_WGSL_HEADER}")
-
-    set(FTQ_WEBGPU_SOURCES
-        src/webgpu/ftq_webgpu_provider_wgpu.cpp
-        src/webgpu/ftq_webgpu_context.cpp
-        src/webgpu/ftq_webgpu_decode.cpp
-        src/webgpu/ftq_webgpu_gemm.cpp
-        src/webgpu/ftq_webgpu_epilogue.cpp
-        "${FTQ_WGSL_HEADER}"
-    )
-    add_library(ftq_webgpu SHARED ${FTQ_WEBGPU_SOURCES})
-    add_dependencies(ftq_webgpu ftq_webgpu_shaders)
-    set_target_properties(ftq_webgpu PROPERTIES
-        VERSION ${PROJECT_VERSION}
-        SOVERSION 1
-        CXX_VISIBILITY_PRESET hidden
-        VISIBILITY_INLINES_HIDDEN ON
-        BUILD_RPATH "${FTQ_WEBGPU_LIB_DIR}"
-        INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH};${FTQ_WEBGPU_LIB_DIR}"
-    )
-    ftq_apply_warn_flags(ftq_webgpu)
-    target_include_directories(ftq_webgpu
-        PUBLIC
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-            "${FTQ_WEBGPU_INCLUDE_DIR}"
-        PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/core
-            "${FTQ_WGSL_GEN_DIR}"
-    )
-    target_compile_definitions(ftq_webgpu
-        PRIVATE FTQ_BUILDING_WEBGPU_DLL
-        INTERFACE $<$<BOOL:${WIN32}>:FTQ_USING_WEBGPU_DLL>
-    )
-    target_link_libraries(ftq_webgpu PRIVATE ${FTQ_GPU_LINK_TARGET} Threads::Threads "${FTQ_WEBGPU_LIBRARY}")
-    if(APPLE)
-        target_link_libraries(ftq_webgpu PRIVATE "-framework Foundation" "-framework Metal" "-framework QuartzCore")
-    endif()
-endif()
-
-# Optional Cross-Platform Vulkan Backend
-set(FTQ_VULKAN_SOURCES
-    src/vulkan/ftq_vulkan_context.cpp
-    src/vulkan/ftq_vulkan_encoder.cpp
-    src/vulkan/ftq_vulkan_tensor.cpp
-    src/vulkan/ftq_vulkan_fwht.cpp
-    src/vulkan/ftq_vulkan_decode.cpp
-    src/vulkan/ftq_vulkan_gemm.cpp
-    src/vulkan/ftq_vulkan_moe.cpp
-)
-set(FTQ_VULKAN_SHADERS
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/fwht128.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/fwht128_f16.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/fwht128_cols.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/fwht128_cols_f16.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/decode_f32.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/decode_f16.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/precompute_i8_row_params.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/decode_i8.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/check_i8_overflow.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/get_rows.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/copy_pad_2d.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/copy_pad_2d_f16.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/gemv.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/gemv_f16.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/gemm_tiled.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/epilogue.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/moe_route_map.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/moe_fwht_pre.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/moe_fwht_post.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/moe_gemv.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/moe_gemm.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/moe_weighted_reduce.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/moe_check_shared_signs.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/moe_zero_missing.comp
-)
-if(FTQ_ENABLE_VULKAN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/ftq_vulkan_context.cpp")
-    find_package(Vulkan REQUIRED)
-    include(FTQVulkanShaders)
-    ftq_vulkan_compile_shaders(
-        FTQ_VULKAN_SPV_CPP
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/common"
-        ${FTQ_VULKAN_SHADERS}
-    )
-    add_library(ftq_vulkan SHARED ${FTQ_VULKAN_SOURCES} ${FTQ_VULKAN_SPV_CPP})
-    set_target_properties(ftq_vulkan PROPERTIES
-        VERSION ${PROJECT_VERSION}
-        SOVERSION 1
-        CXX_VISIBILITY_PRESET hidden
-        VISIBILITY_INLINES_HIDDEN ON
-        INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH}"
-    )
-    target_include_directories(ftq_vulkan PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-    )
-    target_include_directories(ftq_vulkan PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan
-        ${CMAKE_CURRENT_BINARY_DIR}/vulkan_spv
-    )
-    target_compile_definitions(ftq_vulkan PRIVATE FTQ_BUILDING_VULKAN_DLL
-        INTERFACE $<$<BOOL:${WIN32}>:FTQ_USING_VULKAN_DLL>)
-    ftq_apply_flags(ftq_vulkan)
-    target_link_libraries(ftq_vulkan PRIVATE ${FTQ_GPU_LINK_TARGET} Vulkan::Vulkan)
-endif()
+# Backend modular builds
+include(cmake/backends/metal.cmake)
+include(cmake/backends/cuda.cmake)
+include(cmake/backends/webgpu.cmake)
+include(cmake/backends/vulkan.cmake)
 
 if(FTQ_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_cli.cpp")
     add_executable(ftq-cli tools/ftq_cli.cpp)
@@ -508,12 +297,17 @@ if(FTQ_BUILD_TESTS)
 
     ftq_add_test_suite_obj(ftq_test_cpu_codec_obj tests/cpu/test_cpu_codec.cpp)
     ftq_add_test_suite_obj(ftq_test_cpu_security_obj tests/cpu/test_cpu_security_ldlq.cpp)
+    ftq_add_test_suite_obj(ftq_test_cpu_v1_wire_obj tests/cpu/test_v1_wire_compat.cpp)
+    target_include_directories(ftq_test_cpu_v1_wire_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal)
+    target_compile_definitions(ftq_test_cpu_v1_wire_obj PRIVATE FTQ_BUILD_ID_U64=${FTQ_BUILD_ID_U64})
     ftq_add_ctest_suite(test_ftq_cpu_codec ftq_test_cpu_codec ftq_test_cpu_codec_obj)
     ftq_add_ctest_suite(test_ftq_cpu_security ftq_test_cpu_security_ldlq ftq_test_cpu_security_obj)
+    ftq_add_ctest_suite(test_ftq_cpu_v1_wire ftq_test_cpu_v1_wire ftq_test_cpu_v1_wire_obj)
 
     set(FTQ_TEST_OBJECTS
         $<TARGET_OBJECTS:ftq_test_cpu_codec_obj>
         $<TARGET_OBJECTS:ftq_test_cpu_security_obj>
+        $<TARGET_OBJECTS:ftq_test_cpu_v1_wire_obj>
     )
 
     add_executable(test_ftq tests/test_ftq.cpp)
@@ -602,6 +396,7 @@ if(FTQ_BUILD_TESTS)
 
     set_tests_properties(test_ftq_cpu_codec PROPERTIES LABELS "cpu;smoke;full")
     set_tests_properties(test_ftq_cpu_security PROPERTIES LABELS "cpu;full")
+    set_tests_properties(test_ftq_cpu_v1_wire PROPERTIES LABELS "cpu;smoke;full")
 
     if(TARGET ftq_cuda)
         set_tests_properties(test_ftq_cuda_core PROPERTIES
@@ -648,7 +443,7 @@ if(FTQ_BUILD_TESTS)
         )
     endif()
 
-    add_custom_target(ftq_smoke DEPENDS test_ftq_cpu_codec)
+    add_custom_target(ftq_smoke DEPENDS test_ftq_cpu_codec test_ftq_cpu_v1_wire)
     if(TARGET test_ftq_cuda_core)
         add_dependencies(ftq_smoke test_ftq_cuda_core)
     endif()

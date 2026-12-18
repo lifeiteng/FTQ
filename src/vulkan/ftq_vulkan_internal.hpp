@@ -6,6 +6,7 @@
 
 #include "ftq/ftq_vulkan.h"
 #include "../core/ftq_internal.hpp"
+#include "../internal/ftq_backend_vtable.h"
 
 #include <vulkan/vulkan.h>
 
@@ -24,6 +25,28 @@
 #if !defined(_WIN32) && !defined(__CYGWIN__)
 #  pragma GCC visibility push(hidden)
 #endif
+
+struct ftq_vulkan_ctx;
+struct ftq_vulkan_tensor;
+struct ftq_vulkan_moe_table;
+
+struct ftq_vulkan_buffer {
+    VkBuffer     buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize size   = 0;
+};
+
+inline ftq_vulkan_buffer ftq_vulkan_buffer_null() noexcept {
+    return ftq_vulkan_buffer{VK_NULL_HANDLE, 0, 0};
+}
+
+inline ftq_vulkan_buffer ftq_vulkan_buffer_make(VkBuffer buf, VkDeviceSize offset, VkDeviceSize size) noexcept {
+    return ftq_vulkan_buffer{buf, offset, size};
+}
+
+inline ftq_vulkan_buffer vk_buf_from_ftq_buf(const ftq_buf &b) noexcept {
+    return ftq_vulkan_buffer{(VkBuffer)(uintptr_t)b.handle, (VkDeviceSize)b.offset, (VkDeviceSize)b.size};
+}
 
 namespace ftq_vulkan_internal {
 
@@ -189,7 +212,7 @@ struct PendingSyncSubmission {
     VkCommandBuffer        cmd   = VK_NULL_HANDLE;
     VulkanBuffer           held_buffers[kMaxHeldBuffers];
     uint32_t               n_held_buffers = 0u;
-    ftq_vulkan_encoder    *held_encoder   = nullptr;
+    ftq_vk_encoder        *held_encoder   = nullptr;
     PendingSyncSubmission *next           = nullptr;
 };
 
@@ -278,7 +301,7 @@ ftq_status validate_2d_buffer_span(const ftq_vulkan_ctx *ctx, ftq_vulkan_buffer 
 ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_kind,
                         const uint32_t *spec_vals, uint32_t n_spec, PipelineBundle *out_bundle);
 
-using SyncEncodeFn = ftq_status (*)(ftq_vulkan_encoder *enc, void *user);
+using SyncEncodeFn = ftq_status (*)(ftq_vk_encoder *enc, void *user);
 ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user,
                            VulkanBuffer *const *pinned_bufs = nullptr, size_t n_pinned = 0u);
 
@@ -381,6 +404,7 @@ struct ftq_vulkan_ctx {
 
 struct ftq_vulkan_tensor {
     ftq_vulkan_ctx *owner = nullptr;
+    uint64_t        generation = 0;
     ftq_format      fmt{};
     uint32_t        pr = 0;
     uint32_t        pc = 0;
@@ -430,9 +454,7 @@ struct ftq_vulkan_tensor {
     bool     fp16_mma_safe             = false;
 };
 
-struct ftq_vulkan_moe_table {
-    ftq_vulkan_ctx   *owner      = nullptr;
-    uint32_t          n_slots    = 0;
+struct ftq_vulkan_moe_part {
     uint32_t          rows       = 0;
     uint32_t          cols       = 0;
     uint32_t          pr_max     = 0;
@@ -442,21 +464,34 @@ struct ftq_vulkan_moe_table {
     ftq_vulkan_internal::VulkanBuffer        slot_meta_buf;
     ftq_vulkan_internal::DeferredBufferNode *deferred_meta_node = nullptr;
 
-    ~ftq_vulkan_moe_table() {
+    ~ftq_vulkan_moe_part() {
         delete deferred_meta_node;
         deferred_meta_node = nullptr;
     }
     std::unique_ptr<uint8_t[]>        slot_valid;
     std::unique_ptr<uint64_t[]>       slot_blob_offsets;
     std::unique_ptr<uint64_t[]>       slot_blob_bytes;
-    bool              w8a8_eligible = false;
-    bool              shared_rot_in = false;
+    uint64_t          shared_signs_in_off   = 0;
+    uint64_t          shared_signs_in_bytes = 0;
+    uint64_t          shared_signs_out_off  = 0;
+    uint64_t          shared_signs_out_bytes = 0;
+    bool              w8a8_eligible  = false;
+    bool              shared_rot_in  = false;
     bool              shared_rot_out = false;
     bool              any_rot_in     = false;
     bool              any_rot_out    = false;
 };
 
-struct ftq_vulkan_encoder {
+struct ftq_vulkan_moe_table {
+    ftq_vulkan_ctx   *owner       = nullptr;
+    uint32_t          n_parts     = 0;
+    uint32_t          n_slots     = 0;
+    uint32_t          table_flags = 0;
+    std::atomic<uint64_t> generation{1};
+    std::vector<std::unique_ptr<ftq_vulkan_moe_part>> parts;
+};
+
+struct ftq_vk_encoder {
     ftq_vulkan_ctx   *owner     = nullptr;
     VkCommandBuffer   cmd       = VK_NULL_HANDLE;
     bool              recording = false;
@@ -478,6 +513,8 @@ struct ftq_vulkan_encoder {
 };
 
 namespace ftq_vulkan_internal {
+
+using ftq_vulkan_encoder = ftq_vk_encoder;
 
 inline bool use_sg32_vk(const ftq_vulkan_ctx *ctx) {
     return ctx && ctx->sg32_verified;
@@ -507,19 +544,19 @@ struct ResolvedVkBias {
     uint64_t          span_bytes       = 0u;
 };
 
-ftq_status validate_vk_epilogue_header(const ftq_epilogue_desc *ep, bool is_moe);
+ftq_status validate_vk_epilogue_header(const ftq_epilogue *ep, bool is_moe, bool allow_null_buf = false);
 ftq_status validate_vk_bias_spec(
     const ftq_vulkan_ctx *ctx, uint32_t kind, ftq_vulkan_buffer buf,
     uint64_t row_stride, uint64_t tok_stride,
     uint32_t out_rows, uint32_t n_tokens, uint32_t top_k, uint32_t n_expert_entries,
-    bool is_moe, ResolvedVkBias *out);
+    bool is_moe, ResolvedVkBias *out, bool allow_null_buf = false);
 ftq_status encode_vk_copy_pad_2d(
     ftq_vulkan_encoder *enc, ftq_vulkan_buffer src, uint32_t src_stride_elems,
     ftq_vulkan_buffer dst, uint32_t dst_stride_elems,
     uint32_t copy_cols, uint32_t dst_cols, uint32_t n_rows,
     bool src_is_f16, bool dst_is_f16);
 ftq_status encode_vk_epilogue_dispatch(
-    ftq_vulkan_encoder *enc, const ftq_epilogue_desc *ep,
+    ftq_vulkan_encoder *enc, const ftq_epilogue *ep,
     bool is_moe, uint32_t out_rows, uint32_t n_tokens, uint32_t top_k,
     uint32_t n_slots, uint32_t n_logical,
     ftq_vulkan_buffer y_up, uint32_t up_row_s, uint32_t up_tok_s, uint64_t up_span,
@@ -528,6 +565,115 @@ ftq_status encode_vk_epilogue_dispatch(
     ftq_vulkan_buffer ids, uint32_t ids_slot_s, uint32_t ids_tok_s, uint64_t ids_span,
     ftq_vulkan_buffer e2s, uint64_t e2s_span, ftq_vulkan_buffer slot_meta,
     ftq_vulkan_buffer y_out, uint32_t out_row_s, uint32_t out_tok_s, uint64_t out_span);
+
+// Context lifecycle (implemented in ftq_vulkan_context.cpp)
+void       vulkan_ctx_destroy(void *impl);
+
+// Encoder lifecycle & scratch helpers (internalized from ftq_vulkan_encoder.cpp)
+ftq_status vk_encoder_create_impl(ftq_vulkan_ctx *ctx, ftq_vk_encoder **out_enc);
+void       vk_encoder_destroy_impl(ftq_vk_encoder *enc);
+ftq_status vk_encoder_begin_impl(ftq_vk_encoder *enc, VkCommandBuffer cmd_buf);
+ftq_status vk_encoder_set_scratch_impl(ftq_vk_encoder *enc, ftq_vulkan_buffer scratch);
+ftq_status vk_encoder_end_impl(ftq_vk_encoder *enc);
+ftq_status vk_encoder_retire_impl(ftq_vk_encoder *enc);
+
+ftq_status encode_vk_fwht128_batch(ftq_vulkan_encoder *enc,
+                                   ftq_vulkan_buffer data,
+                                   uint32_t batch, uint32_t padded_width,
+                                   ftq_vulkan_buffer signs, int pre_sign,
+                                   bool is_f16);
+
+// Tensor / Weight vtable helpers (implemented in ftq_vulkan_tensor.cpp)
+ftq_status vulkan_tensor_bind_impl(void *ctx_impl, const ftq_weight_bind_desc *desc,
+                                   void **out_weight, ftq_weight_info *out_info);
+void       vulkan_tensor_destroy_impl(void *ctx_impl, void *weight_impl);
+void       fill_weight_info_vulkan(const ftq_vulkan_tensor *w, ftq_weight_info *out_info);
+
+// MoE table vtable helpers (implemented in ftq_vulkan_moe.cpp)
+ftq_status vulkan_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc *desc,
+                                        void **out_table, ftq_moe_table_info *out_info);
+ftq_status vulkan_moe_table_get_info_impl(const void *ctx_impl, const void *table_impl,
+                                          uint32_t part, ftq_moe_table_info *out_info);
+void       vulkan_moe_table_destroy_impl(void *ctx_impl, void *table_impl);
+
+// Shared check-and-run dispatchers (execute == false performs op_check only)
+ftq_status vulkan_linear_check_and_run(ftq_vulkan_ctx *ctx, ftq_vk_encoder *enc,
+                                       const ftq_vulkan_tensor *w,
+                                       const ftq_linear_op *op, ftq_op_requirements *out_req,
+                                       bool execute);
+ftq_status vulkan_moe_routed_check_and_run(ftq_vulkan_ctx *ctx, ftq_vk_encoder *enc,
+                                           ftq_projection proj,
+                                           const ftq_moe_routed_op *op, ftq_op_requirements *out_req,
+                                           bool execute);
+ftq_status vulkan_get_rows_check_and_run(ftq_vulkan_ctx *ctx, ftq_vk_encoder *enc,
+                                         const ftq_vulkan_tensor *w,
+                                         const ftq_get_rows_op *op, ftq_op_requirements *out_req,
+                                         bool execute);
+ftq_status vulkan_decode_check_and_run(ftq_vulkan_ctx *ctx, ftq_vk_encoder *enc,
+                                       const ftq_vulkan_tensor *w,
+                                       const ftq_decode_op *op, ftq_op_requirements *out_req,
+                                       bool execute);
+ftq_status vulkan_fwht128_check_and_run(ftq_vulkan_ctx *ctx, ftq_vk_encoder *enc,
+                                        const ftq_fwht128_op *op, ftq_op_requirements *out_req,
+                                        bool execute);
+
+// Inline helper to run a check_and_run callback against ftq_cmd (borrowed encoder or sync fallback)
+template <typename OpFn>
+inline ftq_status vulkan_run_cmd(ftq_vulkan_ctx *ctx, const ftq_cmd *cmd, OpFn &&fn) {
+    if (!ctx || !cmd || cmd->backend != FTQ_BACKEND_VULKAN) return FTQ_ERROR_INVALID_ARG;
+    if (cmd->flags != 0u || cmd->encoder != 0u) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+    if (cmd->pfor != nullptr || cmd->pfor_ctx != nullptr || cmd->n_workers != 0u) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    if (cmd->scratch.handle == 0u && (cmd->scratch.offset != 0u || cmd->scratch.size != 0u)) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    ftq_vulkan_buffer cmd_scratch = ftq_vulkan_buffer_null();
+    if (cmd->scratch.handle != 0u) {
+        if (cmd->scratch.size == 0u) return FTQ_ERROR_INVALID_ARG;
+        cmd_scratch = vk_buf_from_ftq_buf(cmd->scratch);
+        VkDeviceSize req_align = std::max<VkDeviceSize>(ctx->info.min_storage_buffer_offset_alignment, 16u);
+        if ((cmd_scratch.offset % req_align) != 0u) {
+            return FTQ_ERROR_BAD_ALIGNMENT;
+        }
+    }
+    if (cmd->stream != 0u) {
+        ftq_vk_encoder *enc = reinterpret_cast<ftq_vk_encoder *>(static_cast<uintptr_t>(cmd->stream));
+        if (!enc || enc->owner != ctx || !enc->recording) return FTQ_ERROR_INVALID_ARG;
+        const ftq_vulkan_buffer prev_scratch = enc->user_scratch;
+        const VkDeviceSize      prev_cursor  = enc->user_scratch_cursor;
+        const bool              prev_barrier = enc->user_scratch_needs_barrier;
+        if (cmd->scratch.handle != 0u) {
+            enc->user_scratch = cmd_scratch;
+            enc->user_scratch_cursor = 0u;
+            enc->user_scratch_needs_barrier = true;
+        }
+        ftq_status st = fn(enc);
+        if (cmd->scratch.handle != 0u) {
+            enc->user_scratch = prev_scratch;
+            enc->user_scratch_cursor = prev_cursor;
+            enc->user_scratch_needs_barrier = prev_barrier || (prev_scratch.buffer != VK_NULL_HANDLE);
+        }
+        return st;
+    }
+
+    struct SyncWrap {
+        OpFn *fn_ptr;
+        ftq_vulkan_buffer scratch;
+    } wrap{&fn, cmd_scratch};
+    return run_sync_encode(
+        ctx,
+        [](ftq_vk_encoder *sync_enc, void *u) -> ftq_status {
+            SyncWrap *w = static_cast<SyncWrap *>(u);
+            if (w->scratch.buffer != VK_NULL_HANDLE) {
+                FTQ_VK_RETURN_IF_ERR(vk_encoder_set_scratch_impl(sync_enc, w->scratch));
+            }
+            return (*w->fn_ptr)(sync_enc);
+        },
+        &wrap);
+}
 
 } // namespace ftq_vulkan_internal
 

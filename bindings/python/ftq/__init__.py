@@ -26,15 +26,164 @@ import numpy as np
 # Constants matching include/ftq/ftq.h
 # ---------------------------------------------------------------------------
 
-FTQ_ABI_VERSION = 1
+FTQ_ABI_VERSION = 2
 FTQ_FORMAT_VERSION = 1
+FTQ_VERSION_MAJOR = 3
+FTQ_VERSION_MINOR = 0
+FTQ_VERSION_PATCH = 0
+FTQ1_WIRE_HEADER_SIZE = 64
+FTQ1_WIRE_FORMAT_SIZE = 32
+FTQ1_WIRE_FORMAT_ABI_VERSION = 1
+
 FTQ_TILE_DIM = 16
+FTQ_TILE_WEIGHTS = 256
 FTQ_ROW_TILE_COLS = 128
+FTQ_TRELLIS_L = 16
+FTQ_TRELLIS_V = 2
+FTQ_FIB_HASH = 0x61C88647
 FTQ_LUT_MAX_ENTRIES = 1024
 FTQ_LUT_FIB1024 = 1024
 FTQ_LUT_FIB512 = 512
+FTQ_FWHT_BLOCK = 128
+
+FTQ_RATE_Q3_MIN = 8
+FTQ_RATE_Q3_MAX = 64
+FTQ_FINE_BITS_MAX = 6
+FTQ_MAGIC_U32 = 0x31515446
 
 FTQ_OK = 0
+FTQ_ERROR_INVALID_ARG = -1
+FTQ_ERROR_ABI_MISMATCH = -2
+FTQ_ERROR_BAD_RATE = -3
+FTQ_ERROR_BAD_SHAPE = -4
+FTQ_ERROR_BUFFER_TOO_SMALL = -5
+FTQ_ERROR_BAD_ALIGNMENT = -6
+FTQ_ERROR_CORRUPT = -7
+FTQ_ERROR_UNSUPPORTED = -8
+FTQ_ERROR_OUT_OF_MEMORY = -9
+FTQ_ERROR_BACKEND = -10
+FTQ_ERROR_IO = -11
+FTQ_ERROR_CAPTURE_UNSAFE = -12
+FTQ_ERROR_SCRATCH_TOO_SMALL = -13
+FTQ_ERROR_STALE_GENERATION = -14
+FTQ_ERROR_CLASS_MISMATCH = -15
+
+FTQ_BACKEND_CPU = 1
+FTQ_BACKEND_CUDA = 2
+FTQ_BACKEND_METAL = 3
+FTQ_BACKEND_VULKAN = 4
+FTQ_BACKEND_WEBGPU = 5
+
+FTQ_DTYPE_NONE = 0
+FTQ_DTYPE_F32 = 1
+FTQ_DTYPE_F16 = 2
+FTQ_DTYPE_I8 = 3
+FTQ_DTYPE_BLOCK_I8 = 4
+FTQ_DTYPE_I32 = 5
+FTQ_DTYPE_U32 = 6
+
+FTQ_DOMAIN_LOGICAL = 0
+FTQ_DOMAIN_STORED = 1
+
+FTQ_PREC_F32 = 0
+FTQ_PREC_ALLOW_FP16 = 1 << 0
+FTQ_PREC_ALLOW_W8A8 = 1 << 1
+FTQ_PREC_STRICT_I8 = 1 << 2
+
+FTQ_BUF_UNSIZED = 0xFFFFFFFFFFFFFFFF
+
+FTQ_CMD_DEFAULT = 0
+FTQ_CMD_MTL_CONCURRENT = 1 << 0
+FTQ_CMD_DEBUG_ASSERT_GRAPH = 1 << 1
+
+FTQ_CAP_W8A8 = 1 << 0
+FTQ_CAP_FP16_MMA = 1 << 1
+FTQ_CAP_UMA = 1 << 2
+FTQ_CAP_MOE_DYNAMIC = 1 << 3
+FTQ_CAP_MOE_GROUPED = 1 << 4
+FTQ_CAP_MOE_WEIGHTED_REDUCE = 1 << 5
+FTQ_CAP_EPILOGUE = 1 << 6
+FTQ_CAP_GRAPH_CAPTURE_SAFE = 1 << 7
+
+FTQ_CPU_SCALAR = 1 << 0
+FTQ_CPU_NEON = 1 << 1
+FTQ_CPU_AVX2 = 1 << 2
+FTQ_CPU_AVX512 = 1 << 3
+FTQ_CPU_F16C = 1 << 4
+
+FTQ_BIND_DEFAULT = 0
+FTQ_BIND_VERIFY_CRC = 1 << 0
+FTQ_BIND_COPY = 1 << 1
+FTQ_BIND_FROM_SECTIONS = 1 << 2
+FTQ_BIND_FROM_HOST_TENSOR = 1 << 3
+
+FTQ_WEIGHT_CAP_W8A8_ELIGIBLE = 1 << 0
+FTQ_WEIGHT_CAP_FP16_SAFE = 1 << 1
+FTQ_WEIGHT_CAP_ROW_TILE = 1 << 2
+
+FTQ_MOE_TABLE_STATIC = 0
+FTQ_MOE_TABLE_DYNAMIC = 1
+
+FTQ_MOE_CAP_W8A8_ELIGIBLE = 1 << 0
+FTQ_MOE_CAP_PACKED_GLU_PREFILL = 1 << 1
+FTQ_MOE_CAP_SHARED_ROT_IN = 1 << 2
+FTQ_MOE_CAP_SHARED_ROT_OUT = 1 << 3
+FTQ_MOE_CAP_WEIGHTED_REDUCE = 1 << 4
+FTQ_MOE_CAP_DYNAMIC = 1 << 5
+
+FTQ_MAX_BUNDLE_PARTS = 8
+
+FTQ_INSPECT_DEFAULT = 0
+FTQ_INSPECT_VERIFY_CRC = 1 << 0
+FTQ_INSPECT_REQUIRE_UNIFORM_STRIDE = 1 << 1
+FTQ_INSPECT_REQUIRE_UNIFORM_CLASS = 1 << 2
+
+FTQ_GLU_NONE = 0
+FTQ_GLU_SWIGLU = 1
+FTQ_GLU_GEGLU = 2
+FTQ_GLU_GEGLU_ERF = 3
+FTQ_GLU_SWIGLU_OAI = 4
+FTQ_GLU_SWIGLU_CLAMP = 5
+FTQ_GLU_SITU = 6
+
+FTQ_EPI_DEFAULT = 0
+FTQ_EPI_PACKED_GATE_UP = 1 << 0
+FTQ_EPI_PACKED_SWAPPED = 1 << 1
+FTQ_EPI_EXT_UP = 1 << 2
+FTQ_EPI_CUSTOM_ALPHA = 1 << 3
+FTQ_EPI_CUSTOM_LIMIT = 1 << 4
+
+FTQ_BIAS_NONE = 0
+FTQ_BIAS_BCAST = 1
+FTQ_BIAS_FULL = 2
+FTQ_BIAS_EXPERT = 3
+
+FTQ_MOE_OUT_SLOTS = 0
+FTQ_MOE_OUT_WEIGHTED_REDUCE = 1
+
+FTQ_MOE_DEFAULT = 0
+FTQ_MOE_SKIP_MISSING = 1 << 0
+FTQ_MOE_KEEP_ROT_OUT = 1 << 1
+FTQ_MOE_MISSING_IS_ERROR = 1 << 2
+
+FTQ_MOE_STATUS_BAD_HEADER = 1 << 0
+FTQ_MOE_STATUS_CLASS_MISMATCH = 1 << 1
+FTQ_MOE_STATUS_OOB_INDEX = 1 << 2
+FTQ_MOE_STATUS_MISSING_SLOT = 1 << 3
+
+FTQ_ROUTE_DOMAIN_DEVICE_CSR = 0
+FTQ_ROUTE_DOMAIN_HOST_CSR = 1
+
+FTQ_GET_ROWS_DEFAULT = 0
+FTQ_GET_ROWS_STRICT_OOB = 1 << 0
+
+FTQ_PATH_F32 = 1
+FTQ_PATH_FP16_MMA = 2
+FTQ_PATH_W8A8_MMA = 3
+FTQ_PATH_PACKED_GLU = 4
+FTQ_PATH_WEIGHTED_REDUCE = 5
+FTQ_PATH_GROUPED_CSR = 6
+FTQ_PATH_ROW_TILE = 7
 
 FTQ_FLAG_ROT_IN_128 = 1 << 0
 FTQ_FLAG_ROT_OUT_128 = 1 << 1
@@ -82,15 +231,18 @@ FTQ_WEIGHT_NONE = 0
 FTQ_WEIGHT_DIAG = 1
 FTQ_WEIGHT_LDLQ = 2
 
-FTQ_OP_ENCODE = 0
-FTQ_OP_DECODE = 1
-FTQ_OP_GEMV = 2
+FTQ_OP_LINEAR = 1
+FTQ_OP_MOE_ROUTED = 2
+FTQ_OP_MOE_GROUPED = 3
+FTQ_OP_GET_ROWS = 4
+FTQ_OP_DECODE = 5
+FTQ_OP_FWHT128 = 6
+FTQ_OP_QUANTIZE_ACT = 7
+FTQ_OP_ENCODE = 8
 
 FTQ_DECODE_DEFAULT = 0
 FTQ_DECODE_KEEP_ROTATED = 1 << 0
 FTQ_DECODE_PADDED = 1 << 1
-
-FTQ_MOE_KEEP_ROT_OUT = 1 << 4
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +395,495 @@ class FtqBlobLayout(ctypes.Structure):
     ]
 
 
+class FtqBuf(ctypes.Structure):
+    _fields_ = [
+        ("handle", ctypes.c_uint64),
+        ("offset", ctypes.c_uint64),
+        ("size", ctypes.c_uint64),
+    ]
+
+    @classmethod
+    def null(cls) -> "FtqBuf":
+        return cls(0, 0, 0)
+
+    @classmethod
+    def from_array(cls, arr: Optional[np.ndarray]) -> "FtqBuf":
+        if arr is None or arr.nbytes == 0:
+            return cls(0, 0, 0)
+        return cls(arr.ctypes.data, 0, arr.nbytes)
+
+
+class FtqCmd(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("backend", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("n_workers", ctypes.c_uint32),
+        ("stream", ctypes.c_uint64),
+        ("encoder", ctypes.c_uint64),
+        ("scratch", FtqBuf),
+        ("pfor", ctypes.c_void_p),
+        ("pfor_ctx", ctypes.c_void_p),
+    ]
+
+    @classmethod
+    def cpu(cls, ex: Optional[FtqExec] = None) -> "FtqCmd":
+        return cls(
+            struct_size=ctypes.sizeof(cls),
+            backend=FTQ_BACKEND_CPU,
+            flags=FTQ_CMD_DEFAULT,
+            n_workers=ex.n_workers if ex is not None else 1,
+            stream=0,
+            encoder=0,
+            scratch=FtqBuf.null(),
+            pfor=ex.pfor if ex is not None else None,
+            pfor_ctx=ex.pfor_ctx if ex is not None else None,
+        )
+
+
+class FtqCpuCfg(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("n_threads", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class FtqCtxInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("abi_version", ctypes.c_uint32),
+        ("backend", ctypes.c_uint32),
+        ("caps", ctypes.c_uint32),
+        ("cpu_simd", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("min_buf_align", ctypes.c_uint64),
+        ("max_buf_range", ctypes.c_uint64),
+        ("device_name", ctypes.c_char * 128),
+    ]
+
+
+class FtqMoeClassDesc(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("rate_q3", ctypes.c_uint16),
+        ("lut_kind", ctypes.c_uint8),
+        ("scale_kind", ctypes.c_uint8),
+        ("lut_id", ctypes.c_uint16),
+        ("lut_version", ctypes.c_uint16),
+        ("reserved", ctypes.c_uint32 * 2),
+    ]
+
+
+class _FtqReaderC(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("base", ctypes.c_void_p),
+        ("byte_len", ctypes.c_uint64),
+        ("read_at", ctypes.c_void_p),
+        ("read_ctx", ctypes.c_void_p),
+    ]
+
+
+class FtqSpanInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("n_matrices", ctypes.c_uint32),
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("is_uniform_stride", ctypes.c_uint32),
+        ("is_uniform_class", ctypes.c_uint32),
+        ("uniform_stride", ctypes.c_uint64),
+        ("total_bytes", ctypes.c_uint64),
+        ("common_class", FtqMoeClassDesc),
+    ]
+
+
+class FtqPartShape(ctypes.Structure):
+    _fields_ = [
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+    ]
+
+
+class FtqBundleInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("n_parts", ctypes.c_uint32),
+        ("uniform_class_mask", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("total_bytes", ctypes.c_uint64),
+        ("part_offsets", ctypes.c_uint64 * FTQ_MAX_BUNDLE_PARTS),
+        ("part_layouts", FtqBlobLayout * FTQ_MAX_BUNDLE_PARTS),
+        ("part_classes", FtqMoeClassDesc * FTQ_MAX_BUNDLE_PARTS),
+    ]
+
+
+class FtqSections(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("payload", FtqBuf),
+        ("tile_row_pitch_bytes", ctypes.c_uint64),
+        ("scales", FtqBuf),
+        ("lut", FtqBuf),
+        ("signs_in", FtqBuf),
+        ("signs_out", FtqBuf),
+        ("row_meta", FtqBuf),
+    ]
+
+
+class FtqWeightBindDesc(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("blob", FtqBuf),
+        ("host_hdr64", ctypes.c_void_p),
+        ("fmt", ctypes.POINTER(FtqFormat)),
+        ("sections", ctypes.POINTER(FtqSections)),
+        ("host_tensor", ctypes.POINTER(FtqTensorC)),
+        ("generation", ctypes.c_uint64),
+    ]
+
+
+class FtqWeightInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("backend", ctypes.c_uint32),
+        ("padded_rows", ctypes.c_uint32),
+        ("padded_cols", ctypes.c_uint32),
+        ("caps", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("generation", ctypes.c_uint64),
+        ("fmt", FtqFormat),
+        ("signs_in", FtqBuf),
+        ("signs_out", FtqBuf),
+    ]
+
+
+class FtqProjection(ctypes.Structure):
+    _fields_ = [
+        ("table", ctypes.c_void_p),
+        ("part", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class FtqMoePartDesc(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("base", FtqBuf),
+        ("offset", ctypes.c_uint64),
+        ("stride_bytes", ctypes.c_uint64),
+        ("cls", FtqMoeClassDesc),
+    ]
+
+
+class FtqMoeTableDesc(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("mode", ctypes.c_uint32),
+        ("n_slots", ctypes.c_uint32),
+        ("n_parts", ctypes.c_uint32),
+        ("n_chunks", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("parts", ctypes.POINTER(FtqMoePartDesc)),
+        ("host_headers64", ctypes.c_void_p),
+        ("chunks", ctypes.POINTER(FtqBuf)),
+        ("generation", ctypes.c_uint64),
+    ]
+
+
+class FtqSlotPartSpan(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("chunk_index", ctypes.c_uint32),
+        ("byte_offset", ctypes.c_uint64),
+        ("max_blob_bytes", ctypes.c_uint64),
+        ("hdr64", ctypes.c_void_p),
+    ]
+
+
+class FtqSlotUpdateReport(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("failed_part_index", ctypes.c_uint32),
+        ("part_status", ctypes.c_int32 * FTQ_MAX_BUNDLE_PARTS),
+        ("slot_quarantined", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class FtqMoeTableInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("n_slots", ctypes.c_uint32),
+        ("n_parts", ctypes.c_uint32),
+        ("is_dynamic", ctypes.c_uint32),
+        ("caps", ctypes.c_uint32),
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("generation", ctypes.c_uint64),
+        ("shared_signs_in", FtqBuf),
+        ("shared_signs_out", FtqBuf),
+    ]
+
+
+class FtqActI8Desc(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("domain", ctypes.c_uint32),
+        ("group_size", ctypes.c_uint32),
+        ("scale_kind", ctypes.c_uint32),
+        ("q_row_stride_bytes", ctypes.c_uint64),
+        ("scale_row_stride_bytes", ctypes.c_uint64),
+    ]
+
+
+class FtqActBlockI8Desc(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("block_elems", ctypes.c_uint32),
+        ("block_bytes", ctypes.c_uint32),
+        ("scale_offset", ctypes.c_uint32),
+        ("scale_dtype", ctypes.c_uint32),
+        ("data_offset", ctypes.c_uint32),
+    ]
+
+
+class FtqEpilogue(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("glu_op", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("bias_kind", ctypes.c_uint32),
+        ("gate_bias_kind", ctypes.c_uint32),
+        ("bias_dtype", ctypes.c_uint32),
+        ("glu_alpha", ctypes.c_float),
+        ("glu_limit", ctypes.c_float),
+        ("w_gate", ctypes.c_void_p),
+        ("gate_proj", FtqProjection),
+        ("bias", FtqBuf),
+        ("gate_bias", FtqBuf),
+        ("external_up", FtqBuf),
+        ("bias_row_stride_bytes", ctypes.c_uint64),
+        ("bias_token_stride_bytes", ctypes.c_uint64),
+        ("gate_bias_row_stride_bytes", ctypes.c_uint64),
+        ("gate_bias_token_stride_bytes", ctypes.c_uint64),
+        ("external_up_row_stride_bytes", ctypes.c_uint64),
+    ]
+
+
+class FtqLinearOp(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("batch", ctypes.c_uint32),
+        ("x_dtype", ctypes.c_uint32),
+        ("y_dtype", ctypes.c_uint32),
+        ("prec_flags", ctypes.c_uint32),
+        ("x_domain", ctypes.c_uint32),
+        ("row_begin", ctypes.c_uint32),
+        ("row_end", ctypes.c_uint32),
+        ("is_scattered", ctypes.c_uint32),
+        ("beta", ctypes.c_float),
+        ("x", FtqBuf),
+        ("x_scales", FtqBuf),
+        ("y", FtqBuf),
+        ("act_i8", ctypes.POINTER(FtqActI8Desc)),
+        ("act_block_i8", ctypes.POINTER(FtqActBlockI8Desc)),
+        ("x_ptrs", ctypes.c_void_p),
+        ("y_ptrs", ctypes.c_void_p),
+        ("x_row_stride_bytes", ctypes.c_uint64),
+        ("y_row_stride_bytes", ctypes.c_uint64),
+        ("epilogue", ctypes.POINTER(FtqEpilogue)),
+    ]
+
+
+class FtqMoeRoutedOp(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("n_tokens", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("n_x_slots", ctypes.c_uint32),
+        ("n_logical_experts", ctypes.c_uint32),
+        ("x_dtype", ctypes.c_uint32),
+        ("y_dtype", ctypes.c_uint32),
+        ("prec_flags", ctypes.c_uint32),
+        ("output_mode", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("row_begin", ctypes.c_uint32),
+        ("row_end", ctypes.c_uint32),
+        ("beta", ctypes.c_float),
+        ("reserved", ctypes.c_uint32),
+        ("ids", FtqBuf),
+        ("expert_to_slot", FtqBuf),
+        ("x", FtqBuf),
+        ("y", FtqBuf),
+        ("probs", FtqBuf),
+        ("residual", FtqBuf),
+        ("status", FtqBuf),
+        ("act_block_i8", ctypes.POINTER(FtqActBlockI8Desc)),
+        ("ids_slot_stride_bytes", ctypes.c_uint64),
+        ("ids_token_stride_bytes", ctypes.c_uint64),
+        ("x_slot_stride_bytes", ctypes.c_uint64),
+        ("x_token_stride_bytes", ctypes.c_uint64),
+        ("y_slot_stride_bytes", ctypes.c_uint64),
+        ("y_token_stride_bytes", ctypes.c_uint64),
+        ("probs_slot_stride_bytes", ctypes.c_uint64),
+        ("probs_token_stride_bytes", ctypes.c_uint64),
+        ("residual_row_stride_bytes", ctypes.c_uint64),
+        ("epilogue", ctypes.POINTER(FtqEpilogue)),
+    ]
+
+
+class FtqMoeGroupedOp(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("max_groups", ctypes.c_uint32),
+        ("max_entries", ctypes.c_uint32),
+        ("grid_groups", ctypes.c_uint32),
+        ("host_n_groups", ctypes.c_uint32),
+        ("x_rows", ctypes.c_uint32),
+        ("y_rows", ctypes.c_uint32),
+        ("x_dtype", ctypes.c_uint32),
+        ("y_dtype", ctypes.c_uint32),
+        ("prec_flags", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("route_mem_domain", ctypes.c_uint32),
+        ("row_begin", ctypes.c_uint32),
+        ("row_end", ctypes.c_uint32),
+        ("is_scattered", ctypes.c_uint32),
+        ("beta", ctypes.c_float),
+        ("weight_class", FtqMoeClassDesc),
+        ("blob_offset_bytes", ctypes.c_uint64),
+        ("gate_blob_offset_bytes", ctypes.c_uint64),
+        ("group_ptrs", FtqBuf),
+        ("gate_group_ptrs", FtqBuf),
+        ("group_starts", FtqBuf),
+        ("d_n_groups", FtqBuf),
+        ("entry_tok", FtqBuf),
+        ("entry_dst", FtqBuf),
+        ("x", FtqBuf),
+        ("y", FtqBuf),
+        ("status", FtqBuf),
+        ("act_block_i8", ctypes.POINTER(FtqActBlockI8Desc)),
+        ("x_ptrs", ctypes.c_void_p),
+        ("y_ptrs", ctypes.c_void_p),
+        ("x_row_stride_bytes", ctypes.c_uint64),
+        ("y_row_stride_bytes", ctypes.c_uint64),
+        ("epilogue", ctypes.POINTER(FtqEpilogue)),
+    ]
+
+
+class FtqGetRowsOp(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("n_rows", ctypes.c_uint32),
+        ("dst_dtype", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("row_ids", FtqBuf),
+        ("dst", FtqBuf),
+        ("status", FtqBuf),
+        ("dst_row_stride_bytes", ctypes.c_uint64),
+    ]
+
+
+class FtqDecodeOp(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("tile_row_begin", ctypes.c_uint32),
+        ("tile_row_end", ctypes.c_uint32),
+        ("dst_dtype", ctypes.c_uint32),
+        ("domain", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("dst", FtqBuf),
+        ("dst_scales", FtqBuf),
+        ("dst_row_stride_bytes", ctypes.c_uint64),
+    ]
+
+
+class FtqFwht128Op(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("dtype", ctypes.c_uint32),
+        ("batch", ctypes.c_uint32),
+        ("padded_width", ctypes.c_uint32),
+        ("pre_sign", ctypes.c_int32),
+        ("reserved", ctypes.c_uint32),
+        ("data", FtqBuf),
+        ("signs", FtqBuf),
+    ]
+
+
+class FtqQuantizeActOp(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("batch", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("x_dtype", ctypes.c_uint32),
+        ("w_rot_ref", ctypes.c_void_p),
+        ("x", FtqBuf),
+        ("out_qx", FtqBuf),
+        ("out_scales", FtqBuf),
+        ("x_row_stride_bytes", ctypes.c_uint64),
+        ("out_act_desc", ctypes.POINTER(FtqActI8Desc)),
+    ]
+
+
+class FtqOpCheckArg(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("op_kind", ctypes.c_uint32),
+        ("weight", ctypes.c_void_p),
+        ("moe_proj", FtqProjection),
+        ("op_desc", ctypes.c_void_p),
+        ("is_concurrent", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class FtqOpRequirements(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("supported", ctypes.c_uint32),
+        ("reject_reason", ctypes.c_int32),
+        ("selected_path", ctypes.c_uint32),
+        ("capturable", ctypes.c_uint32),
+        ("extra_launches", ctypes.c_uint32),
+        ("scratch_bytes", ctypes.c_uint64),
+        ("scratch_align", ctypes.c_uint64),
+        ("internal_scratch_bytes", ctypes.c_uint64),
+    ]
+
+
+def _verify_abi_struct_sizes() -> None:
+    expected = (
+        (FtqFormat, 32),
+        (FtqRowMeta, 16),
+        (FtqMoeClassDesc, 32),
+        (FtqPartShape, 8),
+        (FtqBuf, 24),
+        (FtqCmd, 72),
+        (_FtqReaderC, 40),
+        (FtqActI8Desc, 32),
+        (FtqActBlockI8Desc, 24),
+    )
+    for cls, sz in expected:
+        actual = ctypes.sizeof(cls)
+        if actual != sz:
+            raise AssertionError(f"{cls.__name__} size {actual} != expected C11 ABI {sz}")
+
+
+_verify_abi_struct_sizes()
+
+
 class FtqError(RuntimeError):
     def __init__(self, code: int, msg: str):
         super().__init__(f"FTQ error {code}: {msg}")
@@ -264,40 +905,48 @@ def _find_library() -> Path:
                 )
             return p
     sys_name = platform.system()
-    lib_name = "libftq.dylib" if sys_name == "Darwin" else ("ftq.dll" if sys_name == "Windows" else "libftq.so")
+    if sys_name == "Darwin":
+        lib_names = ("libftq.dylib", "libftq.3.dylib")
+    elif sys_name == "Windows":
+        lib_names = ("ftq.dll",)
+    else:
+        lib_names = ("libftq.so", "libftq.so.3")
     here = Path(__file__).resolve()
-    candidates = [here.parent / lib_name]
+    candidates = [here.parent / ln for ln in lib_names]
     if len(here.parents) > 3:
         repo_root = here.parents[3]  # bindings/python/ftq/__init__.py -> repo root
-        candidates.extend([
-            repo_root / "build" / "macos-arm64" / lib_name,
-            repo_root / "build" / "linux-x64-cuda" / lib_name,
-            repo_root / "build" / "linux-x64" / lib_name,
-            repo_root / "build" / "windows-msvc-cuda" / lib_name,
-            repo_root / "build" / "windows-msvc-cuda" / "Release" / lib_name,
-            repo_root / "build" / "windows-msvc" / lib_name,
-            repo_root / "build" / "windows-msvc" / "Release" / lib_name,
-            repo_root / "build" / lib_name,
-        ])
+        for sub in (
+            Path("build") / "macos-arm64",
+            Path("build") / "linux-x64-cuda",
+            Path("build") / "linux-x64",
+            Path("build") / "windows-msvc-cuda",
+            Path("build") / "windows-msvc-cuda" / "Release",
+            Path("build") / "windows-msvc",
+            Path("build") / "windows-msvc" / "Release",
+            Path("build"),
+        ):
+            for ln in lib_names:
+                candidates.append(repo_root / sub / ln)
     if sys_name == "Darwin":
-        candidates.extend([
-            Path("/usr/local/lib") / lib_name,
-            Path("/opt/homebrew/lib") / lib_name,
-        ])
+        for d in (Path("/usr/local/lib"), Path("/opt/homebrew/lib")):
+            for ln in lib_names:
+                candidates.append(d / ln)
     for p in candidates:
         if p.is_file():
             return p
     if sys_name == "Darwin":
         # Avoid bare-filename dlopen on macOS, which searches the current working directory.
         raise OSError(
-            f"Could not locate {lib_name}. "
+            f"Could not locate {lib_names[0]}. "
             "Build libftq with CMake (`cmake --preset macos-arm64 && cmake --build build/macos-arm64 -j 4`) "
             "and set FTQ_LIB_PATH=/path/to/libftq.dylib."
         )
-    return Path(lib_name)
+    return Path(lib_names[0])
 
 
 _LIB: Optional[ctypes.CDLL] = None
+_DEFAULT_CPU_CTX: Optional[ctypes.c_void_p] = None
+_DEFAULT_CPU_CTX_LOCK = threading.Lock()
 
 
 def _lib() -> ctypes.CDLL:
@@ -323,21 +972,38 @@ def _lib() -> ctypes.CDLL:
         lib.ftq_strerror.restype = ctypes.c_char_p
 
         lib.ftq_format_init.argtypes = [ctypes.POINTER(FtqFormat), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint16]
-        lib.ftq_encode_opts_init.argtypes = [ctypes.POINTER(FtqEncodeOpts)]
         lib.ftq_rate_info.argtypes = [ctypes.c_uint16, ctypes.POINTER(FtqRateSpec)]
         lib.ftq_rate_info.restype = ctypes.c_int32
+        lib.ftq_format_validate.argtypes = [ctypes.POINTER(FtqFormat)]
+        lib.ftq_format_validate.restype = ctypes.c_int32
 
         lib.ftq_encode_sizes.argtypes = [ctypes.POINTER(FtqFormat), ctypes.c_void_p, ctypes.POINTER(FtqBufferSizes)]
         lib.ftq_encode_sizes.restype = ctypes.c_int32
 
         lib.ftq_builtin_lut_resolve.argtypes = [ctypes.c_uint8, ctypes.c_uint16, ctypes.c_uint16]
         lib.ftq_builtin_lut_resolve.restype = ctypes.c_void_p
+        lib.ftq_builtin_lut_int8_1024.argtypes = []
+        lib.ftq_builtin_lut_int8_1024.restype = ctypes.POINTER(ctypes.c_int8)
+        lib.ftq_builtin_lut_int8_512.argtypes = []
+        lib.ftq_builtin_lut_int8_512.restype = ctypes.POINTER(ctypes.c_int8)
+        lib.ftq_builtin_lut_fp16_1024.argtypes = []
+        lib.ftq_builtin_lut_fp16_1024.restype = ctypes.POINTER(ctypes.c_uint16)
+        lib.ftq_builtin_lut_fp16_512.argtypes = []
+        lib.ftq_builtin_lut_fp16_512.restype = ctypes.POINTER(ctypes.c_uint16)
+        lib.ftq_builtin_lut_int8_scale.argtypes = []
+        lib.ftq_builtin_lut_int8_scale.restype = ctypes.c_float
         lib.ftq_lut_byte_size.argtypes = [ctypes.c_uint8]
         lib.ftq_lut_byte_size.restype = ctypes.c_size_t
 
         lib.ftq_pool_create.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
         lib.ftq_pool_create.restype = ctypes.c_int32
         lib.ftq_pool_destroy.argtypes = [ctypes.c_void_p]
+
+        lib.ftq_workspace_size.argtypes = [
+            ctypes.c_uint32, ctypes.POINTER(FtqFormat), ctypes.POINTER(FtqEncodeOpts),
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.ftq_workspace_size.restype = ctypes.c_int32
 
         lib.ftq_encode_f32.argtypes = [
             ctypes.POINTER(FtqFormat), ctypes.POINTER(FtqEncodeOpts),
@@ -346,35 +1012,86 @@ def _lib() -> ctypes.CDLL:
         ]
         lib.ftq_encode_f32.restype = ctypes.c_int32
 
-        lib.ftq_decode_f32.argtypes = [
-            ctypes.POINTER(FtqTensorC), ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_uint32, ctypes.POINTER(FtqExec),
-        ]
-        lib.ftq_decode_f32.restype = ctypes.c_int32
+        # v2 Context, Weight, MoE Table & Compute Verbs
+        lib.ftq_ctx_create_cpu.argtypes = [ctypes.POINTER(FtqCpuCfg), ctypes.POINTER(ctypes.c_void_p)]
+        lib.ftq_ctx_create_cpu.restype = ctypes.c_int32
+        lib.ftq_ctx_destroy.argtypes = [ctypes.c_void_p]
+        lib.ftq_ctx_destroy.restype = None
+        lib.ftq_ctx_get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(FtqCtxInfo)]
+        lib.ftq_ctx_get_info.restype = ctypes.c_int32
+        lib.ftq_ctx_warmup.argtypes = [ctypes.c_void_p]
+        lib.ftq_ctx_warmup.restype = ctypes.c_int32
 
-        lib.ftq_get_rows_f32.argtypes = [
-            ctypes.POINTER(FtqTensorC), ctypes.c_void_p, ctypes.c_uint32,
-            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.POINTER(FtqExec),
+        lib.ftq_weight_bind.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqWeightBindDesc), ctypes.POINTER(ctypes.c_void_p),
         ]
-        lib.ftq_get_rows_f32.restype = ctypes.c_int32
+        lib.ftq_weight_bind.restype = ctypes.c_int32
+        lib.ftq_weight_get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(FtqWeightInfo)]
+        lib.ftq_weight_get_info.restype = ctypes.c_int32
+        lib.ftq_weight_destroy.argtypes = [ctypes.c_void_p]
+        lib.ftq_weight_destroy.restype = None
 
-        lib.ftq_get_rows_f16.argtypes = [
-            ctypes.POINTER(FtqTensorC), ctypes.c_void_p, ctypes.c_uint32,
-            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.POINTER(FtqExec),
+        lib.ftq_moe_table_create.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqMoeTableDesc), ctypes.POINTER(ctypes.c_void_p),
         ]
-        lib.ftq_get_rows_f16.restype = ctypes.c_int32
-
-        lib.ftq_gemv_f32.argtypes = [
-            ctypes.POINTER(FtqTensorC), ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(FtqExec),
+        lib.ftq_moe_table_create.restype = ctypes.c_int32
+        lib.ftq_moe_table_update_slot.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64,
+            ctypes.POINTER(FtqSlotPartSpan), ctypes.c_uint32, ctypes.POINTER(FtqSlotUpdateReport),
         ]
-        lib.ftq_gemv_f32.restype = ctypes.c_int32
-
-        lib.ftq_dequant_i8.argtypes = [
-            ctypes.POINTER(FtqTensorC), ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(FtqExec),
+        lib.ftq_moe_table_update_slot.restype = ctypes.c_int32
+        lib.ftq_moe_table_evict_slot.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.POINTER(FtqSlotUpdateReport),
         ]
-        lib.ftq_dequant_i8.restype = ctypes.c_int32
+        lib.ftq_moe_table_evict_slot.restype = ctypes.c_int32
+        lib.ftq_moe_table_get_info.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(FtqMoeTableInfo),
+        ]
+        lib.ftq_moe_table_get_info.restype = ctypes.c_int32
+        lib.ftq_moe_table_destroy.argtypes = [ctypes.c_void_p]
+        lib.ftq_moe_table_destroy.restype = None
 
+        lib.ftq_op_check.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqOpCheckArg), ctypes.POINTER(FtqOpRequirements),
+        ]
+        lib.ftq_op_check.restype = ctypes.c_int32
+
+        lib.ftq_linear.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqCmd), ctypes.c_void_p, ctypes.POINTER(FtqLinearOp),
+        ]
+        lib.ftq_linear.restype = ctypes.c_int32
+        lib.ftq_moe_routed.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqCmd), FtqProjection, ctypes.POINTER(FtqMoeRoutedOp),
+        ]
+        lib.ftq_moe_routed.restype = ctypes.c_int32
+        lib.ftq_moe_grouped.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqCmd), ctypes.POINTER(FtqMoeGroupedOp),
+        ]
+        lib.ftq_moe_grouped.restype = ctypes.c_int32
+        lib.ftq_get_rows.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqCmd), ctypes.c_void_p, ctypes.POINTER(FtqGetRowsOp),
+        ]
+        lib.ftq_get_rows.restype = ctypes.c_int32
+        lib.ftq_decode.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqCmd), ctypes.c_void_p, ctypes.POINTER(FtqDecodeOp),
+        ]
+        lib.ftq_decode.restype = ctypes.c_int32
+        lib.ftq_fwht128.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqCmd), ctypes.POINTER(FtqFwht128Op),
+        ]
+        lib.ftq_fwht128.restype = ctypes.c_int32
+        lib.ftq_quantize_act.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqCmd), ctypes.POINTER(FtqQuantizeActOp),
+        ]
+        lib.ftq_quantize_act.restype = ctypes.c_int32
+        lib.ftq_cpu_linear_view.argtypes = [
+            ctypes.POINTER(FtqTensorC), ctypes.POINTER(FtqTensorC),
+            ctypes.POINTER(FtqLinearOp), ctypes.POINTER(FtqCmd),
+        ]
+        lib.ftq_cpu_linear_view.restype = ctypes.c_int32
+
+        lib.ftq_tensor_validate.argtypes = [ctypes.POINTER(FtqTensorC)]
+        lib.ftq_tensor_validate.restype = ctypes.c_int32
         lib.ftq_tensor_from_sections.argtypes = [
             ctypes.POINTER(FtqFormat), ctypes.POINTER(FtqSectionSpans), ctypes.POINTER(FtqTensorC),
         ]
@@ -386,6 +1103,37 @@ def _lib() -> ctypes.CDLL:
             ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(FtqBlobLayout),
         ]
         lib.ftq_blob_parse_header.restype = ctypes.c_int32
+        lib.ftq_blob_parse_header_bounded.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(FtqBlobLayout),
+        ]
+        lib.ftq_blob_parse_header_bounded.restype = ctypes.c_int32
+        lib.ftq_moe_class_desc_from_header.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(FtqMoeClassDesc),
+        ]
+        lib.ftq_moe_class_desc_from_header.restype = ctypes.c_int32
+
+        lib.ftq_inspect_blob.argtypes = [
+            ctypes.POINTER(_FtqReaderC), ctypes.c_uint64, ctypes.c_uint32,
+            ctypes.POINTER(FtqBlobLayout), ctypes.c_void_p,
+        ]
+        lib.ftq_inspect_blob.restype = ctypes.c_int32
+        lib.ftq_inspect_span.argtypes = [
+            ctypes.POINTER(_FtqReaderC), ctypes.c_uint64,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint64, ctypes.c_uint32,
+            ctypes.POINTER(FtqSpanInfo),
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_uint64,
+        ]
+        lib.ftq_inspect_span.restype = ctypes.c_int32
+        lib.ftq_inspect_bundle.argtypes = [
+            ctypes.POINTER(_FtqReaderC), ctypes.c_uint64,
+            ctypes.c_uint32, ctypes.POINTER(FtqPartShape),
+            ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(FtqBundleInfo),
+            ctypes.c_void_p, ctypes.c_uint64,
+        ]
+        lib.ftq_inspect_bundle.restype = ctypes.c_int32
 
         lib.ftq_blob_size.argtypes = [ctypes.POINTER(FtqTensorC), ctypes.POINTER(ctypes.c_uint64)]
         lib.ftq_blob_size.restype = ctypes.c_int32
@@ -393,9 +1141,22 @@ def _lib() -> ctypes.CDLL:
         lib.ftq_blob_write.restype = ctypes.c_int32
         lib.ftq_blob_read.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(FtqTensorC)]
         lib.ftq_blob_read.restype = ctypes.c_int32
+        lib.ftq_blob_read_nocrc.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(FtqTensorC)]
+        lib.ftq_blob_read_nocrc.restype = ctypes.c_int32
 
         _LIB = lib
     return _LIB
+
+
+def _default_cpu_ctx() -> ctypes.c_void_p:
+    global _DEFAULT_CPU_CTX
+    if _DEFAULT_CPU_CTX is None:
+        with _DEFAULT_CPU_CTX_LOCK:
+            if _DEFAULT_CPU_CTX is None:
+                ptr = ctypes.c_void_p()
+                _check(_lib().ftq_ctx_create_cpu(None, ctypes.byref(ptr)))
+                _DEFAULT_CPU_CTX = ptr
+    return _DEFAULT_CPU_CTX
 
 
 def _check(code: int) -> None:
@@ -705,13 +1466,31 @@ class Tensor:
         flags = (FTQ_DECODE_KEEP_ROTATED if keep_rotated else FTQ_DECODE_DEFAULT) | (
             FTQ_DECODE_PADDED if padded else 0
         )
-        with pool._use() if pool is not None else nullcontext() as ex:
-            _check(
-                _lib().ftq_decode_f32(
-                    ctypes.byref(tv), 0, 0, out.ctypes.data, out.strides[0], flags,
-                    ctypes.byref(ex) if ex is not None else None,
-                )
+        ctx_ptr = _default_cpu_ctx()
+        bdesc = FtqWeightBindDesc(
+            struct_size=ctypes.sizeof(FtqWeightBindDesc),
+            flags=FTQ_BIND_FROM_HOST_TENSOR,
+            host_tensor=ctypes.pointer(tv),
+        )
+        w_ptr = ctypes.c_void_p()
+        _check(_lib().ftq_weight_bind(ctx_ptr, ctypes.byref(bdesc), ctypes.byref(w_ptr)))
+        try:
+            dop = FtqDecodeOp(
+                struct_size=ctypes.sizeof(FtqDecodeOp),
+                tile_row_begin=0,
+                tile_row_end=0,
+                dst_dtype=FTQ_DTYPE_F32,
+                domain=FTQ_DOMAIN_STORED if keep_rotated else FTQ_DOMAIN_LOGICAL,
+                flags=flags,
+                dst=FtqBuf.from_array(out),
+                dst_scales=FtqBuf.null(),
+                dst_row_stride_bytes=out.strides[0],
             )
+            with pool._use() if pool is not None else nullcontext() as ex:
+                cmd = FtqCmd.cpu(ex)
+                _check(_lib().ftq_decode(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(dop)))
+        finally:
+            _lib().ftq_weight_destroy(w_ptr)
         return out
 
     def get_rows(
@@ -721,6 +1500,7 @@ class Tensor:
         dtype: str = "f32",
         out: Optional[np.ndarray] = None,
         pool: Optional[ThreadPool] = None,
+        strict_oob: bool = True,
     ) -> np.ndarray:
         """Gather-decode requested logical `row_ids` into dense FP32 or FP16 rows."""
         tv, pinned = self._snapshot_and_validate()
@@ -741,10 +1521,10 @@ class Tensor:
         dt_key = str(dtype).lower()
         if dt_key in ("f32", "float32"):
             np_dtype = np.float32
-            fn = _lib().ftq_get_rows_f32
+            c_dtype = FTQ_DTYPE_F32
         elif dt_key in ("f16", "float16"):
             np_dtype = np.float16
-            fn = _lib().ftq_get_rows_f16
+            c_dtype = FTQ_DTYPE_F16
         else:
             raise ValueError(f"unsupported dtype {dtype!r}; expected 'f32' or 'f16'")
 
@@ -756,17 +1536,30 @@ class Tensor:
             raise ValueError(f"out must be C-contiguous {np_dtype.__name__} of shape {(n_rows, cols)}")
         self._reject_overlap(out, pinned)
         self._reject_overlap(out, (ids,))
-        with pool._use() if pool is not None else nullcontext() as ex:
-            _check(
-                fn(
-                    ctypes.byref(tv),
-                    ids.ctypes.data if n_rows > 0 else None,
-                    n_rows,
-                    out.ctypes.data if n_rows > 0 else None,
-                    out.strides[0],
-                    ctypes.byref(ex) if ex is not None else None,
-                )
+        ctx_ptr = _default_cpu_ctx()
+        bdesc = FtqWeightBindDesc(
+            struct_size=ctypes.sizeof(FtqWeightBindDesc),
+            flags=FTQ_BIND_FROM_HOST_TENSOR,
+            host_tensor=ctypes.pointer(tv),
+        )
+        w_ptr = ctypes.c_void_p()
+        _check(_lib().ftq_weight_bind(ctx_ptr, ctypes.byref(bdesc), ctypes.byref(w_ptr)))
+        try:
+            op = FtqGetRowsOp(
+                struct_size=ctypes.sizeof(FtqGetRowsOp),
+                n_rows=n_rows,
+                dst_dtype=c_dtype,
+                flags=FTQ_GET_ROWS_STRICT_OOB if strict_oob else FTQ_GET_ROWS_DEFAULT,
+                row_ids=FtqBuf.from_array(ids) if n_rows > 0 else FtqBuf.null(),
+                dst=FtqBuf.from_array(out) if n_rows > 0 else FtqBuf.null(),
+                status=FtqBuf.null(),
+                dst_row_stride_bytes=out.strides[0],
             )
+            with pool._use() if pool is not None else nullcontext() as ex:
+                cmd = FtqCmd.cpu(ex)
+                _check(_lib().ftq_get_rows(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(op)))
+        finally:
+            _lib().ftq_weight_destroy(w_ptr)
         return out
 
     def dequant_i8(
@@ -789,19 +1582,37 @@ class Tensor:
             rmult, cmult = _row_col_alignments(tv.fmt)
             rows = ((int(tv.fmt.rows) + rmult - 1) // rmult) * rmult
             cols = ((int(tv.fmt.cols) + cmult - 1) // cmult) * cmult
-            dq_flags = FTQ_DECODE_PADDED
+            dq_flags = FTQ_DECODE_PADDED | FTQ_DECODE_KEEP_ROTATED
         else:
             rows, cols = int(tv.fmt.rows), int(tv.fmt.cols)
-            dq_flags = FTQ_DECODE_DEFAULT
+            dq_flags = FTQ_DECODE_KEEP_ROTATED
         q8 = np.empty((rows, cols), dtype=np.int8)
         scales = np.empty((rows,), dtype=np.float32)
-        with pool._use() if pool is not None else nullcontext() as ex:
-            _check(
-                _lib().ftq_dequant_i8(
-                    ctypes.byref(tv), 0, 0, q8.ctypes.data, q8.strides[0], scales.ctypes.data,
-                    dq_flags, ctypes.byref(ex) if ex is not None else None,
-                )
+        ctx_ptr = _default_cpu_ctx()
+        bdesc = FtqWeightBindDesc(
+            struct_size=ctypes.sizeof(FtqWeightBindDesc),
+            flags=FTQ_BIND_FROM_HOST_TENSOR,
+            host_tensor=ctypes.pointer(tv),
+        )
+        w_ptr = ctypes.c_void_p()
+        _check(_lib().ftq_weight_bind(ctx_ptr, ctypes.byref(bdesc), ctypes.byref(w_ptr)))
+        try:
+            dop = FtqDecodeOp(
+                struct_size=ctypes.sizeof(FtqDecodeOp),
+                tile_row_begin=0,
+                tile_row_end=0,
+                dst_dtype=FTQ_DTYPE_I8,
+                domain=FTQ_DOMAIN_STORED,
+                flags=dq_flags,
+                dst=FtqBuf.from_array(q8),
+                dst_scales=FtqBuf.from_array(scales),
+                dst_row_stride_bytes=q8.strides[0],
             )
+            with pool._use() if pool is not None else nullcontext() as ex:
+                cmd = FtqCmd.cpu(ex)
+                _check(_lib().ftq_decode(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(dop)))
+        finally:
+            _lib().ftq_weight_destroy(w_ptr)
         _ = pinned
         return q8, scales
 
@@ -825,13 +1636,76 @@ class Tensor:
         self._reject_overlap(out, pinned)
         if np.shares_memory(x, out):
             x = x.copy()
+        lop = FtqLinearOp(
+            struct_size=ctypes.sizeof(FtqLinearOp),
+            batch=1,
+            x_dtype=FTQ_DTYPE_F32,
+            y_dtype=FTQ_DTYPE_F32,
+            prec_flags=FTQ_PREC_F32,
+            x=FtqBuf.from_array(x),
+            y=FtqBuf.from_array(out),
+        )
         with pool._use() if pool is not None else nullcontext() as ex:
-            _check(
-                _lib().ftq_gemv_f32(
-                    ctypes.byref(tv), x.ctypes.data, out.ctypes.data,
-                    ctypes.byref(ex) if ex is not None else None,
-                )
-            )
+            cmd = FtqCmd.cpu(ex)
+            _check(_lib().ftq_cpu_linear_view(ctypes.byref(tv), None, ctypes.byref(lop), ctypes.byref(cmd)))
+        return out
+
+    def linear(
+        self,
+        x: np.ndarray,
+        *,
+        out: Optional[np.ndarray] = None,
+        pool: Optional[ThreadPool] = None,
+        prec_flags: int = FTQ_PREC_F32,
+        beta: float = 0.0,
+    ) -> np.ndarray:
+        """Compute `Y = W * X + beta * Y_old` for 1D `[cols]` or 2D `[batch, cols]` FP32/FP16 inputs."""
+        tv, pinned = self._snapshot_and_validate()
+        rows, cols = int(tv.fmt.rows), int(tv.fmt.cols)
+        x_arr = np.ascontiguousarray(x)
+        if x_arr.dtype == np.float32:
+            x_dt = FTQ_DTYPE_F32
+        elif x_arr.dtype == np.float16:
+            x_dt = FTQ_DTYPE_F16
+        else:
+            x_arr = np.ascontiguousarray(x_arr, dtype=np.float32)
+            x_dt = FTQ_DTYPE_F32
+        is_1d = x_arr.ndim == 1
+        if is_1d:
+            if x_arr.shape[0] != cols:
+                raise ValueError(f"x must have length {cols}")
+            x2d = x_arr.reshape(1, cols)
+        elif x_arr.ndim == 2 and x_arr.shape[1] == cols:
+            x2d = x_arr
+        else:
+            raise ValueError(f"x must have shape ({cols},) or (batch, {cols}), got {x_arr.shape}")
+        batch = int(x2d.shape[0])
+        out_shape = (rows,) if is_1d else (batch, rows)
+        if out is None:
+            out = np.empty(out_shape, dtype=x_arr.dtype)
+        if not out.flags.writeable:
+            raise ValueError("out must be writeable")
+        if out.dtype not in (np.float32, np.float16) or not out.flags["C_CONTIGUOUS"] or out.shape != out_shape:
+            raise ValueError(f"out must be C-contiguous float32/float16 of shape {out_shape}")
+        y_dt = FTQ_DTYPE_F32 if out.dtype == np.float32 else FTQ_DTYPE_F16
+        self._reject_overlap(out, pinned)
+        if np.shares_memory(x2d, out):
+            x2d = x2d.copy()
+        lop = FtqLinearOp(
+            struct_size=ctypes.sizeof(FtqLinearOp),
+            batch=batch,
+            x_dtype=x_dt,
+            y_dtype=y_dt,
+            prec_flags=int(prec_flags),
+            beta=float(beta),
+            x=FtqBuf.from_array(x2d) if batch > 0 else FtqBuf.null(),
+            y=FtqBuf.from_array(out) if batch > 0 else FtqBuf.null(),
+            x_row_stride_bytes=x2d.strides[0],
+            y_row_stride_bytes=out.strides[0] if not is_1d else rows * out.itemsize,
+        )
+        with pool._use() if pool is not None else nullcontext() as ex:
+            cmd = FtqCmd.cpu(ex)
+            _check(_lib().ftq_cpu_linear_view(ctypes.byref(tv), None, ctypes.byref(lop), ctypes.byref(cmd)))
         return out
 
     def to_bytes(self) -> bytes:
@@ -880,6 +1754,381 @@ class Tensor:
             row_meta=_slice(tv.row_meta, sz.row_meta_entries * ctypes.sizeof(FtqRowMeta)) if tv.row_meta else None,
             _owner_blob=arr,
         )
+
+
+class Weight:
+    """Bound FTQ v2 weight handle owned by a `Context`."""
+
+    def __init__(self, ctx: "Context", raw_ptr: ctypes.c_void_p, owner_refs: Tuple[object, ...] = ()):
+        self._ctx = ctx
+        self._ptr = raw_ptr
+        self._owner_refs = owner_refs
+
+    @property
+    def raw(self) -> ctypes.c_void_p:
+        if not self._ptr:
+            raise RuntimeError("Weight is closed")
+        return self._ptr
+
+    def info(self) -> FtqWeightInfo:
+        wi = FtqWeightInfo(struct_size=ctypes.sizeof(FtqWeightInfo))
+        _check(_lib().ftq_weight_get_info(self.raw, ctypes.byref(wi)))
+        return wi
+
+    def close(self) -> None:
+        if getattr(self, "_ptr", None):
+            _lib().ftq_weight_destroy(self._ptr)
+            self._ptr = ctypes.c_void_p()
+            self._owner_refs = ()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def __enter__(self) -> "Weight":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+class Context:
+    """FTQ v2 execution context (`ftq_ctx`) for CPU inference and cold inspection."""
+
+    def __init__(self, n_threads: int = 0):
+        cfg = FtqCpuCfg(struct_size=ctypes.sizeof(FtqCpuCfg), n_threads=max(0, int(n_threads)), flags=0, reserved=0)
+        ptr = ctypes.c_void_p()
+        _check(_lib().ftq_ctx_create_cpu(ctypes.byref(cfg), ctypes.byref(ptr)))
+        self._ptr = ptr
+        self._n_threads = max(1, int(n_threads)) if int(n_threads) > 0 else 1
+
+    @property
+    def raw(self) -> ctypes.c_void_p:
+        if not self._ptr:
+            raise RuntimeError("Context is closed")
+        return self._ptr
+
+    def info(self) -> FtqCtxInfo:
+        ci = FtqCtxInfo(struct_size=ctypes.sizeof(FtqCtxInfo), abi_version=FTQ_ABI_VERSION)
+        _check(_lib().ftq_ctx_get_info(self.raw, ctypes.byref(ci)))
+        return ci
+
+    def warmup(self) -> None:
+        _check(_lib().ftq_ctx_warmup(self.raw))
+
+    def bind_tensor(self, tensor: Tensor, *, copy: bool = False, generation: int = 0) -> Weight:
+        tv, pinned = tensor._snapshot_and_validate()
+        flags = FTQ_BIND_FROM_HOST_TENSOR | (FTQ_BIND_COPY if copy else 0)
+        bdesc = FtqWeightBindDesc(
+            struct_size=ctypes.sizeof(FtqWeightBindDesc),
+            flags=flags,
+            host_tensor=ctypes.pointer(tv),
+            generation=int(generation),
+        )
+        w_ptr = ctypes.c_void_p()
+        _check(_lib().ftq_weight_bind(self.raw, ctypes.byref(bdesc), ctypes.byref(w_ptr)))
+        return Weight(self, w_ptr, owner_refs=() if copy else (tensor, tv, pinned))
+
+    def bind_blob(
+        self,
+        data: Union[bytes, bytearray, memoryview, np.ndarray],
+        *,
+        verify_crc: bool = True,
+        copy: bool = False,
+        generation: int = 0,
+    ) -> Weight:
+        arr = np.frombuffer(data, dtype=np.uint8)
+        if not copy and (arr.ctypes.data & 7) != 0:
+            arr = arr.copy()
+        flags = (FTQ_BIND_VERIFY_CRC if verify_crc else 0) | (FTQ_BIND_COPY if copy else 0)
+        bdesc = FtqWeightBindDesc(
+            struct_size=ctypes.sizeof(FtqWeightBindDesc),
+            flags=flags,
+            blob=FtqBuf.from_array(arr),
+            generation=int(generation),
+        )
+        w_ptr = ctypes.c_void_p()
+        _check(_lib().ftq_weight_bind(self.raw, ctypes.byref(bdesc), ctypes.byref(w_ptr)))
+        return Weight(self, w_ptr, owner_refs=() if copy else (arr,))
+
+    def op_check_linear(
+        self,
+        weight: Weight,
+        batch: int,
+        *,
+        x_dtype: int = FTQ_DTYPE_F32,
+        y_dtype: int = FTQ_DTYPE_F32,
+        prec_flags: int = FTQ_PREC_F32,
+        beta: float = 0.0,
+    ) -> FtqOpRequirements:
+        wi = weight.info()
+        x_dummy = FtqBuf(0x1000, 0, max(1, int(batch)) * int(wi.fmt.cols) * 4)
+        y_dummy = FtqBuf(0x200000, 0, max(1, int(batch)) * int(wi.fmt.rows) * 4)
+        lop = FtqLinearOp(
+            struct_size=ctypes.sizeof(FtqLinearOp),
+            batch=int(batch),
+            x_dtype=int(x_dtype),
+            y_dtype=int(y_dtype),
+            prec_flags=int(prec_flags),
+            beta=float(beta),
+            x=x_dummy,
+            y=y_dummy,
+        )
+        carg = FtqOpCheckArg(
+            struct_size=ctypes.sizeof(FtqOpCheckArg),
+            op_kind=FTQ_OP_LINEAR,
+            weight=weight.raw.value,
+            op_desc=ctypes.addressof(lop),
+        )
+        req = FtqOpRequirements(struct_size=ctypes.sizeof(FtqOpRequirements))
+        _check(_lib().ftq_op_check(self.raw, ctypes.byref(carg), ctypes.byref(req)))
+        return req
+
+    def linear(
+        self,
+        weight: Weight,
+        x: np.ndarray,
+        *,
+        out: Optional[np.ndarray] = None,
+        prec_flags: int = FTQ_PREC_F32,
+        beta: float = 0.0,
+        epilogue: Optional[FtqEpilogue] = None,
+    ) -> np.ndarray:
+        wi = weight.info()
+        rows = int(wi.fmt.rows) // 2 if (epilogue is not None and (epilogue.flags & FTQ_EPI_PACKED_GATE_UP)) else int(wi.fmt.rows)
+        cols = int(wi.fmt.cols)
+        x_arr = np.ascontiguousarray(x)
+        if x_arr.dtype == np.float32:
+            x_dt = FTQ_DTYPE_F32
+        elif x_arr.dtype == np.float16:
+            x_dt = FTQ_DTYPE_F16
+        else:
+            x_arr = np.ascontiguousarray(x_arr, dtype=np.float32)
+            x_dt = FTQ_DTYPE_F32
+        is_1d = x_arr.ndim == 1
+        x2d = x_arr.reshape(1, cols) if is_1d else x_arr
+        if x2d.ndim != 2 or x2d.shape[1] != cols:
+            raise ValueError(f"x must have shape ({cols},) or (batch, {cols}), got {x_arr.shape}")
+        batch = int(x2d.shape[0])
+        out_shape = (rows,) if is_1d else (batch, rows)
+        if out is None:
+            out = np.empty(out_shape, dtype=x_arr.dtype)
+        if not out.flags.writeable or not out.flags["C_CONTIGUOUS"] or out.shape != out_shape:
+            raise ValueError(f"out must be writeable C-contiguous of shape {out_shape}")
+        if out.dtype not in (np.float32, np.float16):
+            raise ValueError("out dtype must be float32 or float16")
+        y_dt = FTQ_DTYPE_F32 if out.dtype == np.float32 else FTQ_DTYPE_F16
+        if np.shares_memory(x2d, out):
+            x2d = x2d.copy()
+        lop = FtqLinearOp(
+            struct_size=ctypes.sizeof(FtqLinearOp),
+            batch=batch,
+            x_dtype=x_dt,
+            y_dtype=y_dt,
+            prec_flags=int(prec_flags),
+            beta=float(beta),
+            x=FtqBuf.from_array(x2d) if batch > 0 else FtqBuf.null(),
+            y=FtqBuf.from_array(out) if batch > 0 else FtqBuf.null(),
+            x_row_stride_bytes=x2d.strides[0],
+            y_row_stride_bytes=out.strides[0] if not is_1d else rows * out.itemsize,
+            epilogue=ctypes.pointer(epilogue) if epilogue is not None else None,
+        )
+        _check(_lib().ftq_linear(self.raw, None, weight.raw, ctypes.byref(lop)))
+        return out
+
+    def decode(
+        self,
+        weight: Weight,
+        *,
+        out: Optional[np.ndarray] = None,
+        keep_rotated: bool = False,
+        padded: bool = False,
+    ) -> np.ndarray:
+        wi = weight.info()
+        if padded and not keep_rotated:
+            raise ValueError("padded=True requires keep_rotated=True")
+        rows = int(wi.padded_rows if padded else wi.fmt.rows)
+        cols = int(wi.padded_cols if padded else wi.fmt.cols)
+        if out is None:
+            out = np.empty((rows, cols), dtype=np.float32)
+        if not out.flags.writeable or out.dtype != np.float32 or not out.flags["C_CONTIGUOUS"] or out.shape != (rows, cols):
+            raise ValueError(f"out must be writeable C-contiguous float32 of shape {(rows, cols)}")
+        flags = (FTQ_DECODE_KEEP_ROTATED if keep_rotated else FTQ_DECODE_DEFAULT) | (
+            FTQ_DECODE_PADDED if padded else 0
+        )
+        dop = FtqDecodeOp(
+            struct_size=ctypes.sizeof(FtqDecodeOp),
+            dst_dtype=FTQ_DTYPE_F32,
+            domain=FTQ_DOMAIN_STORED if keep_rotated else FTQ_DOMAIN_LOGICAL,
+            flags=flags,
+            dst=FtqBuf.from_array(out),
+            dst_scales=FtqBuf.null(),
+            dst_row_stride_bytes=out.strides[0],
+        )
+        _check(_lib().ftq_decode(self.raw, None, weight.raw, ctypes.byref(dop)))
+        return out
+
+    def get_rows(
+        self,
+        weight: Weight,
+        row_ids: Union[Sequence[int], np.ndarray],
+        *,
+        dtype: str = "f32",
+        out: Optional[np.ndarray] = None,
+        strict_oob: bool = True,
+    ) -> np.ndarray:
+        wi = weight.info()
+        ids = np.ascontiguousarray(row_ids, dtype=np.int32)
+        if ids.ndim != 1:
+            raise ValueError("row_ids must be 1D")
+        n_rows = int(ids.shape[0])
+        cols = int(wi.fmt.cols)
+        dt_key = str(dtype).lower()
+        if dt_key in ("f32", "float32"):
+            np_dtype, c_dtype = np.float32, FTQ_DTYPE_F32
+        elif dt_key in ("f16", "float16"):
+            np_dtype, c_dtype = np.float16, FTQ_DTYPE_F16
+        else:
+            raise ValueError(f"unsupported dtype {dtype!r}")
+        if out is None:
+            out = np.empty((n_rows, cols), dtype=np_dtype)
+        op = FtqGetRowsOp(
+            struct_size=ctypes.sizeof(FtqGetRowsOp),
+            n_rows=n_rows,
+            dst_dtype=c_dtype,
+            flags=FTQ_GET_ROWS_STRICT_OOB if strict_oob else FTQ_GET_ROWS_DEFAULT,
+            row_ids=FtqBuf.from_array(ids) if n_rows > 0 else FtqBuf.null(),
+            dst=FtqBuf.from_array(out) if n_rows > 0 else FtqBuf.null(),
+            status=FtqBuf.null(),
+            dst_row_stride_bytes=out.strides[0],
+        )
+        _check(_lib().ftq_get_rows(self.raw, None, weight.raw, ctypes.byref(op)))
+        return out
+
+    def close(self) -> None:
+        if getattr(self, "_ptr", None):
+            _lib().ftq_ctx_destroy(self._ptr)
+            self._ptr = ctypes.c_void_p()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def __enter__(self) -> "Context":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+def inspect_blob(
+    data: Union[bytes, bytearray, memoryview, np.ndarray],
+    *,
+    base_offset: int = 0,
+    verify_crc: bool = False,
+) -> Tuple[FtqBlobLayout, bytes]:
+    """Inspect a single FTQ blob from a bounded byte buffer via `ftq_inspect_blob`."""
+    arr = np.frombuffer(data, dtype=np.uint8)
+    rd = _FtqReaderC(
+        struct_size=ctypes.sizeof(_FtqReaderC),
+        reserved=0,
+        base=arr.ctypes.data if arr.nbytes > 0 else None,
+        byte_len=arr.nbytes,
+    )
+    lay = FtqBlobLayout()
+    hdr64 = np.empty((64,), dtype=np.uint8)
+    flags = FTQ_INSPECT_VERIFY_CRC if verify_crc else FTQ_INSPECT_DEFAULT
+    _check(_lib().ftq_inspect_blob(ctypes.byref(rd), int(base_offset), flags, ctypes.byref(lay), hdr64.ctypes.data))
+    return lay, hdr64.tobytes()
+
+
+def inspect_span(
+    data: Union[bytes, bytearray, memoryview, np.ndarray],
+    n_matrices: int,
+    *,
+    base_offset: int = 0,
+    expected_rows: int = 0,
+    expected_cols: int = 0,
+    fixed_stride_bytes: int = 0,
+    inspect_flags: int = FTQ_INSPECT_DEFAULT,
+    return_offsets: bool = True,
+    return_headers: bool = False,
+) -> Tuple[FtqSpanInfo, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Inspect a contiguous/strided span of `n_matrices` blobs via `ftq_inspect_span`.
+
+    Passes byte capacities (`offsets_cap_bytes` and `hdrs_cap_bytes`) per FTQ v2 C11 ABI.
+    """
+    arr = np.frombuffer(data, dtype=np.uint8)
+    rd = _FtqReaderC(
+        struct_size=ctypes.sizeof(_FtqReaderC),
+        reserved=0,
+        base=arr.ctypes.data if arr.nbytes > 0 else None,
+        byte_len=arr.nbytes,
+    )
+    info = FtqSpanInfo(struct_size=ctypes.sizeof(FtqSpanInfo))
+    offsets = np.empty((int(n_matrices) + 1,), dtype=np.uint64) if return_offsets else None
+    hdrs = np.empty((int(n_matrices), 64), dtype=np.uint8) if return_headers else None
+    _check(
+        _lib().ftq_inspect_span(
+            ctypes.byref(rd),
+            int(base_offset),
+            int(n_matrices),
+            int(expected_rows),
+            int(expected_cols),
+            int(fixed_stride_bytes),
+            int(inspect_flags),
+            ctypes.byref(info),
+            offsets.ctypes.data if offsets is not None else None,
+            offsets.nbytes if offsets is not None else 0,
+            hdrs.ctypes.data if hdrs is not None else None,
+            hdrs.nbytes if hdrs is not None else 0,
+        )
+    )
+    return info, offsets, hdrs
+
+
+def inspect_bundle(
+    data: Union[bytes, bytearray, memoryview, np.ndarray],
+    expected_shapes: Optional[Sequence[Tuple[int, int]]] = None,
+    *,
+    n_parts: Optional[int] = None,
+    base_offset: int = 0,
+    require_same_class_mask: int = 0,
+    inspect_flags: int = FTQ_INSPECT_DEFAULT,
+    return_headers: bool = False,
+) -> Tuple[FtqBundleInfo, Optional[np.ndarray]]:
+    """Inspect a multi-part MoE bundle via `ftq_inspect_bundle`."""
+    arr = np.frombuffer(data, dtype=np.uint8)
+    rd = _FtqReaderC(
+        struct_size=ctypes.sizeof(_FtqReaderC),
+        reserved=0,
+        base=arr.ctypes.data if arr.nbytes > 0 else None,
+        byte_len=arr.nbytes,
+    )
+    shapes_arr = None
+    if expected_shapes is not None:
+        shapes_list = list(expected_shapes)
+        if n_parts is None:
+            n_parts = len(shapes_list)
+        shapes_arr = (FtqPartShape * len(shapes_list))(
+            *(FtqPartShape(int(r), int(c)) for r, c in shapes_list)
+        )
+    if n_parts is None:
+        raise ValueError("supply expected_shapes or n_parts")
+    info = FtqBundleInfo(struct_size=ctypes.sizeof(FtqBundleInfo))
+    hdrs = np.empty((int(n_parts), 64), dtype=np.uint8) if return_headers else None
+    _check(
+        _lib().ftq_inspect_bundle(
+            ctypes.byref(rd),
+            int(base_offset),
+            int(n_parts),
+            shapes_arr,
+            int(require_same_class_mask),
+            int(inspect_flags),
+            ctypes.byref(info),
+            hdrs.ctypes.data if hdrs is not None else None,
+            hdrs.nbytes if hdrs is not None else 0,
+        )
+    )
+    return info, hdrs
 
 
 def from_bytes(data: Union[bytes, bytearray, memoryview, np.ndarray]) -> Tensor:
@@ -1104,7 +2353,9 @@ def encode(
         fmt.lut_version = FTQ_LUT_VER_CUSTOM
 
     opts = FtqEncodeOpts()
-    _lib().ftq_encode_opts_init(ctypes.byref(opts))
+    opts.struct_size = ctypes.sizeof(FtqEncodeOpts)
+    opts.quality = FTQ_QUALITY_EXACT
+    opts.weight_kind = FTQ_WEIGHT_NONE
     opts.refine_iters = _refine_passes(refine_iters)
     opts.quality = quality
     opts.fit_custom_lut = 1 if fit_custom_lut else 0
@@ -1180,18 +2431,142 @@ from .io import (  # noqa: E402
     open_reader,
 )
 
-__version__ = "1.0.0"
+__version__ = "3.0.0"
 
 __all__ = [
     "__version__",
     "FTQ_ABI_VERSION",
     "FTQ_FORMAT_VERSION",
+    "FTQ_VERSION_MAJOR",
+    "FTQ_VERSION_MINOR",
+    "FTQ_VERSION_PATCH",
+    "FTQ1_WIRE_HEADER_SIZE",
+    "FTQ1_WIRE_FORMAT_SIZE",
+    "FTQ1_WIRE_FORMAT_ABI_VERSION",
     "FTQ_TILE_DIM",
+    "FTQ_TILE_WEIGHTS",
     "FTQ_ROW_TILE_COLS",
+    "FTQ_TRELLIS_L",
+    "FTQ_TRELLIS_V",
+    "FTQ_FIB_HASH",
     "FTQ_LUT_MAX_ENTRIES",
     "FTQ_LUT_FIB1024",
     "FTQ_LUT_FIB512",
+    "FTQ_FWHT_BLOCK",
+    "FTQ_RATE_Q3_MIN",
+    "FTQ_RATE_Q3_MAX",
+    "FTQ_FINE_BITS_MAX",
+    "FTQ_MAGIC_U32",
     "FTQ_OK",
+    "FTQ_ERROR_INVALID_ARG",
+    "FTQ_ERROR_ABI_MISMATCH",
+    "FTQ_ERROR_BAD_RATE",
+    "FTQ_ERROR_BAD_SHAPE",
+    "FTQ_ERROR_BUFFER_TOO_SMALL",
+    "FTQ_ERROR_BAD_ALIGNMENT",
+    "FTQ_ERROR_CORRUPT",
+    "FTQ_ERROR_UNSUPPORTED",
+    "FTQ_ERROR_OUT_OF_MEMORY",
+    "FTQ_ERROR_BACKEND",
+    "FTQ_ERROR_IO",
+    "FTQ_ERROR_CAPTURE_UNSAFE",
+    "FTQ_ERROR_SCRATCH_TOO_SMALL",
+    "FTQ_ERROR_STALE_GENERATION",
+    "FTQ_ERROR_CLASS_MISMATCH",
+    "FTQ_BACKEND_CPU",
+    "FTQ_BACKEND_CUDA",
+    "FTQ_BACKEND_METAL",
+    "FTQ_BACKEND_VULKAN",
+    "FTQ_BACKEND_WEBGPU",
+    "FTQ_DTYPE_NONE",
+    "FTQ_DTYPE_F32",
+    "FTQ_DTYPE_F16",
+    "FTQ_DTYPE_I8",
+    "FTQ_DTYPE_BLOCK_I8",
+    "FTQ_DTYPE_I32",
+    "FTQ_DTYPE_U32",
+    "FTQ_DOMAIN_LOGICAL",
+    "FTQ_DOMAIN_STORED",
+    "FTQ_PREC_F32",
+    "FTQ_PREC_ALLOW_FP16",
+    "FTQ_PREC_ALLOW_W8A8",
+    "FTQ_PREC_STRICT_I8",
+    "FTQ_BUF_UNSIZED",
+    "FTQ_CMD_DEFAULT",
+    "FTQ_CMD_MTL_CONCURRENT",
+    "FTQ_CMD_DEBUG_ASSERT_GRAPH",
+    "FTQ_CAP_W8A8",
+    "FTQ_CAP_FP16_MMA",
+    "FTQ_CAP_UMA",
+    "FTQ_CAP_MOE_DYNAMIC",
+    "FTQ_CAP_MOE_GROUPED",
+    "FTQ_CAP_MOE_WEIGHTED_REDUCE",
+    "FTQ_CAP_EPILOGUE",
+    "FTQ_CAP_GRAPH_CAPTURE_SAFE",
+    "FTQ_CPU_SCALAR",
+    "FTQ_CPU_NEON",
+    "FTQ_CPU_AVX2",
+    "FTQ_CPU_AVX512",
+    "FTQ_CPU_F16C",
+    "FTQ_BIND_DEFAULT",
+    "FTQ_BIND_VERIFY_CRC",
+    "FTQ_BIND_COPY",
+    "FTQ_BIND_FROM_SECTIONS",
+    "FTQ_BIND_FROM_HOST_TENSOR",
+    "FTQ_WEIGHT_CAP_W8A8_ELIGIBLE",
+    "FTQ_WEIGHT_CAP_FP16_SAFE",
+    "FTQ_WEIGHT_CAP_ROW_TILE",
+    "FTQ_MOE_TABLE_STATIC",
+    "FTQ_MOE_TABLE_DYNAMIC",
+    "FTQ_MOE_CAP_W8A8_ELIGIBLE",
+    "FTQ_MOE_CAP_PACKED_GLU_PREFILL",
+    "FTQ_MOE_CAP_SHARED_ROT_IN",
+    "FTQ_MOE_CAP_SHARED_ROT_OUT",
+    "FTQ_MOE_CAP_WEIGHTED_REDUCE",
+    "FTQ_MOE_CAP_DYNAMIC",
+    "FTQ_MAX_BUNDLE_PARTS",
+    "FTQ_INSPECT_DEFAULT",
+    "FTQ_INSPECT_VERIFY_CRC",
+    "FTQ_INSPECT_REQUIRE_UNIFORM_STRIDE",
+    "FTQ_INSPECT_REQUIRE_UNIFORM_CLASS",
+    "FTQ_GLU_NONE",
+    "FTQ_GLU_SWIGLU",
+    "FTQ_GLU_GEGLU",
+    "FTQ_GLU_GEGLU_ERF",
+    "FTQ_GLU_SWIGLU_OAI",
+    "FTQ_GLU_SWIGLU_CLAMP",
+    "FTQ_GLU_SITU",
+    "FTQ_EPI_DEFAULT",
+    "FTQ_EPI_PACKED_GATE_UP",
+    "FTQ_EPI_PACKED_SWAPPED",
+    "FTQ_EPI_EXT_UP",
+    "FTQ_EPI_CUSTOM_ALPHA",
+    "FTQ_EPI_CUSTOM_LIMIT",
+    "FTQ_BIAS_NONE",
+    "FTQ_BIAS_BCAST",
+    "FTQ_BIAS_FULL",
+    "FTQ_BIAS_EXPERT",
+    "FTQ_MOE_OUT_SLOTS",
+    "FTQ_MOE_OUT_WEIGHTED_REDUCE",
+    "FTQ_MOE_DEFAULT",
+    "FTQ_MOE_SKIP_MISSING",
+    "FTQ_MOE_KEEP_ROT_OUT",
+    "FTQ_MOE_MISSING_IS_ERROR",
+    "FTQ_MOE_STATUS_BAD_HEADER",
+    "FTQ_MOE_STATUS_CLASS_MISMATCH",
+    "FTQ_MOE_STATUS_OOB_INDEX",
+    "FTQ_MOE_STATUS_MISSING_SLOT",
+    "FTQ_ROUTE_DOMAIN_DEVICE_CSR",
+    "FTQ_ROUTE_DOMAIN_HOST_CSR",
+    "FTQ_GET_ROWS_DEFAULT",
+    "FTQ_GET_ROWS_STRICT_OOB",
+    "FTQ_PATH_F32",
+    "FTQ_PATH_FP16_MMA",
+    "FTQ_PATH_W8A8_MMA",
+    "FTQ_PATH_PACKED_GLU",
+    "FTQ_PATH_WEIGHTED_REDUCE",
+    "FTQ_PATH_GROUPED_CSR",
+    "FTQ_PATH_ROW_TILE",
     "FTQ_LUT_INT8_1024",
     "FTQ_LUT_INT8_512",
     "FTQ_LUT_FP16_1024",
@@ -1212,7 +2587,6 @@ __all__ = [
     "FTQ_FLAG_CUSTOM_LUT",
     "FTQ_FLAG_VAR_RATE",
     "FTQ_FLAG_ROW_TILE",
-    "FTQ_MOE_KEEP_ROT_OUT",
     "FTQ_QUALITY_FAST",
     "FTQ_QUALITY_BALANCED",
     "FTQ_QUALITY_EXACT",
@@ -1221,9 +2595,14 @@ __all__ = [
     "FTQ_WEIGHT_NONE",
     "FTQ_WEIGHT_DIAG",
     "FTQ_WEIGHT_LDLQ",
-    "FTQ_OP_ENCODE",
+    "FTQ_OP_LINEAR",
+    "FTQ_OP_MOE_ROUTED",
+    "FTQ_OP_MOE_GROUPED",
+    "FTQ_OP_GET_ROWS",
     "FTQ_OP_DECODE",
-    "FTQ_OP_GEMV",
+    "FTQ_OP_FWHT128",
+    "FTQ_OP_QUANTIZE_ACT",
+    "FTQ_OP_ENCODE",
     "FTQ_DECODE_DEFAULT",
     "FTQ_DECODE_KEEP_ROTATED",
     "FTQ_DECODE_PADDED",
@@ -1235,7 +2614,39 @@ __all__ = [
     "FtqRowMeta",
     "FtqSectionSpans",
     "FtqTensorC",
+    "FtqBuf",
+    "FtqCmd",
+    "FtqCpuCfg",
+    "FtqCtxInfo",
+    "FtqMoeClassDesc",
+    "FtqReader",
+    "FtqSpanInfo",
+    "FtqPartShape",
+    "FtqBundleInfo",
+    "FtqSections",
+    "FtqWeightBindDesc",
+    "FtqWeightInfo",
+    "FtqProjection",
+    "FtqMoePartDesc",
+    "FtqMoeTableDesc",
+    "FtqSlotPartSpan",
+    "FtqSlotUpdateReport",
+    "FtqMoeTableInfo",
+    "FtqActI8Desc",
+    "FtqActBlockI8Desc",
+    "FtqEpilogue",
+    "FtqLinearOp",
+    "FtqMoeRoutedOp",
+    "FtqMoeGroupedOp",
+    "FtqGetRowsOp",
+    "FtqDecodeOp",
+    "FtqFwht128Op",
+    "FtqQuantizeActOp",
+    "FtqOpCheckArg",
+    "FtqOpRequirements",
     "ThreadPool",
+    "Context",
+    "Weight",
     "Tensor",
     "FtqBlobWriter",
     "SafetensorsWriter",
@@ -1246,6 +2657,9 @@ __all__ = [
     "rate_info",
     "parse_blob_header",
     "blob_size_for_format",
+    "inspect_blob",
+    "inspect_span",
+    "inspect_bundle",
     "fwht128_rows",
     "from_bytes",
     "encode",

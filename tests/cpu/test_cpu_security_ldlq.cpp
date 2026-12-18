@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "test_common.hpp"
+#include "test_cpu_v2_helpers.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -60,12 +61,12 @@ int ftq_test_cpu_security_ldlq(void) {
             std::vector<float> out0(16), out1(16);
             ftq_exec ex0{ ws0.data(), ws0.size() * sizeof(float), nullptr, nullptr, 1 };
             ftq_exec ex1{ ws1.data(), ws1.size() * sizeof(float), nullptr, nullptr, 1 };
-            CHECK(ftq_decode_f32(&tv, 0, 0, out0.data(), 16 * sizeof(float), 0, &ex0) == FTQ_OK, "dec rot_out ws0");
-            CHECK(ftq_decode_f32(&tv, 0, 0, out1.data(), 16 * sizeof(float), 0, &ex1) == FTQ_OK, "dec rot_out ws1");
+            CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, out0.data(), 16 * sizeof(float), 0, &ex0) == FTQ_OK, "dec rot_out ws0");
+            CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, out1.data(), 16 * sizeof(float), 0, &ex1) == FTQ_OK, "dec rot_out ws1");
             for (int i = 0; i < 16; i++) CHECK(out0[i] == out1[i], "ROT_OUT_128 decode independent of workspace");
             /* 8d. ftq_decode_f16 on padded tail [1, 2) must not underflow */
             uint16_t sentinel = 0xBEEFu;
-            CHECK(ftq_decode_f16(&tv, 1, 2, &sentinel, 16 * sizeof(uint16_t), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "f16 padded tail safe");
+            CHECK(ftq_test::cpu_decode_f16(&tv, 1, 2, &sentinel, 16 * sizeof(uint16_t), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "f16 padded tail safe");
             CHECK(sentinel == 0xBEEFu, "f16 padded tail untouched");
         }
 
@@ -74,8 +75,8 @@ int ftq_test_cpu_security_ldlq(void) {
             auto enc = ftq::encode_f32(W.data(), 32, 32, 16, 0, FTQ_QUALITY_FAST, &pool);
             auto tv = enc.view();
             std::vector<float> xin(32, 1.0f), yref(32, 0.0f), yinplace = xin;
-            CHECK(ftq_gemv_f32(&tv, xin.data(), yref.data(), nullptr) == FTQ_OK, "gemv ref");
-            CHECK(ftq_gemv_f32(&tv, yinplace.data(), yinplace.data(), nullptr) == FTQ_OK, "gemv inplace");
+            CHECK(ftq_test::cpu_gemv_f32(&tv, xin.data(), yref.data(), nullptr) == FTQ_OK, "gemv ref");
+            CHECK(ftq_test::cpu_gemv_f32(&tv, yinplace.data(), yinplace.data(), nullptr) == FTQ_OK, "gemv inplace");
             for (int i = 0; i < 32; i++) CHECK(std::fabs(yref[i] - yinplace[i]) < 1e-6f, "gemv inplace matches ref");
         }
 
@@ -173,7 +174,7 @@ int ftq_test_cpu_security_ldlq(void) {
             auto e_none = ftq::encode_f32(Wl.data(), LR, LC, 16, 0, FTQ_QUALITY_EXACT, &pool, &o_none);
             std::vector<float> r_none((size_t)LR * LC);
             auto tn = e_none.view();
-            CHECK(ftq_decode_f32(&tn, 0, 0, r_none.data(), (ptrdiff_t)LC * sizeof(float), 0, nullptr) == FTQ_OK, "dec none");
+            CHECK(ftq_test::cpu_decode_f32(&tn, 0, 0, r_none.data(), (ptrdiff_t)LC * sizeof(float), 0, nullptr) == FTQ_OK, "dec none");
             for (const auto &cs : cases) {
                 std::vector<float> H((size_t)LC * LC, 0.0f);
                 for (uint32_t i = 0; i < 16u; i++) {
@@ -189,7 +190,7 @@ int ftq_test_cpu_security_ldlq(void) {
                 auto e_ldlq = ftq::encode_f32(Wl.data(), LR, LC, 16, 0, FTQ_QUALITY_EXACT, &pool, &o_ldlq);
                 std::vector<float> r_ldlq((size_t)LR * LC);
                 auto tl = e_ldlq.view();
-                CHECK(ftq_decode_f32(&tl, 0, 0, r_ldlq.data(), (ptrdiff_t)LC * sizeof(float), 0, nullptr) == FTQ_OK, "dec ldlq");
+                CHECK(ftq_test::cpu_decode_f32(&tl, 0, 0, r_ldlq.data(), (ptrdiff_t)LC * sizeof(float), 0, nullptr) == FTQ_OK, "dec ldlq");
                 auto proxy = [&](const std::vector<float> &rec) {
                     double tot = 0.0;
                     for (uint32_t r = 0; r < LR; r++) {
@@ -254,9 +255,12 @@ int ftq_test_cpu_security_ldlq(void) {
             CHECK(ftq_blob_size(&tvc, &bsz_c) == FTQ_OK && bsz_c == bsz_k + 2048u,
                   "custom LUT blob embeds exact 2048B LUT section");
 
-            /* 8l. ftq_blob_parse_header + ftq_tensor_from_sections + padded stored dequant_i8 */
+            /* 8l. ftq_inspect_blob + ftq_tensor_from_sections + padded stored dequant_i8 */
             ftq_blob_layout lay{};
-            CHECK(ftq_blob_parse_header(bp, bsz_k, &lay) == FTQ_OK, "blob_parse_header");
+            ftq_reader rd_k{};
+            ftq_reader_init_mem(&rd_k, bp, bsz_k);
+            uint8_t hdr_k[64]{};
+            CHECK(ftq_inspect_blob(&rd_k, 0u, FTQ_INSPECT_DEFAULT, &lay, hdr_k) == FTQ_OK, "inspect_blob");
             CHECK(lay.payload_offset == 64u && lay.lut_bytes == 0u, "header layout offsets");
             ftq_section_spans sp{};
             sp.payload = bp + lay.payload_offset; sp.payload_bytes = lay.payload_bytes;
@@ -272,29 +276,29 @@ int ftq_test_cpu_security_ldlq(void) {
             auto tvr = enc_r.view();
             std::vector<int8_t> qpad(128u * 128u);
             std::vector<float> scpad(128u);
-            CHECK(ftq_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(), FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(), FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
                   "dequant_i8 FTQ_DECODE_PADDED");
-            CHECK(ftq_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(),
-                                 FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(),
+                                           FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
                   "dequant_i8 FTQ_DECODE_KEEP_ROTATED|PADDED");
-            CHECK(ftq_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(), (1u << 2), nullptr) == FTQ_ERROR_UNSUPPORTED,
+            CHECK(ftq_test::cpu_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(), (1u << 2), nullptr) == FTQ_ERROR_UNSUPPORTED,
                   "dequant_i8 rejects unknown flag bits");
 
             /* 8m. FTQ_DECODE_PADDED sentinel test (FP32 & FP16) + extreme fine_delta overflow guard */
             auto enc_nr = ftq::encode_f32(W.data(), 17, 19, 32, 0, FTQ_QUALITY_FAST, &pool);
             auto tvnr = enc_nr.view();
             std::vector<float> f32_pad(32u * 32u, std::numeric_limits<float>::quiet_NaN());
-            CHECK(ftq_decode_f32(&tvnr, 0, 0, f32_pad.data(), 32 * (ptrdiff_t)sizeof(float),
-                                 FTQ_DECODE_PADDED, nullptr) == FTQ_ERROR_INVALID_ARG,
+            CHECK(ftq_test::cpu_decode_f32(&tvnr, 0, 0, f32_pad.data(), 32 * (ptrdiff_t)sizeof(float),
+                                           FTQ_DECODE_PADDED, nullptr) == FTQ_ERROR_INVALID_ARG,
                   "FTQ_DECODE_PADDED without KEEP_ROTATED rejected");
-            CHECK(ftq_decode_f32(&tvnr, 0, 0, f32_pad.data(), 32 * (ptrdiff_t)sizeof(float),
-                                 FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_decode_f32(&tvnr, 0, 0, f32_pad.data(), 32 * (ptrdiff_t)sizeof(float),
+                                           FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
                   "CPU ftq_decode_f32 FTQ_DECODE_PADDED");
             for (float v : f32_pad) CHECK(std::isfinite(v), "CPU ftq_decode_f32 PADDED writes all 1024 elements");
 
             std::vector<uint16_t> f16_pad(32u * 32u, 0x7E00u); /* FP16 NaN sentinel */
-            CHECK(ftq_decode_f16(&tvnr, 0, 0, f16_pad.data(), 32 * (ptrdiff_t)sizeof(uint16_t),
-                                 FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_decode_f16(&tvnr, 0, 0, f16_pad.data(), 32 * (ptrdiff_t)sizeof(uint16_t),
+                                           FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
                   "CPU ftq_decode_f16 FTQ_DECODE_PADDED");
             for (uint16_t h : f16_pad) CHECK((h & 0x7C00u) != 0x7C00u, "CPU ftq_decode_f16 PADDED writes all 1024 elements");
 
@@ -302,7 +306,7 @@ int ftq_test_cpu_security_ldlq(void) {
             auto tv_big = enc_nr.view();
             std::vector<int8_t> qbig(17u * 19u);
             std::vector<float> sbig(17u);
-            CHECK(ftq_dequant_i8(&tv_big, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+            CHECK(ftq_test::cpu_dequant_i8(&tv_big, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
                   "extreme fine_delta=1e30f safe fallback");
 
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
@@ -310,8 +314,8 @@ int ftq_test_cpu_security_ldlq(void) {
             enc_nr.fmt.fine_delta = 4.0f;
             auto overflow_view = enc_nr.view();
             std::vector<float> fref(17u * 19u);
-            CHECK(ftq_decode_f32(&overflow_view, 0, 0, fref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu grid overflow decode");
-            CHECK(ftq_dequant_i8(&overflow_view, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu grid overflow dq_i8");
+            CHECK(ftq_test::cpu_decode_f32(&overflow_view, 0, 0, fref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu grid overflow decode");
+            CHECK(ftq_test::cpu_dequant_i8(&overflow_view, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu grid overflow dq_i8");
             for (uint32_t r = 0; r < 17u; r++)
                 for (uint32_t c = 0; c < 19u; c++)
                     CHECK(std::fabs((float)qbig[r * 19u + c] * sbig[r] - fref[r * 19u + c]) <= sbig[r] * 0.55f + 1e-5f,
@@ -339,8 +343,8 @@ int ftq_test_cpu_security_ldlq(void) {
                 enc_mix.fmt.fine_delta = 1.5f; /* fine_delta * 64 = 96 (even integer -> tile-row 0 eligible) */
                 auto tv_mix = enc_mix.view();
                 std::vector<float> dec_mix(16u * 32u, 0.0f);
-                CHECK(ftq_decode_f32(&tv_mix, 0, 0, dec_mix.data(), 32 * (ptrdiff_t)sizeof(float),
-                                     FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "mix decode_f32");
+                CHECK(ftq_test::cpu_decode_f32(&tv_mix, 0, 0, dec_mix.data(), 32 * (ptrdiff_t)sizeof(float),
+                                               FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "mix decode_f32");
                 const float *stored_sc = static_cast<const float *>(tv_mix.scales);
                 float r0_max_q = 0.0f, r1_max_q = 0.0f, r1_absmax = 0.0f;
                 for (uint32_t c = 0; c < 32u; c++) {
@@ -353,8 +357,8 @@ int ftq_test_cpu_security_ldlq(void) {
 
                 std::vector<int8_t> q_mix((size_t)16u * stride_bytes, (int8_t)0x5A);
                 std::vector<float> s_mix(16u, -1.0f);
-                CHECK(ftq_dequant_i8(&tv_mix, 0, 0, q_mix.data(), stride_bytes, s_mix.data(),
-                                     FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "mix cpu dequant_i8");
+                CHECK(ftq_test::cpu_dequant_i8(&tv_mix, 0, 0, q_mix.data(), stride_bytes, s_mix.data(),
+                                               FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "mix cpu dequant_i8");
                 /* Row 0: no overflow -> keeps stored_row_scale / 64 and exact grid codes */
                 CHECK(std::fabs(s_mix[0] - stored_sc[0] / 64.0f) <= 1e-6f * (1.0f + std::fabs(stored_sc[0] / 64.0f)),
                       "single eligible tile-row: non-overflow row 0 keeps stored_row_scale / 64");
@@ -391,8 +395,8 @@ int ftq_test_cpu_security_ldlq(void) {
                     auto tv_off = enc_mix.view();
                     std::vector<int8_t> cq_off((size_t)16u * stride_bytes, (int8_t)0x5A);
                     std::vector<float> cs_off(16u, -1.0f);
-                    CHECK(ftq_dequant_i8(&tv_off, 0, 0, cq_off.data(), stride_bytes, cs_off.data(),
-                                         FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "off-grid zero row cpu dq_i8");
+                    CHECK(ftq_test::cpu_dequant_i8(&tv_off, 0, 0, cq_off.data(), stride_bytes, cs_off.data(),
+                                                   FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "off-grid zero row cpu dq_i8");
                     CHECK(cs_off[2] == 0.0f, "off-grid zero row 2 scale == 0");
                     for (uint32_t c = 0; c < 32u; c++)
                         CHECK(cq_off[(size_t)2u * stride_bytes + c] == 0, "off-grid zero row 2 codes == 0");
@@ -418,8 +422,8 @@ int ftq_test_cpu_security_ldlq(void) {
                 auto e1 = ftq::encode_f32(Wn.data(), NR, NC, 16, 0, FTQ_QUALITY_EXACT, &pool, &o1);
                 std::vector<float> r0((size_t)NR * NC), r1((size_t)NR * NC);
                 auto t0 = e0.view(), t1 = e1.view();
-                CHECK(ftq_decode_f32(&t0, 0, 0, r0.data(), (ptrdiff_t)NC * sizeof(float), 0, nullptr) == FTQ_OK, "dec 16x40 none");
-                CHECK(ftq_decode_f32(&t1, 0, 0, r1.data(), (ptrdiff_t)NC * sizeof(float), 0, nullptr) == FTQ_OK, "dec 16x40 ldlq");
+                CHECK(ftq_test::cpu_decode_f32(&t0, 0, 0, r0.data(), (ptrdiff_t)NC * sizeof(float), 0, nullptr) == FTQ_OK, "dec 16x40 none");
+                CHECK(ftq_test::cpu_decode_f32(&t1, 0, 0, r1.data(), (ptrdiff_t)NC * sizeof(float), 0, nullptr) == FTQ_OK, "dec 16x40 ldlq");
                 auto proxy40 = [&](const std::vector<float> &rec) {
                     double tot = 0.0;
                     for (uint32_t r = 0; r < NR; r++)
@@ -434,6 +438,91 @@ int ftq_test_cpu_security_ldlq(void) {
                 };
                 double p0 = proxy40(r0), p1 = proxy40(r1);
                 CHECK(p1 < p0 * 0.80, "unrotated non-16-multiple 16x40 LDLQ active and improves Hessian proxy loss");
+            }
+
+            /* 8c. v2 CPU backend regression checks (pd.offset, n_x_slots, flags, route_mem_domain) */
+            {
+                ftq_ctx *cctx = nullptr;
+                CHECK(ftq_ctx_create_cpu(nullptr, &cctx) == FTQ_OK && cctx != nullptr, "create cpu ctx");
+                auto e0 = ftq::encode_f32(W.data(), 16u, 32u, 16u, 0u, FTQ_QUALITY_FAST, &pool);
+                auto tv0 = e0.view();
+                uint64_t blob_sz = 0u, blob_wr = 0u;
+                CHECK(ftq_blob_size(&tv0, &blob_sz) == FTQ_OK && blob_sz > 0u, "blob size");
+                const size_t pad_off = 64u;
+                std::vector<uint8_t> off_buf(pad_off + (size_t)blob_sz, 0u);
+                CHECK(ftq_blob_write(&tv0, off_buf.data() + pad_off, blob_sz, &blob_wr) == FTQ_OK, "write blob");
+
+                ftq_moe_part_desc pd{};
+                ftq_moe_part_desc_init(&pd);
+                CHECK(ftq_moe_class_desc_from_header(off_buf.data() + pad_off, &pd.cls) == FTQ_OK,
+                      "class desc from header");
+                pd.base = ftq_buf_ptr(off_buf.data(), off_buf.size());
+                pd.offset = pad_off;
+
+                ftq_moe_table_desc td{};
+                ftq_moe_table_desc_init(&td);
+                td.mode = FTQ_MOE_TABLE_STATIC;
+                td.n_slots = 1u;
+                td.n_parts = 1u;
+                td.parts = &pd;
+
+                ftq_moe_table *mtbl = nullptr;
+                CHECK(ftq_moe_table_create(cctx, &td, &mtbl) == FTQ_OK && mtbl != nullptr,
+                      "static cpu moe table honors nonzero pd.offset");
+
+                std::vector<float> hx(2u * 32u, 0.0f);
+                for (uint32_t c = 0u; c < 32u; ++c) {
+                    hx[c] = 1.0f;
+                    hx[32u + c] = 2.0f;
+                }
+                std::vector<float> hy(4u * 16u, 0.0f);
+                int32_t ids[4] = {0, 0, 0, 0};
+
+                ftq_moe_routed_op mop{};
+                ftq_moe_routed_op_init(&mop);
+                mop.n_tokens = 1u;
+                mop.top_k = 4u;
+                mop.n_x_slots = 2u;
+                mop.ids = ftq_buf_ptr(ids, sizeof(ids));
+                mop.x = ftq_buf_ptr(hx.data(), hx.size() * sizeof(float));
+                mop.y = ftq_buf_ptr(hy.data(), hy.size() * sizeof(float));
+                ftq_projection proj = ftq_proj(mtbl, 0u);
+                ftq_cmd cmd = ftq_cmd_cpu(nullptr, nullptr, 1u, ftq_buf_null());
+
+                CHECK(ftq_moe_routed(cctx, &cmd, proj, &mop) == FTQ_OK, "cpu moe_routed s % n_x_slots");
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    CHECK(std::fabs(hy[2u * 16u + r] - hy[r]) < 1e-6f &&
+                          std::fabs(hy[3u * 16u + r] - hy[16u + r]) < 1e-6f,
+                          "cpu moe_routed uses s % n_x_slots parity");
+                }
+
+                mop.n_x_slots = 3u;
+                CHECK(ftq_moe_routed(cctx, &cmd, proj, &mop) == FTQ_ERROR_INVALID_ARG,
+                      "cpu moe_routed rejects top_k % n_x_slots != 0");
+                mop.n_x_slots = 0u;
+                CHECK(ftq_moe_routed(cctx, &cmd, proj, &mop) == FTQ_ERROR_INVALID_ARG,
+                      "cpu moe_routed rejects n_x_slots == 0");
+                mop.n_x_slots = 2u;
+                mop.flags = FTQ_MOE_KEEP_ROT_OUT;
+                CHECK(ftq_moe_routed(cctx, &cmd, proj, &mop) == FTQ_ERROR_UNSUPPORTED,
+                      "cpu moe_routed rejects FTQ_MOE_KEEP_ROT_OUT");
+
+                ftq_moe_grouped_op gop{};
+                ftq_moe_grouped_op_init(&gop);
+                gop.route_mem_domain = FTQ_ROUTE_DOMAIN_DEVICE_CSR;
+                CHECK(ftq_moe_grouped(cctx, &cmd, &gop) == FTQ_ERROR_UNSUPPORTED,
+                      "cpu moe_grouped rejects DEVICE_CSR route_mem_domain");
+                ftq_op_check_arg carg{};
+                ftq_op_check_arg_init(&carg, FTQ_OP_MOE_GROUPED);
+                carg.op_desc = &gop;
+                ftq_op_requirements req{};
+                ftq_op_requirements_init(&req);
+                CHECK(ftq_op_check(cctx, &carg, &req) == FTQ_OK &&
+                      req.supported == 0u && req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+                      "cpu op_check agrees with DEVICE_CSR rejection");
+
+                ftq_moe_table_destroy(mtbl);
+                ftq_ctx_destroy(cctx);
             }
         }
 

@@ -734,16 +734,12 @@ ftq_status launch_gemm_f32_simt_strided(
     return FTQ_ERROR_INVALID_ARG;
 }
 
-} // namespace ftq_cuda_internal
-
-extern "C" {
-
-ftq_status ftq_cuda_quantize_x_i8_device(
-    ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w_rot_ref,
+ftq_status cuda_quantize_x_i8_device(
+    ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w_rot_ref,
     uint32_t batch, uint32_t cols,
     const void *d_x, uint32_t x_dtype, ptrdiff_t x_row_stride_bytes,
     int8_t *d_qx, float *d_x_scales, ftq_act_i8_desc *act_out_desc,
-    void *cuda_stream) {
+    cudaStream_t stream) {
     if (!ctx) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     if (w_rot_ref) {
@@ -754,8 +750,8 @@ ftq_status ftq_cuda_quantize_x_i8_device(
     if (cols == 0u || (w_rot_ref && cols != w_rot_ref->fmt.cols)) return FTQ_ERROR_BAD_SHAPE;
 
     size_t elem_bytes = 0u;
-    if (x_dtype == FTQ_ACT_DTYPE_FP32) elem_bytes = sizeof(float);
-    else if (x_dtype == FTQ_ACT_DTYPE_FP16) elem_bytes = sizeof(uint16_t);
+    if (x_dtype == FTQ_DTYPE_F32) elem_bytes = sizeof(float);
+    else if (x_dtype == FTQ_DTYPE_F16) elem_bytes = sizeof(uint16_t);
     else return FTQ_ERROR_UNSUPPORTED;
 
     if (x_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
@@ -766,7 +762,7 @@ ftq_status ftq_cuda_quantize_x_i8_device(
 
     const bool apply_rot = (w_rot_ref != nullptr) && ((w_rot_ref->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u);
     const uint32_t out_cols = apply_rot ? w_rot_ref->pc : cols;
-    const uint32_t out_domain = apply_rot ? FTQ_ACT_DOMAIN_STORED : FTQ_ACT_DOMAIN_LOGICAL;
+    const uint32_t out_domain = apply_rot ? FTQ_DOMAIN_STORED : FTQ_DOMAIN_LOGICAL;
     if (out_cols < cols) return FTQ_ERROR_BAD_SHAPE;
     if (batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
 
@@ -813,10 +809,9 @@ ftq_status ftq_cuda_quantize_x_i8_device(
         return FTQ_ERROR_INVALID_ARG;
     }
 
-    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     const ptrdiff_t ld_x = ptrdiff_t(eff_x_stride_bytes / elem_bytes);
     if (apply_rot) {
-        if (x_dtype == FTQ_ACT_DTYPE_FP32) {
+        if (x_dtype == FTQ_DTYPE_F32) {
             quantize_rot128_i8_kernel<float><<<grid(batch), gemv_threads, 0, stream>>>(
                 static_cast<const float *>(d_x), ld_x, batch, cols, out_cols,
                 w_rot_ref->signs_in_ptr, d_qx, d_x_scales);
@@ -826,7 +821,7 @@ ftq_status ftq_cuda_quantize_x_i8_device(
                 w_rot_ref->signs_in_ptr, d_qx, d_x_scales);
         }
     } else {
-        if (x_dtype == FTQ_ACT_DTYPE_FP32) {
+        if (x_dtype == FTQ_DTYPE_F32) {
             quantize_log_i8_kernel<float><<<grid(batch), gemv_threads, 0, stream>>>(
                 static_cast<const float *>(d_x), ld_x, batch, cols, d_qx, d_x_scales);
         } else {
@@ -839,22 +834,94 @@ ftq_status ftq_cuda_quantize_x_i8_device(
     return FTQ_OK;
 }
 
-ftq_status ftq_cuda_gemm_i8_device(
-    ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w, uint32_t batch,
+ftq_status cuda_quantize_act_check(const ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w_rot_ref,
+                                   const ftq_quantize_act_op *op, ftq_op_requirements *out_req) {
+    if (!ctx || !op || !out_req) return FTQ_ERROR_INVALID_ARG;
+    ftq_op_requirements_init(out_req);
+    auto reject = [&](ftq_status err) -> ftq_status {
+        out_req->supported = 0u;
+        out_req->reject_reason = err;
+        return FTQ_OK;
+    };
+    ftq_status st = ftq_internal::validate_ext_struct(
+        op, op->struct_size, uint32_t(sizeof(ftq_quantize_act_op)), 4096u);
+    if (st != FTQ_OK) return reject(st);
+    if (w_rot_ref && (w_rot_ref->owner_ctx != ctx || w_rot_ref->device != ctx->device)) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->cols == 0u || (w_rot_ref && op->cols != w_rot_ref->fmt.cols)) return reject(FTQ_ERROR_BAD_SHAPE);
+    if (op->batch > UINT32_MAX - 15u) return reject(FTQ_ERROR_BAD_SHAPE);
+    if (op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (op->x_row_stride_bytes > uint64_t(PTRDIFF_MAX)) return reject(FTQ_ERROR_BAD_SHAPE);
+    const size_t elem_bytes = (op->x_dtype == FTQ_DTYPE_F16) ? sizeof(uint16_t) : sizeof(float);
+    if ((size_t(op->x_row_stride_bytes) % elem_bytes) != 0u) return reject(FTQ_ERROR_BAD_ALIGNMENT);
+    size_t min_x_bytes = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(op->cols), elem_bytes, &min_x_bytes)) return reject(FTQ_ERROR_BAD_SHAPE);
+    if (op->x_row_stride_bytes != 0u && size_t(op->x_row_stride_bytes) < min_x_bytes) return reject(FTQ_ERROR_INVALID_ARG);
+    out_req->supported = 1u;
+    out_req->reject_reason = FTQ_OK;
+    out_req->selected_path = FTQ_PATH_W8A8_MMA;
+    out_req->capturable = 1u;
+    return FTQ_OK;
+}
+
+ftq_status cuda_quantize_act_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, const ::ftq_cuda_tensor *w_rot_ref,
+                                  const ftq_quantize_act_op *op) {
+    cudaStream_t stream = nullptr;
+    bool dbg_graph = false;
+    FTQ_RETURN_IF_ERROR(validate_cuda_cmd(ctx, cmd, &stream, &dbg_graph));
+    if (!op) return FTQ_ERROR_INVALID_ARG;
+    FTQ_RETURN_IF_ERROR(ftq_internal::validate_ext_struct(
+        op, op->struct_size, uint32_t(sizeof(ftq_quantize_act_op)), 4096u));
+    if (w_rot_ref && (w_rot_ref->owner_ctx != ctx || w_rot_ref->device != ctx->device)) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    if (op->cols == 0u || (w_rot_ref && op->cols != w_rot_ref->fmt.cols)) return FTQ_ERROR_BAD_SHAPE;
+    if (op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16) return FTQ_ERROR_UNSUPPORTED;
+    if (op->x_row_stride_bytes > uint64_t(PTRDIFF_MAX)) return FTQ_ERROR_BAD_SHAPE;
+    if (op->batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
+    if (op->out_act_desc &&
+        (op->out_act_desc->struct_size < uint32_t(sizeof(ftq_act_i8_desc)) ||
+         op->out_act_desc->struct_size > 4096u)) {
+        return FTQ_ERROR_ABI_MISMATCH;
+    }
+
+    const size_t elem_bytes = (op->x_dtype == FTQ_DTYPE_F16) ? sizeof(uint16_t) : sizeof(float);
+    if ((size_t(op->x_row_stride_bytes) % elem_bytes) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    const bool apply_rot = (w_rot_ref != nullptr) && ((w_rot_ref->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u);
+    const uint32_t out_cols = apply_rot ? w_rot_ref->pc : op->cols;
+    size_t min_x_bytes = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(op->cols), elem_bytes, &min_x_bytes)) return FTQ_ERROR_BAD_SHAPE;
+    if (op->x_row_stride_bytes != 0u && size_t(op->x_row_stride_bytes) < min_x_bytes) return FTQ_ERROR_INVALID_ARG;
+    const size_t eff_x_stride = op->x_row_stride_bytes ? size_t(op->x_row_stride_bytes) : min_x_bytes;
+    if (op->batch > 0u) {
+        uint64_t span_x = 0u, span_qx = 0u, span_xs = 0u;
+        if (!strided_span_bytes(op->batch, eff_x_stride, min_x_bytes, &span_x) ||
+            !strided_span_bytes(op->batch, size_t(out_cols), size_t(out_cols), &span_qx) ||
+            !strided_span_bytes(op->batch, sizeof(float), sizeof(float), &span_xs)) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+        FTQ_RETURN_IF_ERROR(check_buf_bytes(op->x, size_t(span_x), elem_bytes));
+        FTQ_RETURN_IF_ERROR(check_buf_bytes(op->out_qx, size_t(span_qx), 1u));
+        FTQ_RETURN_IF_ERROR(check_buf_bytes(op->out_scales, size_t(span_xs), sizeof(float)));
+    }
+    return cuda_quantize_x_i8_device(
+        ctx, w_rot_ref, op->batch, op->cols,
+        cuda_buf_ptr<const void>(op->x), op->x_dtype, ptrdiff_t(op->x_row_stride_bytes),
+        cuda_buf_ptr<int8_t>(op->out_qx), cuda_buf_ptr<float>(op->out_scales),
+        op->out_act_desc, stream);
+}
+
+ftq_status cuda_gemm_i8_device(
+    ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w, uint32_t batch,
     const int8_t *d_qx, const float *d_x_scales, const ftq_act_i8_desc *act,
-    float *d_y, ptrdiff_t y_row_stride_bytes, uint32_t gemm_flags, void *cuda_stream) {
+    float *d_y, ptrdiff_t y_row_stride_bytes, uint32_t prec_flags, cudaStream_t stream,
+    CudaScratchArena *arena) {
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     if (w->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
     if (!act) return FTQ_ERROR_INVALID_ARG;
-    if (act->struct_size < uint32_t(sizeof(ftq_act_i8_desc)) || act->struct_size > 4096u) {
-        return FTQ_ERROR_ABI_MISMATCH;
-    }
-    const uint8_t *act_bytes = reinterpret_cast<const uint8_t *>(act);
-    for (uint32_t i = uint32_t(sizeof(ftq_act_i8_desc)); i < act->struct_size; ++i) {
-        if (act_bytes[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
-    }
-    if (act->domain != FTQ_ACT_DOMAIN_LOGICAL && act->domain != FTQ_ACT_DOMAIN_STORED) {
+    FTQ_RETURN_IF_ERROR(ftq_internal::validate_ext_struct(
+        act, act->struct_size, uint32_t(sizeof(ftq_act_i8_desc)), 4096u));
+    if (act->domain != FTQ_DOMAIN_LOGICAL && act->domain != FTQ_DOMAIN_STORED) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     if (act->group_size != 0u || act->scale_kind != FTQ_SCALE_FP32) {
@@ -862,8 +929,8 @@ ftq_status ftq_cuda_gemm_i8_device(
     }
 
     const bool has_rot_in = (w->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u;
-    const uint32_t domain_cols = (act->domain == FTQ_ACT_DOMAIN_STORED) ? w->pc : w->fmt.cols;
-    const uint32_t effective_cols = (act->domain == FTQ_ACT_DOMAIN_STORED && has_rot_in) ? w->pc : w->fmt.cols;
+    const uint32_t domain_cols = (act->domain == FTQ_DOMAIN_STORED) ? w->pc : w->fmt.cols;
+    const uint32_t effective_cols = (act->domain == FTQ_DOMAIN_STORED && has_rot_in) ? w->pc : w->fmt.cols;
     const uint64_t k_pad32_u64 = (uint64_t(w->pc) + 31ull) & ~31ull;
 
     if (act->q_row_stride_bytes != 0u && act->q_row_stride_bytes < uint64_t(domain_cols)) {
@@ -884,11 +951,11 @@ ftq_status ftq_cuda_gemm_i8_device(
                                                      : (y_row_stride_bytes / ptrdiff_t(sizeof(float)));
     if (ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_ERROR_INVALID_ARG;
 
-    const uint32_t allowed = FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16 | FTQ_GEMM_STRICT_INT8;
-    if ((gemm_flags & ~allowed) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    const bool strict_i8 = (gemm_flags & FTQ_GEMM_STRICT_INT8) != 0u;
-    const bool allow_w8 = (gemm_flags & FTQ_GEMM_ALLOW_W8A8) != 0u;
-    const bool allow_fp16 = (gemm_flags & FTQ_GEMM_ALLOW_FP16) != 0u;
+    const uint32_t allowed = FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8;
+    if ((prec_flags & ~allowed) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const bool strict_i8 = (prec_flags & FTQ_PREC_STRICT_I8) != 0u;
+    const bool allow_w8 = (prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u;
+    const bool allow_fp16 = (prec_flags & FTQ_PREC_ALLOW_FP16) != 0u;
     if (strict_i8 && !allow_w8) return FTQ_ERROR_INVALID_ARG;
 
     if (batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
@@ -899,8 +966,8 @@ ftq_status ftq_cuda_gemm_i8_device(
         return FTQ_ERROR_BAD_SHAPE;
     }
 
-    const bool domain_matched = (act->domain == FTQ_ACT_DOMAIN_STORED) || !has_rot_in;
-    const bool w8_elig = ftq_cuda_tensor_is_w8a8_eligible(w) && (k_pad32_u64 <= 1048576ull);
+    const bool domain_matched = (act->domain == FTQ_DOMAIN_STORED) || !has_rot_in;
+    const bool w8_elig = tensor_is_w8a8_eligible(w) && (k_pad32_u64 <= 1048576ull);
     const bool native_eligible = w8_elig && domain_matched;
     const bool use_native = allow_w8 && native_eligible;
     if (strict_i8 && !native_eligible) return FTQ_ERROR_UNSUPPORTED;
@@ -920,7 +987,6 @@ ftq_status ftq_cuda_gemm_i8_device(
     const bool use_path_2a = (!use_native) && allow_w8 && (!domain_matched) && w8_elig;
     const bool use_path_2b = (!use_native) && (!use_path_2a) && allow_fp16 && (ctx->prop.major >= 8) && w->fp16_mma_safe;
 
-    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     const unsigned ny_out = need_f64_rot_out ? w->pr : w->fmt.rows;
     const ptrdiff_t out_ld = need_f64_rot_out ? ptrdiff_t(w->pr)
                                               : (need_f32_alias_out ? ptrdiff_t(w->fmt.rows) : ld_y);
@@ -988,9 +1054,11 @@ ftq_status ftq_cuda_gemm_i8_device(
         return FTQ_ERROR_BAD_SHAPE;
     }
 
+    CudaScratchArena local_arena(ctx, nullptr, stream);
+    CudaScratchArena *eff_arena = arena ? arena : &local_arena;
     void *tmp_raw = nullptr;
     if (total_scratch > 0u) {
-        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_scratch, stream));
+        FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_scratch, &tmp_raw));
     }
     uint8_t *cursor = static_cast<uint8_t *>(tmp_raw);
     uint8_t *in_buf = in_buf_aligned ? cursor : nullptr;
@@ -999,87 +1067,81 @@ ftq_status ftq_cuda_gemm_i8_device(
     cursor += rot_sc_aligned;
     void *out_ptr = (need_f64_rot_out || need_f32_alias_out) ? static_cast<void *>(cursor) : static_cast<void *>(d_y);
 
-    auto enqueue = [&]() -> ftq_status {
-        if (use_native) {
-            const int8_t *q_in = d_qx;
-            size_t q_stride = eff_q_stride_bytes;
-            if (need_repack) {
-                int8_t *q_pad = reinterpret_cast<int8_t *>(in_buf);
-                repack_qx_i8_kernel<<<grid(batch), gemv_threads, 0, stream>>>(
-                    d_qx, eff_q_stride_bytes, batch, effective_cols, k_pad32, q_pad);
-                FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-                q_in = q_pad;
-                q_stride = size_t(k_pad32);
-            }
-            FTQ_RETURN_IF_ERROR(launch_gemm_w8a8_strided(
-                w->view(), w->pr, batch, q_in, q_stride,
-                d_x_scales, eff_xs_stride_elems, nullptr, 1u,
-                out_ptr, out_ld, ny_out, need_f64_rot_out, stream));
-        } else if (use_path_2a) {
-            int8_t *q_rot = reinterpret_cast<int8_t *>(in_buf);
-            quantize_rot128_i8_kernel<int8_t><<<grid(batch), gemv_threads, 0, stream>>>(
-                d_qx, ptrdiff_t(eff_q_stride_bytes), batch, w->fmt.cols, w->pc,
-                w->signs_in_ptr, q_rot, rot_sc);
+    if (use_native) {
+        const int8_t *q_in = d_qx;
+        size_t q_stride = eff_q_stride_bytes;
+        if (need_repack) {
+            int8_t *q_pad = reinterpret_cast<int8_t *>(in_buf);
+            repack_qx_i8_kernel<<<grid(batch), gemv_threads, 0, stream>>>(
+                d_qx, eff_q_stride_bytes, batch, effective_cols, k_pad32, q_pad);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-            FTQ_RETURN_IF_ERROR(launch_gemm_w8a8_strided(
-                w->view(), w->pr, batch, q_rot, size_t(w->pc),
-                rot_sc, 1u, d_x_scales, eff_xs_stride_elems,
-                out_ptr, out_ld, ny_out, need_f64_rot_out, stream));
-        } else if (use_path_2b) {
-            uint16_t *x16 = reinterpret_cast<uint16_t *>(in_buf);
-            const unsigned nx_16 = domain_matched ? effective_cols : w->pc;
-            if (!domain_matched) {
-                size_t total_blocks = size_t(batch) * size_t(w->pc / 128u);
-                fwht_i8_to_f16_pre_batch_kernel<<<grid((total_blocks + 3u) / 4u), threads, 0, stream>>>(
-                    d_qx, eff_q_stride_bytes, w->fmt.cols, x16, batch, size_t(w->pc / 128u), w->signs_in_ptr);
-            } else {
-                size_t total = size_t(batch) * size_t(nx_16);
-                convert_2d_i8_to_f16_kernel<<<grid((total + threads - 1u) / threads), threads, 0, stream>>>(
-                    d_qx, eff_q_stride_bytes, batch, nx_16, x16);
-            }
-            FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-            FTQ_RETURN_IF_ERROR(launch_gemm_f16_strided(
-                w->view(), w->pr, batch, x16, ptrdiff_t(nx_16), nx_16,
-                out_ptr, out_ld, ny_out, /*allow_mma=*/true, stream,
-                d_x_scales, eff_xs_stride_elems, /*ieee_f64_epilogue=*/true, need_f64_rot_out));
+            q_in = q_pad;
+            q_stride = size_t(k_pad32);
+        }
+        FTQ_RETURN_IF_ERROR(launch_gemm_w8a8_strided(
+            w->view(), w->pr, batch, q_in, q_stride,
+            d_x_scales, eff_xs_stride_elems, nullptr, 1u,
+            out_ptr, out_ld, ny_out, need_f64_rot_out, stream));
+    } else if (use_path_2a) {
+        int8_t *q_rot = reinterpret_cast<int8_t *>(in_buf);
+        quantize_rot128_i8_kernel<int8_t><<<grid(batch), gemv_threads, 0, stream>>>(
+            d_qx, ptrdiff_t(eff_q_stride_bytes), batch, w->fmt.cols, w->pc,
+            w->signs_in_ptr, q_rot, rot_sc);
+        FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+        FTQ_RETURN_IF_ERROR(launch_gemm_w8a8_strided(
+            w->view(), w->pr, batch, q_rot, size_t(w->pc),
+            rot_sc, 1u, d_x_scales, eff_xs_stride_elems,
+            out_ptr, out_ld, ny_out, need_f64_rot_out, stream));
+    } else if (use_path_2b) {
+        uint16_t *x16 = reinterpret_cast<uint16_t *>(in_buf);
+        const unsigned nx_16 = domain_matched ? effective_cols : w->pc;
+        if (!domain_matched) {
+            size_t total_blocks = size_t(batch) * size_t(w->pc / 128u);
+            fwht_i8_to_f16_pre_batch_kernel<<<grid((total_blocks + 3u) / 4u), threads, 0, stream>>>(
+                d_qx, eff_q_stride_bytes, w->fmt.cols, x16, batch, size_t(w->pc / 128u), w->signs_in_ptr);
         } else {
-            const void *x_simt = d_qx;
-            ptrdiff_t ld_simt = ptrdiff_t(eff_q_stride_bytes);
-            unsigned nx_simt = effective_cols;
-            int x_kind = 1; /* int8_t */
-            if (!domain_matched) {
-                double *x64 = reinterpret_cast<double *>(in_buf);
-                size_t total_blocks = size_t(batch) * size_t(w->pc / 128u);
-                fwht_i8_to_f64_pre_batch_kernel<<<grid((total_blocks + 3u) / 4u), threads, 0, stream>>>(
-                    d_qx, eff_q_stride_bytes, w->fmt.cols, x64, batch, size_t(w->pc / 128u), w->signs_in_ptr);
-                FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-                x_simt = x64;
-                ld_simt = ptrdiff_t(w->pc);
-                nx_simt = w->pc;
-                x_kind = 2; /* double */
-            }
-            FTQ_RETURN_IF_ERROR(launch_gemm_f32_simt_strided(
-                w->view(), w->pr, batch, x_simt, ld_simt, nx_simt, x_kind,
-                out_ptr, out_ld, ny_out, d_x_scales, eff_xs_stride_elems,
-                /*acc_f64=*/true, need_f64_rot_out, stream));
+            size_t total = size_t(batch) * size_t(nx_16);
+            convert_2d_i8_to_f16_kernel<<<grid((total + threads - 1u) / threads), threads, 0, stream>>>(
+                d_qx, eff_q_stride_bytes, batch, nx_16, x16);
         }
+        FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+        FTQ_RETURN_IF_ERROR(launch_gemm_f16_strided(
+            w->view(), w->pr, batch, x16, ptrdiff_t(nx_16), nx_16,
+            out_ptr, out_ld, ny_out, /*allow_mma=*/true, stream,
+            d_x_scales, eff_xs_stride_elems, /*ieee_f64_epilogue=*/true, need_f64_rot_out));
+    } else {
+        const void *x_simt = d_qx;
+        ptrdiff_t ld_simt = ptrdiff_t(eff_q_stride_bytes);
+        unsigned nx_simt = effective_cols;
+        int x_kind = 1; /* int8_t */
+        if (!domain_matched) {
+            double *x64 = reinterpret_cast<double *>(in_buf);
+            size_t total_blocks = size_t(batch) * size_t(w->pc / 128u);
+            fwht_i8_to_f64_pre_batch_kernel<<<grid((total_blocks + 3u) / 4u), threads, 0, stream>>>(
+                d_qx, eff_q_stride_bytes, w->fmt.cols, x64, batch, size_t(w->pc / 128u), w->signs_in_ptr);
+            FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+            x_simt = x64;
+            ld_simt = ptrdiff_t(w->pc);
+            nx_simt = w->pc;
+            x_kind = 2; /* double */
+        }
+        FTQ_RETURN_IF_ERROR(launch_gemm_f32_simt_strided(
+            w->view(), w->pr, batch, x_simt, ld_simt, nx_simt, x_kind,
+            out_ptr, out_ld, ny_out, d_x_scales, eff_xs_stride_elems,
+            /*acc_f64=*/true, need_f64_rot_out, stream));
+    }
 
-        if (need_f64_rot_out) {
-            return launch_fwht_f64_to_f32_post_batch(
-                static_cast<const double *>(out_ptr), d_y, ld_y, w->fmt.rows,
-                batch, size_t(w->pr / 128u), w->signs_out_ptr, stream);
-        }
-        if (need_f32_alias_out) {
-            return launch_copy_2d_f32(
-                static_cast<const float *>(out_ptr), ptrdiff_t(w->fmt.rows),
-                d_y, ld_y, batch, w->fmt.rows, stream);
-        }
-        return FTQ_OK;
-    };
-
-    ftq_status result = enqueue();
-    ftq_status cleanup = tmp_raw ? free_scratch_async(ctx, tmp_raw, stream) : FTQ_OK;
-    return result == FTQ_OK ? cleanup : result;
+    if (need_f64_rot_out) {
+        return launch_fwht_f64_to_f32_post_batch(
+            static_cast<const double *>(out_ptr), d_y, ld_y, w->fmt.rows,
+            batch, size_t(w->pr / 128u), w->signs_out_ptr, stream);
+    }
+    if (need_f32_alias_out) {
+        return launch_copy_2d_f32(
+            static_cast<const float *>(out_ptr), ptrdiff_t(w->fmt.rows),
+            d_y, ld_y, batch, w->fmt.rows, stream);
+    }
+    return FTQ_OK;
 }
 
-} // extern "C"
+} // namespace ftq_cuda_internal

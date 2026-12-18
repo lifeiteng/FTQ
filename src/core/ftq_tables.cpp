@@ -141,12 +141,13 @@ float default_fine_delta_for(uint8_t nc, uint8_t fb) {
     return S / (float)(1u << fb);
 }
 
-/* Explicit field-by-field little-endian serialization for the 32-byte ftq_format header block */
+/* Explicit field-by-field little-endian serialization for the 32-byte ftq_format header block.
+ * Always writes frozen FTQ1 wire size (32) and wire ABI version (1) regardless of FTQ_ABI_VERSION. */
 void serialize_format_le(const ftq_format &fmt, uint8_t dst[32]) {
     uint32_t fd_bits = 0;
     std::memcpy(&fd_bits, &fmt.fine_delta, sizeof(fd_bits));
-    ftq_internal::store_le32(dst + 0,  fmt.struct_size);
-    ftq_internal::store_le32(dst + 4,  fmt.abi_version);
+    ftq_internal::store_le32(dst + 0,  FTQ1_WIRE_FORMAT_SIZE);
+    ftq_internal::store_le32(dst + 4,  FTQ1_WIRE_FORMAT_ABI_VERSION);
     ftq_internal::store_le32(dst + 8,  fmt.rows);
     ftq_internal::store_le32(dst + 12, fmt.cols);
     ftq_internal::store_le32(dst + 16, fmt.flags);
@@ -161,24 +162,6 @@ void serialize_format_le(const ftq_format &fmt, uint8_t dst[32]) {
 } // namespace
 
 namespace ftq_internal {
-
-struct Crc32Table {
-    uint32_t entries[256];
-    Crc32Table() {
-        for (uint32_t i = 0; i < 256u; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            entries[i] = c;
-        }
-    }
-};
-
-uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
-    static const Crc32Table table;
-    crc = ~crc;
-    for (size_t i = 0; i < len; i++) crc = table.entries[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
-    return ~crc;
-}
 
 void resolve_lut_i8(const ftq_tensor *t, int8_t out_a[FTQ_LUT_MAX_ENTRIES],
                     int8_t out_b[FTQ_LUT_MAX_ENTRIES], uint32_t *out_shift, uint32_t *out_mask) {
@@ -200,23 +183,32 @@ void resolve_lut_i8(const ftq_tensor *t, int8_t out_a[FTQ_LUT_MAX_ENTRIES],
 
 extern "C" {
 
+#ifndef FTQ_VERSION_STRING
+#  define FTQ_VERSION_STRING "3.0.0"
+#endif
+
 FTQ_API uint32_t ftq_abi_version(void) { return FTQ_ABI_VERSION; }
-FTQ_API const char *ftq_version_string(void) { return "1.0.0"; }
+FTQ_API const char *ftq_version_string(void) { return FTQ_VERSION_STRING; }
 
 FTQ_API const char *ftq_strerror(ftq_status s) {
     switch (s) {
-        case FTQ_OK:                 return "ok";
-        case FTQ_ERROR_INVALID_ARG:      return "invalid argument";
-        case FTQ_ERROR_ABI_MISMATCH:     return "ABI version or struct_size mismatch";
-        case FTQ_ERROR_BAD_RATE:         return "unsupported rate_q3 (must be 8..64)";
-        case FTQ_ERROR_BAD_SHAPE:        return "invalid tensor shape";
-        case FTQ_ERROR_BUFFER_TOO_SMALL: return "destination buffer too small";
-        case FTQ_ERROR_BAD_ALIGNMENT:    return "buffer alignment error";
-        case FTQ_ERROR_CORRUPT:          return "corrupt or inconsistent FTQ payload";
-        case FTQ_ERROR_UNSUPPORTED:      return "unsupported option or backend";
-        case FTQ_ERROR_OUT_OF_MEMORY:    return "out of memory";
-        case FTQ_ERROR_BACKEND:          return "GPU backend error";
-        default:                     return "unknown error";
+        case FTQ_OK:                       return "ok";
+        case FTQ_ERROR_INVALID_ARG:        return "invalid argument";
+        case FTQ_ERROR_ABI_MISMATCH:       return "ABI version or struct_size mismatch";
+        case FTQ_ERROR_BAD_RATE:           return "unsupported rate_q3 (must be 8..64)";
+        case FTQ_ERROR_BAD_SHAPE:          return "invalid tensor shape";
+        case FTQ_ERROR_BUFFER_TOO_SMALL:   return "buffer too small";
+        case FTQ_ERROR_BAD_ALIGNMENT:      return "buffer alignment error";
+        case FTQ_ERROR_CORRUPT:            return "corrupt or inconsistent FTQ payload";
+        case FTQ_ERROR_UNSUPPORTED:        return "unsupported option or backend";
+        case FTQ_ERROR_OUT_OF_MEMORY:      return "out of memory";
+        case FTQ_ERROR_BACKEND:            return "GPU backend error";
+        case FTQ_ERROR_IO:                 return "container reader I/O failure";
+        case FTQ_ERROR_CAPTURE_UNSAFE:     return "operation is not safe during graph capture";
+        case FTQ_ERROR_SCRATCH_TOO_SMALL:  return "caller scratch buffer too small";
+        case FTQ_ERROR_STALE_GENERATION:   return "stale slot or weight generation";
+        case FTQ_ERROR_CLASS_MISMATCH:     return "expert blob class mismatch";
+        default:                           return "unknown error";
     }
 }
 
@@ -253,8 +245,8 @@ FTQ_API size_t ftq_lut_byte_size(uint8_t lut_kind) {
 FTQ_API void ftq_format_init(ftq_format *fmt, uint32_t rows, uint32_t cols, uint16_t rate_q3) {
     if (!fmt) return;
     std::memset(fmt, 0, sizeof(*fmt));
-    fmt->struct_size = (uint32_t)sizeof(ftq_format);
-    fmt->abi_version = FTQ_ABI_VERSION;
+    fmt->struct_size = FTQ1_WIRE_FORMAT_SIZE;
+    fmt->abi_version = FTQ1_WIRE_FORMAT_ABI_VERSION;
     fmt->rows = rows;
     fmt->cols = cols;
     fmt->flags = 0u;
@@ -264,17 +256,6 @@ FTQ_API void ftq_format_init(ftq_format *fmt, uint32_t rows, uint32_t cols, uint
     fmt->fine_delta = 0.0f;
     fmt->lut_id = FTQ_LUT_ID_GAUSS_FIB;
     fmt->lut_version = FTQ_LUT_VER_V1;
-}
-
-FTQ_API void ftq_encode_opts_init(ftq_encode_opts *opts) {
-    if (!opts) return;
-    std::memset(opts, 0, sizeof(*opts));
-    opts->struct_size = (uint32_t)sizeof(ftq_encode_opts);
-    opts->quality = FTQ_QUALITY_EXACT;
-    opts->weight_kind = FTQ_WEIGHT_NONE;
-    opts->fit_custom_lut = 0u;
-    opts->sign_seed = 0x243F6A8885A308D3ull;
-    opts->refine_iters = FTQ_DEFAULT_REFINE_ITERS;
 }
 
 FTQ_API ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec) {
@@ -294,7 +275,7 @@ FTQ_API ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec) {
 
 FTQ_API ftq_status ftq_format_validate(const ftq_format *fmt) {
     if (!fmt) return FTQ_ERROR_INVALID_ARG;
-    if (fmt->struct_size != sizeof(ftq_format) || fmt->abi_version != FTQ_ABI_VERSION)
+    if (fmt->struct_size != FTQ1_WIRE_FORMAT_SIZE || fmt->abi_version != FTQ1_WIRE_FORMAT_ABI_VERSION)
         return FTQ_ERROR_ABI_MISMATCH;
     if (fmt->rows == 0u || fmt->cols == 0u) return FTQ_ERROR_BAD_SHAPE;
     if ((fmt->flags & ~(FTQ_FLAG_ROT_BOTH_128 | FTQ_FLAG_VAR_RATE | FTQ_FLAG_CUSTOM_LUT | FTQ_FLAG_ROW_TILE)) != 0u)
@@ -762,6 +743,314 @@ FTQ_API ftq_status ftq_moe_class_desc_from_header(const uint8_t hdr64[64], ftq_m
     out_desc->scale_kind = lay.fmt.scale_kind;
     out_desc->lut_id = lay.fmt.lut_id;
     out_desc->lut_version = lay.fmt.lut_version;
+    return FTQ_OK;
+}
+
+} // extern "C"
+
+namespace {
+
+static inline ftq_status validate_reader(const ftq_reader *r) {
+    if (!r) return FTQ_ERROR_INVALID_ARG;
+    if (r->struct_size != sizeof(ftq_reader)) return FTQ_ERROR_ABI_MISMATCH;
+    if (r->reserved != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (!r->base && !r->read_at) return FTQ_ERROR_INVALID_ARG;
+    return FTQ_OK;
+}
+
+static inline ftq_status reader_read_exact(const ftq_reader *r, uint64_t off, void *dst, uint64_t len) {
+    if (off > r->byte_len || len > r->byte_len - off) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    if (len == 0u) return FTQ_OK;
+    if (r->base) {
+        std::memcpy(dst, r->base + off, (size_t)len);
+        return FTQ_OK;
+    }
+    return r->read_at(r->read_ctx, off, dst, len);
+}
+
+static inline ftq_status verify_blob_crc_reader(const ftq_reader *r, uint64_t base_off,
+                                                const uint8_t hdr64[64], const ftq_blob_layout &lay) {
+    if (lay.blob_bytes < 64u) return FTQ_ERROR_CORRUPT;
+    static const uint8_t zero4[4] = { 0u, 0u, 0u, 0u };
+    uint32_t actual = ftq_internal::crc32_update(0u, hdr64, 56u);
+    actual = ftq_internal::crc32_update(actual, zero4, 4u);
+    actual = ftq_internal::crc32_update(actual, hdr64 + 60u, 4u);
+    if (r->base) {
+        if (base_off > r->byte_len || lay.blob_bytes > r->byte_len - base_off) return FTQ_ERROR_BUFFER_TOO_SMALL;
+        actual = ftq_internal::crc32_update(actual, r->base + base_off + 64u, (size_t)(lay.blob_bytes - 64u));
+    } else {
+        uint8_t chunk[16384];
+        uint64_t pos = 64u;
+        while (pos < lay.blob_bytes) {
+            uint64_t n = lay.blob_bytes - pos;
+            if (n > sizeof(chunk)) n = sizeof(chunk);
+            ftq_status st = reader_read_exact(r, base_off + pos, chunk, n);
+            if (st != FTQ_OK) return st;
+            actual = ftq_internal::crc32_update(actual, chunk, (size_t)n);
+            pos += n;
+        }
+    }
+    return (actual == lay.crc32) ? FTQ_OK : FTQ_ERROR_CORRUPT;
+}
+
+static inline void class_from_format(const ftq_format &fmt, ftq_moe_class_desc &out_cls) {
+    ftq_moe_class_desc_init(&out_cls);
+    out_cls.rows = fmt.rows;
+    out_cls.cols = fmt.cols;
+    out_cls.flags = fmt.flags;
+    out_cls.rate_q3 = fmt.rate_q3;
+    out_cls.lut_kind = fmt.lut_kind;
+    out_cls.scale_kind = fmt.scale_kind;
+    out_cls.lut_id = fmt.lut_id;
+    out_cls.lut_version = fmt.lut_version;
+}
+
+} // namespace
+
+extern "C" {
+
+FTQ_API ftq_status ftq_inspect_blob(
+    const ftq_reader *reader, uint64_t base_offset, uint32_t inspect_flags,
+    ftq_blob_layout *out_layout, uint8_t out_hdr64[64]) {
+    ftq_status st = validate_reader(reader);
+    if (st != FTQ_OK) return st;
+    if (!out_layout) return FTQ_ERROR_INVALID_ARG;
+    if ((inspect_flags & ~FTQ_INSPECT_VERIFY_CRC) != 0u) return FTQ_ERROR_UNSUPPORTED;
+
+    uint8_t hdr[64];
+    st = reader_read_exact(reader, base_offset, hdr, 64u);
+    if (st != FTQ_OK) return st;
+
+    const uint64_t avail = reader->byte_len - base_offset;
+    ftq_blob_layout lay{};
+    st = ftq_blob_parse_header_bounded(hdr, avail, &lay);
+    if (st != FTQ_OK) return st;
+
+    if (inspect_flags & FTQ_INSPECT_VERIFY_CRC) {
+        st = verify_blob_crc_reader(reader, base_offset, hdr, lay);
+        if (st != FTQ_OK) return st;
+    }
+
+    *out_layout = lay;
+    if (out_hdr64) std::memcpy(out_hdr64, hdr, 64u);
+    return FTQ_OK;
+}
+
+FTQ_API ftq_status ftq_inspect_span(
+    const ftq_reader *reader, uint64_t base_offset,
+    uint32_t n_matrices, uint32_t expected_rows, uint32_t expected_cols,
+    uint64_t fixed_stride_bytes, uint32_t inspect_flags,
+    ftq_span_info *out_info,
+    uint64_t *out_offsets, uint64_t offsets_cap_bytes,
+    uint8_t *out_hdrs64, uint64_t hdrs_cap_bytes) {
+    ftq_status st = validate_reader(reader);
+    if (st != FTQ_OK) return st;
+    if (!out_info || n_matrices == 0u) return FTQ_ERROR_INVALID_ARG;
+    if (out_info->struct_size < sizeof(ftq_span_info) || out_info->struct_size > 4096u) {
+        return FTQ_ERROR_ABI_MISMATCH;
+    }
+    const uint32_t known_flags = FTQ_INSPECT_VERIFY_CRC | FTQ_INSPECT_REQUIRE_UNIFORM_STRIDE |
+                                 FTQ_INSPECT_REQUIRE_UNIFORM_CLASS;
+    if ((inspect_flags & ~known_flags) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (base_offset > reader->byte_len) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    if (fixed_stride_bytes != 0u) {
+        if (fixed_stride_bytes < 64u || (fixed_stride_bytes & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    }
+    uint64_t need_off_bytes = 0u;
+    if (!ftq_internal::safe_mul_u64((uint64_t)n_matrices + 1u, sizeof(uint64_t), &need_off_bytes)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    if (out_offsets && offsets_cap_bytes < need_off_bytes) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+    if (out_hdrs64) {
+        uint64_t need_hdr_bytes = 0u;
+        if (!ftq_internal::safe_mul_u64((uint64_t)n_matrices, 64u, &need_hdr_bytes)) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+        if (hdrs_cap_bytes < need_hdr_bytes) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+
+    auto clear_outputs_on_err = [&]() {
+        if (out_offsets && offsets_cap_bytes >= need_off_bytes) {
+            std::memset(out_offsets, 0, (size_t)need_off_bytes);
+        }
+        if (out_hdrs64) {
+            std::memset(out_hdrs64, 0, (size_t)((uint64_t)n_matrices * 64u));
+        }
+    };
+
+    uint64_t cur_rel = 0u;
+    uint32_t common_rows = 0u, common_cols = 0u;
+    uint64_t first_blob_bytes = 0u;
+    bool uniform_stride = true;
+    bool uniform_class = true;
+    ftq_moe_class_desc first_cls{};
+    ftq_moe_class_desc_init(&first_cls);
+
+    if (out_offsets) out_offsets[0] = 0u;
+
+    for (uint32_t i = 0u; i < n_matrices; ++i) {
+        uint64_t abs_off = 0u;
+        if (!ftq_internal::safe_add_u64(base_offset, cur_rel, &abs_off) || abs_off > reader->byte_len) {
+            clear_outputs_on_err();
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
+        }
+        const uint64_t rem = reader->byte_len - abs_off;
+        const uint64_t max_b = (fixed_stride_bytes != 0u && fixed_stride_bytes < rem) ? fixed_stride_bytes : rem;
+
+        uint8_t hdr[64];
+        st = reader_read_exact(reader, abs_off, hdr, 64u);
+        if (st != FTQ_OK) { clear_outputs_on_err(); return st; }
+
+        ftq_blob_layout lay{};
+        st = ftq_blob_parse_header_bounded(hdr, max_b, &lay);
+        if (st != FTQ_OK) { clear_outputs_on_err(); return st; }
+
+        if (inspect_flags & FTQ_INSPECT_VERIFY_CRC) {
+            st = verify_blob_crc_reader(reader, abs_off, hdr, lay);
+            if (st != FTQ_OK) { clear_outputs_on_err(); return st; }
+        }
+        if ((expected_rows != 0u && lay.fmt.rows != expected_rows) ||
+            (expected_cols != 0u && lay.fmt.cols != expected_cols)) {
+            clear_outputs_on_err();
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+
+        ftq_moe_class_desc cls{};
+        class_from_format(lay.fmt, cls);
+
+        if (i == 0u) {
+            common_rows = lay.fmt.rows;
+            common_cols = lay.fmt.cols;
+            first_blob_bytes = lay.blob_bytes;
+            first_cls = cls;
+        } else {
+            if (lay.fmt.rows != common_rows || lay.fmt.cols != common_cols) {
+                clear_outputs_on_err();
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+            if (lay.blob_bytes != first_blob_bytes) uniform_stride = false;
+            if (!ftq_moe_class_equal(&cls, &first_cls)) uniform_class = false;
+        }
+
+        if ((inspect_flags & FTQ_INSPECT_REQUIRE_UNIFORM_STRIDE) && !uniform_stride) {
+            clear_outputs_on_err();
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+        if ((inspect_flags & FTQ_INSPECT_REQUIRE_UNIFORM_CLASS) && !uniform_class) {
+            clear_outputs_on_err();
+            return FTQ_ERROR_CLASS_MISMATCH;
+        }
+
+        if (out_hdrs64) std::memcpy(out_hdrs64 + (size_t)i * 64u, hdr, 64u);
+
+        const uint64_t step = (fixed_stride_bytes != 0u) ? fixed_stride_bytes : lay.blob_bytes;
+        if (!ftq_internal::safe_add_u64(cur_rel, step, &cur_rel)) {
+            clear_outputs_on_err();
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+        if (out_offsets) out_offsets[i + 1u] = cur_rel;
+    }
+
+    const uint32_t saved_sz = out_info->struct_size;
+    std::memset(out_info, 0, saved_sz);
+    out_info->struct_size = saved_sz;
+    out_info->n_matrices = n_matrices;
+    out_info->rows = common_rows;
+    out_info->cols = common_cols;
+    out_info->is_uniform_stride = (fixed_stride_bytes != 0u || uniform_stride) ? 1u : 0u;
+    out_info->is_uniform_class = uniform_class ? 1u : 0u;
+    out_info->uniform_stride = (fixed_stride_bytes != 0u) ? fixed_stride_bytes : (uniform_stride ? first_blob_bytes : 0u);
+    out_info->total_bytes = cur_rel;
+    out_info->common_class = first_cls;
+    return FTQ_OK;
+}
+
+FTQ_API ftq_status ftq_inspect_bundle(
+    const ftq_reader *reader, uint64_t base_offset,
+    uint32_t n_parts, const ftq_part_shape *expected_shapes,
+    uint32_t require_same_class_mask, uint32_t inspect_flags,
+    ftq_bundle_info *out_info,
+    uint8_t *out_hdrs64, uint64_t hdrs_cap) {
+    ftq_status st = validate_reader(reader);
+    if (st != FTQ_OK) return st;
+    if (!out_info || n_parts == 0u || n_parts > FTQ_MAX_BUNDLE_PARTS) return FTQ_ERROR_INVALID_ARG;
+    if (out_info->struct_size < sizeof(ftq_bundle_info) || out_info->struct_size > 4096u) {
+        return FTQ_ERROR_ABI_MISMATCH;
+    }
+    if ((inspect_flags & ~FTQ_INSPECT_VERIFY_CRC) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (base_offset > reader->byte_len) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    if (out_hdrs64 && hdrs_cap < (uint64_t)n_parts * 64u) return FTQ_ERROR_BUFFER_TOO_SMALL;
+
+    ftq_bundle_info tmp{};
+    tmp.struct_size = out_info->struct_size;
+    tmp.n_parts = n_parts;
+
+    uint64_t cur_rel = 0u;
+    int ref_same_idx = -1;
+    uint32_t ref_mask_bit = 1u;
+    for (uint32_t p = 0u; p < n_parts; ++p, ref_mask_bit <<= 1u) {
+        uint64_t abs_off = 0u;
+        if (!ftq_internal::safe_add_u64(base_offset, cur_rel, &abs_off) || abs_off > reader->byte_len) {
+            if (out_hdrs64) std::memset(out_hdrs64, 0, (size_t)n_parts * 64u);
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
+        }
+        uint8_t hdr[64];
+        st = reader_read_exact(reader, abs_off, hdr, 64u);
+        if (st != FTQ_OK) {
+            if (out_hdrs64) std::memset(out_hdrs64, 0, (size_t)n_parts * 64u);
+            return st;
+        }
+        ftq_blob_layout lay{};
+        st = ftq_blob_parse_header_bounded(hdr, reader->byte_len - abs_off, &lay);
+        if (st != FTQ_OK) {
+            if (out_hdrs64) std::memset(out_hdrs64, 0, (size_t)n_parts * 64u);
+            return st;
+        }
+        if (inspect_flags & FTQ_INSPECT_VERIFY_CRC) {
+            st = verify_blob_crc_reader(reader, abs_off, hdr, lay);
+            if (st != FTQ_OK) {
+                if (out_hdrs64) std::memset(out_hdrs64, 0, (size_t)n_parts * 64u);
+                return st;
+            }
+        }
+        if (expected_shapes) {
+            if ((expected_shapes[p].rows != 0u && lay.fmt.rows != expected_shapes[p].rows) ||
+                (expected_shapes[p].cols != 0u && lay.fmt.cols != expected_shapes[p].cols)) {
+                if (out_hdrs64) std::memset(out_hdrs64, 0, (size_t)n_parts * 64u);
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+        }
+
+        tmp.part_offsets[p] = cur_rel;
+        tmp.part_layouts[p] = lay;
+        class_from_format(lay.fmt, tmp.part_classes[p]);
+
+        if (ftq_moe_class_equal(&tmp.part_classes[p], &tmp.part_classes[0])) {
+            tmp.uniform_class_mask |= (1u << p);
+        }
+        if (require_same_class_mask & ref_mask_bit) {
+            if (ref_same_idx < 0) {
+                ref_same_idx = (int)p;
+            } else if (!ftq_moe_class_equal(&tmp.part_classes[p], &tmp.part_classes[ref_same_idx])) {
+                if (out_hdrs64) std::memset(out_hdrs64, 0, (size_t)n_parts * 64u);
+                return FTQ_ERROR_CLASS_MISMATCH;
+            }
+        }
+
+        if (out_hdrs64) std::memcpy(out_hdrs64 + (size_t)p * 64u, hdr, 64u);
+        if (!ftq_internal::safe_add_u64(cur_rel, lay.blob_bytes, &cur_rel)) {
+            if (out_hdrs64) std::memset(out_hdrs64, 0, (size_t)n_parts * 64u);
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+    }
+
+    tmp.total_bytes = cur_rel;
+    const uint32_t saved_sz = out_info->struct_size;
+    std::memset(out_info, 0, saved_sz);
+    std::memcpy(out_info, &tmp, sizeof(tmp));
+    out_info->struct_size = saved_sz;
     return FTQ_OK;
 }
 

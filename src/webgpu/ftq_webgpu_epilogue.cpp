@@ -17,40 +17,60 @@ struct ResolvedBias {
     uint64_t span_b = 0ull;
 };
 
-ftq_status validate_epilogue_header(const ftq_epilogue_desc *ep) {
-    static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
-    if (ep->struct_size < 64u || ep->struct_size > 4096u) return FTQ_ERROR_ABI_MISMATCH;
-    const auto *raw = reinterpret_cast<const uint8_t *>(ep);
-    for (uint32_t i = 64u; i < ep->struct_size; ++i) {
-        if (raw[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
-    }
+ftq_status validate_epilogue_header(const ftq_epilogue *ep, bool allow_null_buf) {
+    if (!ep) return FTQ_ERROR_INVALID_ARG;
+    FTQ_WEBGPU_RETURN_IF_ERR(ftq_internal::validate_ext_struct(
+        ep, ep->struct_size, static_cast<uint32_t>(sizeof(ftq_epilogue)), 4096u));
     const uint32_t known_flags =
-        FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED | FTQ_EPILOGUE_EXT_UP;
+        FTQ_EPI_PACKED_GATE_UP | FTQ_EPI_PACKED_SWAPPED | FTQ_EPI_EXT_UP |
+        FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT;
     if ((ep->flags & ~known_flags) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if ((ep->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(ep->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
+    if ((ep->flags & FTQ_EPI_PACKED_SWAPPED) && !(ep->flags & FTQ_EPI_PACKED_GATE_UP)) {
         return FTQ_ERROR_UNSUPPORTED;
     }
-    if ((ep->flags & FTQ_EPILOGUE_EXT_UP) != 0u) {
-        if ((ep->flags & (FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED)) != 0u ||
-            ep->glu_op == FTQ_GLU_NONE || ep->bias_kind == FTQ_BIAS_NONE ||
-            ep->gate_bias_kind != FTQ_BIAS_NONE) {
-            return FTQ_ERROR_UNSUPPORTED;
+    if ((ep->flags & FTQ_EPI_CUSTOM_ALPHA) && !std::isfinite(ep->glu_alpha)) return FTQ_ERROR_INVALID_ARG;
+    if ((ep->flags & FTQ_EPI_CUSTOM_LIMIT) && !std::isfinite(ep->glu_limit)) return FTQ_ERROR_INVALID_ARG;
+    if ((ep->flags & FTQ_EPI_EXT_UP) != 0u) {
+        if ((ep->flags & (FTQ_EPI_PACKED_GATE_UP | FTQ_EPI_PACKED_SWAPPED)) != 0u ||
+            ep->glu_op == FTQ_GLU_NONE || ep->bias_kind != FTQ_BIAS_NONE ||
+            ep->gate_bias_kind != FTQ_BIAS_NONE ||
+            ep->bias.handle != 0u || ep->bias.offset != 0u || ep->bias.size != 0u ||
+            ep->gate_bias.handle != 0u || ep->gate_bias.offset != 0u || ep->gate_bias.size != 0u ||
+            ep->bias_row_stride_bytes != 0ull || ep->bias_token_stride_bytes != 0ull ||
+            ep->gate_bias_row_stride_bytes != 0ull || ep->gate_bias_token_stride_bytes != 0ull) {
+            return FTQ_ERROR_INVALID_ARG;
         }
-    }
-    if (ep->glu_op > FTQ_GLU_SITU) return FTQ_ERROR_UNSUPPORTED;
-    if (ep->glu_op == FTQ_GLU_SITU &&
-        !(std::isfinite(ep->glu_alpha) && ep->glu_alpha > 0.0f &&
-          std::isfinite(ep->glu_limit) && ep->glu_limit >= 0.0f)) {
+        if (ep->external_up.handle == 0u) {
+            if (!allow_null_buf || ep->external_up.offset != 0u || ep->external_up.size != 0u) {
+                return FTQ_ERROR_INVALID_ARG;
+            }
+        } else if (ep->external_up.size == 0u) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+    } else if (ep->external_up.handle != 0u || ep->external_up.offset != 0u || ep->external_up.size != 0u ||
+               ep->external_up_row_stride_bytes != 0ull) {
         return FTQ_ERROR_INVALID_ARG;
     }
-    if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_ERROR_UNSUPPORTED;
+    if (ep->glu_op > FTQ_GLU_SITU) return FTQ_ERROR_UNSUPPORTED;
+    if (ep->glu_op == FTQ_GLU_SITU) {
+        if ((ep->flags & (FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT)) !=
+            (FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT)) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+        if (!(std::isfinite(ep->glu_alpha) && ep->glu_alpha > 0.0f &&
+              std::isfinite(ep->glu_limit) && ep->glu_limit >= 0.0f)) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+    }
+    if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_DTYPE_F32) return FTQ_ERROR_UNSUPPORTED;
     if (ep->bias_kind > FTQ_BIAS_FULL || ep->gate_bias_kind > FTQ_BIAS_FULL) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     return FTQ_OK;
 }
 
-ftq_status validate_bias_spec(uint32_t kind, bool has_ptr, uint64_t row_stride, uint64_t tok_stride,
+ftq_status validate_bias_spec(uint32_t kind, bool has_ptr, bool allow_null_ptr,
+                              uint64_t row_stride, uint64_t tok_stride,
                               uint32_t out_rows, uint32_t batch, ResolvedBias *out) {
     *out = ResolvedBias{};
     out->kind = kind;
@@ -58,7 +78,7 @@ ftq_status validate_bias_spec(uint32_t kind, bool has_ptr, uint64_t row_stride, 
         if (has_ptr || row_stride != 0ull || tok_stride != 0ull) return FTQ_ERROR_INVALID_ARG;
         return FTQ_OK;
     }
-    if (!has_ptr) return FTQ_ERROR_INVALID_ARG;
+    if (!has_ptr && !allow_null_ptr) return FTQ_ERROR_INVALID_ARG;
     const uint64_t min_row_b = uint64_t(out_rows) * sizeof(float);
     if (kind == FTQ_BIAS_BCAST) {
         if (row_stride != 0ull || tok_stride != 0ull) return FTQ_ERROR_INVALID_ARG;
@@ -77,16 +97,14 @@ ftq_status validate_bias_spec(uint32_t kind, bool has_ptr, uint64_t row_stride, 
     return ((out->span_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_ERROR_BAD_SHAPE : FTQ_OK;
 }
 
-float resolved_alpha(const ftq_epilogue_desc *ep) {
-    if (ep->glu_op == FTQ_GLU_SWIGLU_OAI && ep->glu_alpha == 0.0f) return 1.702f;
-    return ep->glu_alpha;
+float resolved_alpha(const ftq_epilogue *ep) {
+    if ((ep->flags & FTQ_EPI_CUSTOM_ALPHA) != 0u) return ep->glu_alpha;
+    return 1.702f;
 }
 
-float resolved_limit(const ftq_epilogue_desc *ep) {
-    if ((ep->glu_op == FTQ_GLU_SWIGLU_OAI || ep->glu_op == FTQ_GLU_SWIGLU_CLAMP) && ep->glu_limit == 0.0f) {
-        return 7.0f;
-    }
-    return ep->glu_limit;
+float resolved_limit(const ftq_epilogue *ep) {
+    if ((ep->flags & FTQ_EPI_CUSTOM_LIMIT) != 0u) return ep->glu_limit;
+    return 7.0f;
 }
 
 bool check_tensor_overlap(const ftq_webgpu_tensor *w, WGPUBuffer buf) {
@@ -97,135 +115,223 @@ bool check_tensor_overlap(const ftq_webgpu_tensor *w, WGPUBuffer buf) {
 
 } // namespace
 
-extern "C" {
+namespace ftq_webgpu_internal {
 
-ftq_status ftq_webgpu_encode_gemm_f32_with_epilogue(
-    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, const ftq_webgpu_tensor *w_gate,
-    WGPUCommandEncoder enc, uint32_t batch,
-    WGPUBuffer buf_x, size_t off_x, ptrdiff_t x_row_stride_bytes,
-    WGPUBuffer buf_bias, size_t off_bias,
-    WGPUBuffer buf_gate_bias, size_t off_gate_bias,
-    const ftq_epilogue_desc *epilogue,
-    WGPUBuffer buf_y, size_t off_y, ptrdiff_t y_row_stride_bytes,
-    uint32_t gemm_flags) {
-    if (!epilogue) {
-        if (w_gate || buf_bias || buf_gate_bias) return FTQ_ERROR_INVALID_ARG;
-        return ftq_webgpu_encode_gemm_f32(ctx, w, enc, batch, buf_x, off_x, x_row_stride_bytes,
-                                          buf_y, off_y, y_row_stride_bytes, gemm_flags);
+ftq_status webgpu_epilogue_linear_check_and_run(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc, const ftq_webgpu_tensor *w,
+    const ftq_linear_op *op, ftq_op_requirements *out_req, bool execute) {
+    if (!ctx || !w || w->owner != ctx || !op || !op->epilogue) return FTQ_ERROR_INVALID_ARG;
+    FTQ_WEBGPU_RETURN_IF_ERR(ftq_internal::validate_ext_struct(
+        op, op->struct_size, static_cast<uint32_t>(sizeof(ftq_linear_op)), 4096u));
+    const ftq_epilogue *epilogue = op->epilogue;
+
+    auto reject = [&](ftq_status err) -> ftq_status {
+        if (out_req) {
+            ftq_op_requirements_init(out_req);
+            out_req->supported = 0u;
+            out_req->reject_reason = err;
+        }
+        return execute ? err : FTQ_OK;
+    };
+
+    if (w->is_row_tile) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (op->x_dtype != FTQ_DTYPE_F32 || op->y_dtype != FTQ_DTYPE_F32) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (op->is_scattered != 0u || op->beta != 0.0f) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (op->x_ptrs != nullptr || op->y_ptrs != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->act_i8 != nullptr || op->act_block_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->x_scales.handle != 0u || op->x_scales.offset != 0u || op->x_scales.size != 0u) {
+        return reject(FTQ_ERROR_INVALID_ARG);
     }
-    if (!ctx || !w || w->owner != ctx || !enc) return FTQ_ERROR_INVALID_ARG;
-    if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (op->x_domain != 0u && op->x_domain != FTQ_DOMAIN_LOGICAL) return reject(FTQ_ERROR_UNSUPPORTED);
+    if ((op->prec_flags & ~(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8)) != 0u) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
+        return reject(((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u)
+                          ? FTQ_ERROR_INVALID_ARG
+                          : FTQ_ERROR_UNSUPPORTED);
+    }
 
-    ftq_status vs = validate_epilogue_header(epilogue);
-    if (vs != FTQ_OK) return vs;
+    ftq_status vs = validate_epilogue_header(epilogue, !execute);
+    if (vs != FTQ_OK) return reject(vs);
+    if (epilogue->gate_proj.table != nullptr || epilogue->gate_proj.part != 0u) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
 
     const uint32_t glu_op = epilogue->glu_op;
-    const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
-    const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
-    const bool is_ext_up = (epilogue->flags & FTQ_EPILOGUE_EXT_UP) != 0u;
+    const bool is_packed = (epilogue->flags & FTQ_EPI_PACKED_GATE_UP) != 0u;
+    const bool is_swapped = (epilogue->flags & FTQ_EPI_PACKED_SWAPPED) != 0u;
+    const bool is_ext_up = (epilogue->flags & FTQ_EPI_EXT_UP) != 0u;
     const bool glu = (glu_op != FTQ_GLU_NONE) && !is_ext_up;
     const bool dual = glu && !is_packed;
 
+    const ftq_webgpu_tensor *w_gate = nullptr;
     uint32_t out_rows = w->fmt.rows;
     if (!glu) {
-        if (is_packed) return FTQ_ERROR_UNSUPPORTED;
-        if (w_gate || epilogue->gate_bias_kind != FTQ_BIAS_NONE || buf_gate_bias) return FTQ_ERROR_INVALID_ARG;
+        if (is_packed) return reject(FTQ_ERROR_UNSUPPORTED);
+        if (epilogue->w_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE ||
+            epilogue->gate_bias.handle != 0u || epilogue->gate_bias.offset != 0u ||
+            epilogue->gate_bias.size != 0u) {
+            return reject(FTQ_ERROR_INVALID_ARG);
+        }
     } else if (is_packed) {
-        if (w_gate) return FTQ_ERROR_INVALID_ARG;
-        if ((w->fmt.rows & 1u) != 0u || w->fmt.rows < 2u) return FTQ_ERROR_BAD_SHAPE;
+        if (epilogue->w_gate != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+        if ((w->fmt.rows & 1u) != 0u || w->fmt.rows < 2u) return reject(FTQ_ERROR_BAD_SHAPE);
         out_rows = w->fmt.rows / 2u;
-        // Packed GLU splits by 16-row tile boundary (or decodes full padded matrix if ROT_OUT or non-16-aligned).
     } else {
-        if (!w_gate || w_gate->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-        if (w_gate->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
-        if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return FTQ_ERROR_BAD_SHAPE;
+        if (!epilogue->w_gate || !epilogue->w_gate->impl || epilogue->w_gate->backend != FTQ_BACKEND_WEBGPU) {
+            return reject(FTQ_ERROR_INVALID_ARG);
+        }
+        w_gate = static_cast<const ftq_webgpu_tensor *>(epilogue->w_gate->impl);
+        if (w_gate->owner != ctx) return reject(FTQ_ERROR_INVALID_ARG);
+        if (w_gate->is_row_tile) return reject(FTQ_ERROR_UNSUPPORTED);
+        if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return reject(FTQ_ERROR_BAD_SHAPE);
     }
 
-    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
-    if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_ERROR_BAD_ALIGNMENT;
+    if (op->row_begin != 0u || (op->row_end != 0u && op->row_end != out_rows)) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if (op->x_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX) ||
+        op->y_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX)) {
+        return reject(FTQ_ERROR_BAD_SHAPE);
+    }
+    if (op->x.handle == 0u && (op->x.offset != 0u || op->x.size != 0u)) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->y.handle == 0u && (op->y.offset != 0u || op->y.size != 0u)) return reject(FTQ_ERROR_INVALID_ARG);
+
+    const uint32_t batch = op->batch;
     const uint32_t cols = w->fmt.cols;
-    const ptrdiff_t eff_xs = (x_row_stride_bytes == 0) ? ptrdiff_t(size_t(cols) * 4u) : x_row_stride_bytes;
-    const ptrdiff_t eff_ys = (y_row_stride_bytes == 0) ? ptrdiff_t(size_t(out_rows) * 4u) : y_row_stride_bytes;
+    const ptrdiff_t eff_xs = (op->x_row_stride_bytes == 0u)
+        ? ptrdiff_t(size_t(cols) * sizeof(float))
+        : ptrdiff_t(op->x_row_stride_bytes);
+    const ptrdiff_t eff_ys = (op->y_row_stride_bytes == 0u)
+        ? ptrdiff_t(size_t(out_rows) * sizeof(float))
+        : ptrdiff_t(op->y_row_stride_bytes);
+    if ((eff_xs & 3) != 0 || (eff_ys & 3) != 0) return reject(FTQ_ERROR_BAD_ALIGNMENT);
     vs = ftq_internal::validate_row_stride_bytes(eff_xs, sizeof(float), cols, batch);
-    if (vs != FTQ_OK) return vs;
+    if (vs != FTQ_OK) return reject(vs);
     vs = ftq_internal::validate_row_stride_bytes(eff_ys, sizeof(float), out_rows, batch);
-    if (vs != FTQ_OK) return vs;
+    if (vs != FTQ_OK) return reject(vs);
     if (uint64_t(eff_xs / ptrdiff_t(sizeof(float))) > uint64_t(UINT32_MAX) ||
         uint64_t(eff_ys / ptrdiff_t(sizeof(float))) > uint64_t(UINT32_MAX)) {
-        return FTQ_ERROR_BAD_SHAPE;
+        return reject(FTQ_ERROR_BAD_SHAPE);
     }
 
-    if (!buf_bias && off_bias != 0u) return FTQ_ERROR_INVALID_ARG;
-    if (!buf_gate_bias && off_gate_bias != 0u) return FTQ_ERROR_INVALID_ARG;
+    const ftq_buf eff_bias_buf = is_ext_up ? epilogue->external_up : epilogue->bias;
+    const uint32_t eff_bias_kind = is_ext_up ? FTQ_BIAS_FULL : epilogue->bias_kind;
+    const uint64_t eff_bias_row_s = is_ext_up ? epilogue->external_up_row_stride_bytes : epilogue->bias_row_stride_bytes;
+    const uint64_t eff_bias_tok_s = is_ext_up ? 0ull : epilogue->bias_token_stride_bytes;
+    if (eff_bias_buf.handle == 0u && (eff_bias_buf.offset != 0u || eff_bias_buf.size != 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
+    if (epilogue->gate_bias.handle == 0u && (epilogue->gate_bias.offset != 0u || epilogue->gate_bias.size != 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
+
     ResolvedBias rb{}, rgb{};
-    vs = validate_bias_spec(epilogue->bias_kind, buf_bias != nullptr, epilogue->bias_row_stride_bytes,
-                            epilogue->bias_token_stride_bytes, out_rows, batch, &rb);
-    if (vs != FTQ_OK) return vs;
-    vs = validate_bias_spec(epilogue->gate_bias_kind, buf_gate_bias != nullptr,
+    vs = validate_bias_spec(eff_bias_kind, eff_bias_buf.handle != 0u, !execute,
+                            eff_bias_row_s, eff_bias_tok_s, out_rows, batch, &rb);
+    if (vs != FTQ_OK) return reject(vs);
+    vs = validate_bias_spec(epilogue->gate_bias_kind, epilogue->gate_bias.handle != 0u, !execute,
                             epilogue->gate_bias_row_stride_bytes, epilogue->gate_bias_token_stride_bytes,
                             out_rows, batch, &rgb);
-    if (vs != FTQ_OK) return vs;
+    if (vs != FTQ_OK) return reject(vs);
     if ((rb.row_b / sizeof(float)) > uint64_t(UINT32_MAX) ||
         (rgb.row_b / sizeof(float)) > uint64_t(UINT32_MAX)) {
-        return FTQ_ERROR_BAD_SHAPE;
+        return reject(FTQ_ERROR_BAD_SHAPE);
     }
 
-    if (batch == 0u) return FTQ_OK;
-    if (!buf_x || !buf_y || !has_storage_usage(buf_x) || !has_storage_usage(buf_y)) {
-        return FTQ_ERROR_INVALID_ARG;
-    }
-    if (buf_bias && !has_storage_usage(buf_bias)) return FTQ_ERROR_INVALID_ARG;
-    if (buf_gate_bias && !has_storage_usage(buf_gate_bias)) return FTQ_ERROR_INVALID_ARG;
-    if ((off_x & 3u) != 0u || (off_y & 3u) != 0u || (off_bias & 3u) != 0u || (off_gate_bias & 3u) != 0u) {
-        return FTQ_ERROR_BAD_ALIGNMENT;
-    }
-    if (check_tensor_overlap(w, buf_y) || (dual && check_tensor_overlap(w_gate, buf_y))) {
-        return FTQ_ERROR_INVALID_ARG;
-    }
+    WGPUBuffer buf_x = op->x.handle ? reinterpret_cast<WGPUBuffer>(static_cast<uintptr_t>(op->x.handle)) : nullptr;
+    WGPUBuffer buf_y = op->y.handle ? reinterpret_cast<WGPUBuffer>(static_cast<uintptr_t>(op->y.handle)) : nullptr;
+    WGPUBuffer buf_bias = eff_bias_buf.handle ? reinterpret_cast<WGPUBuffer>(static_cast<uintptr_t>(eff_bias_buf.handle)) : nullptr;
+    WGPUBuffer buf_gate_bias = epilogue->gate_bias.handle ? reinterpret_cast<WGPUBuffer>(static_cast<uintptr_t>(epilogue->gate_bias.handle)) : nullptr;
+    const size_t off_x = static_cast<size_t>(op->x.offset);
+    const size_t off_y = static_cast<size_t>(op->y.offset);
+    const size_t off_bias = static_cast<size_t>(eff_bias_buf.offset);
+    const size_t off_gate_bias = static_cast<size_t>(epilogue->gate_bias.offset);
 
     size_t span_x = 0u, span_y = 0u;
-    if (!compute_2d_span(batch, cols, sizeof(float), eff_xs, &span_x) ||
-        !compute_2d_span(batch, out_rows, sizeof(float), eff_ys, &span_y)) {
-        return FTQ_ERROR_BAD_SHAPE;
-    }
-    const uint64_t x_sz = wgpuBufferGetSize(buf_x);
-    const uint64_t y_sz = wgpuBufferGetSize(buf_y);
-    if (off_x > x_sz || span_x > x_sz - off_x || off_y > y_sz || span_y > y_sz - off_y) {
-        return FTQ_ERROR_BUFFER_TOO_SMALL;
-    }
-    if (buf_bias) {
-        const uint64_t b_sz = wgpuBufferGetSize(buf_bias);
-        if (off_bias > b_sz || rb.span_b > b_sz - off_bias) return FTQ_ERROR_BUFFER_TOO_SMALL;
-    }
-    if (buf_gate_bias) {
-        const uint64_t gb_sz = wgpuBufferGetSize(buf_gate_bias);
-        if (off_gate_bias > gb_sz || rgb.span_b > gb_sz - off_gate_bias) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    if (batch > 0u) {
+        if (!compute_2d_span(batch, cols, sizeof(float), eff_xs, &span_x) ||
+            !compute_2d_span(batch, out_rows, sizeof(float), eff_ys, &span_y)) {
+            return reject(FTQ_ERROR_BAD_SHAPE);
+        }
+        if (buf_x) {
+            if (!has_storage_usage(buf_x)) return reject(FTQ_ERROR_INVALID_ARG);
+            if ((off_x & 3u) != 0u) return reject(FTQ_ERROR_BAD_ALIGNMENT);
+            const uint64_t x_sz = wgpuBufferGetSize(buf_x);
+            if (off_x > x_sz || span_x > x_sz - off_x || op->x.size < span_x) {
+                return reject(FTQ_ERROR_BUFFER_TOO_SMALL);
+            }
+        }
+        if (buf_y) {
+            if (!has_storage_usage(buf_y)) return reject(FTQ_ERROR_INVALID_ARG);
+            if ((off_y & 3u) != 0u) return reject(FTQ_ERROR_BAD_ALIGNMENT);
+            if (check_tensor_overlap(w, buf_y) || (dual && check_tensor_overlap(w_gate, buf_y))) {
+                return reject(FTQ_ERROR_INVALID_ARG);
+            }
+            const uint64_t y_sz = wgpuBufferGetSize(buf_y);
+            if (off_y > y_sz || span_y > y_sz - off_y || op->y.size < span_y) {
+                return reject(FTQ_ERROR_BUFFER_TOO_SMALL);
+            }
+        }
+        if (buf_bias) {
+            if (!has_storage_usage(buf_bias)) return reject(FTQ_ERROR_INVALID_ARG);
+            if ((off_bias & 3u) != 0u) return reject(FTQ_ERROR_BAD_ALIGNMENT);
+            const uint64_t b_sz = wgpuBufferGetSize(buf_bias);
+            if (off_bias > b_sz || rb.span_b > b_sz - off_bias || eff_bias_buf.size < rb.span_b) {
+                return reject(FTQ_ERROR_BUFFER_TOO_SMALL);
+            }
+        }
+        if (buf_gate_bias) {
+            if (!has_storage_usage(buf_gate_bias)) return reject(FTQ_ERROR_INVALID_ARG);
+            if ((off_gate_bias & 3u) != 0u) return reject(FTQ_ERROR_BAD_ALIGNMENT);
+            const uint64_t gb_sz = wgpuBufferGetSize(buf_gate_bias);
+            if (off_gate_bias > gb_sz || rgb.span_b > gb_sz - off_gate_bias || epilogue->gate_bias.size < rgb.span_b) {
+                return reject(FTQ_ERROR_BUFFER_TOO_SMALL);
+            }
+        }
     }
 
     const bool bias_is_y_overlap =
-        buf_bias && (buf_bias == buf_y) && ftq_internal::byte_ranges_overlap(off_bias, rb.span_b, off_y, span_y);
+        (batch > 0u) && buf_bias && buf_y && (buf_bias == buf_y) &&
+        ftq_internal::byte_ranges_overlap(off_bias, rb.span_b, off_y, span_y);
     if (bias_is_y_overlap) {
         if (!(off_bias == off_y && rb.kind == FTQ_BIAS_FULL && (is_ext_up ? FTQ_GLU_NONE : glu_op) == FTQ_GLU_NONE &&
               rb.row_b == uint64_t(eff_ys))) {
-            return FTQ_ERROR_INVALID_ARG;
+            return reject(FTQ_ERROR_INVALID_ARG);
         }
     }
-    if (buf_gate_bias && (buf_gate_bias == buf_y) &&
+    if (batch > 0u && buf_gate_bias && buf_y && (buf_gate_bias == buf_y) &&
         ftq_internal::byte_ranges_overlap(off_gate_bias, rgb.span_b, off_y, span_y)) {
-        return FTQ_ERROR_INVALID_ARG;
+        return reject(FTQ_ERROR_INVALID_ARG);
     }
+
+    if (out_req) {
+        ftq_op_requirements_init(out_req);
+        out_req->supported = 1u;
+        out_req->reject_reason = FTQ_OK;
+        out_req->selected_path = FTQ_PATH_F32;
+        out_req->scratch_bytes = 0u;
+        out_req->scratch_align = ctx->limits.minStorageBufferOffsetAlignment;
+    }
+
+    if (!execute) return FTQ_OK;
+    if (batch == 0u) return FTQ_OK;
+    if (!buf_x || !buf_y) return FTQ_ERROR_INVALID_ARG;
 
     if (!glu && !is_ext_up && rb.kind == FTQ_BIAS_NONE) {
-        return ftq_webgpu_encode_gemm_f32(ctx, w, enc, batch, buf_x, off_x, x_row_stride_bytes,
-                                          buf_y, off_y, y_row_stride_bytes, gemm_flags);
+        return encode_webgpu_gemm_f32(
+            ctx, w, enc, batch,
+            buf_x, off_x, static_cast<ptrdiff_t>(op->x_row_stride_bytes),
+            buf_y, off_y, static_cast<ptrdiff_t>(op->y_row_stride_bytes),
+            op->prec_flags);
     }
 
+    const uint64_t y_sz = wgpuBufferGetSize(buf_y);
     const uint64_t max_lim = std::min(ctx->limits.maxBufferSize, ctx->limits.maxStorageBufferBindingSize);
     const uint64_t branch_bytes = uint64_t(batch) * uint64_t(out_rows) * sizeof(float);
     if (branch_bytes > max_lim) return FTQ_ERROR_BUFFER_TOO_SMALL;
 
-    // Compute GEMM intermediate buffers into scratch so bias==y or x==y never alias during epilogue.
     WGPUBuffer u_tmp = nullptr;
     WGPUBuffer g_tmp = nullptr;
     WGPUBuffer bias_scratch = nullptr;
@@ -248,19 +354,18 @@ ftq_status ftq_webgpu_encode_gemm_f32_with_epilogue(
             const uint32_t u_tr_off = is_swapped ? 0u : half_tiles;
             const uint32_t g_tr_off = is_swapped ? half_tiles : 0u;
             st = encode_gemm_f32_slice(ctx, w, enc, batch, u_tr_off, out_rows,
-                                       buf_x, off_x, eff_xs, u_tmp, 0u, 0, gemm_flags, false);
+                                       buf_x, off_x, eff_xs, u_tmp, 0u, 0, op->prec_flags, false);
             if (st == FTQ_OK) {
                 st = encode_gemm_f32_slice(ctx, w, enc, batch, g_tr_off, out_rows,
-                                           buf_x, off_x, eff_xs, g_tmp, 0u, 0, gemm_flags, false);
+                                           buf_x, off_x, eff_xs, g_tmp, 0u, 0, op->prec_flags, false);
             }
         } else {
-            // Full packed GEMM [batch, 2*out_rows] into one scratch buffer, then split via offsets!
             const uint64_t full_bytes = uint64_t(batch) * uint64_t(w->fmt.rows) * sizeof(float);
             if (full_bytes > max_lim) return FTQ_ERROR_BUFFER_TOO_SMALL;
             u_tmp = create_buffer(ctx, WGPUBufferUsage_Storage, full_bytes, nullptr);
             if (!u_tmp) return FTQ_ERROR_OUT_OF_MEMORY;
             st = encode_gemm_f32_slice(ctx, w, enc, batch, 0u, w->fmt.rows,
-                                       buf_x, off_x, eff_xs, u_tmp, 0u, 0, gemm_flags, false);
+                                       buf_x, off_x, eff_xs, u_tmp, 0u, 0, op->prec_flags, false);
             g_tmp = u_tmp;
             wgpuBufferAddRef(g_tmp);
             ld_u_elems = w->fmt.rows;
@@ -278,16 +383,16 @@ ftq_status ftq_webgpu_encode_gemm_f32_with_epilogue(
             return FTQ_ERROR_OUT_OF_MEMORY;
         }
         st = encode_gemm_f32_slice(ctx, w, enc, batch, 0u, out_rows,
-                                   buf_x, off_x, eff_xs, u_tmp, 0u, 0, gemm_flags, false);
+                                   buf_x, off_x, eff_xs, u_tmp, 0u, 0, op->prec_flags, false);
         if (st == FTQ_OK) {
             st = encode_gemm_f32_slice(ctx, w_gate, enc, batch, 0u, out_rows,
-                                       buf_x, off_x, eff_xs, g_tmp, 0u, 0, gemm_flags, false);
+                                       buf_x, off_x, eff_xs, g_tmp, 0u, 0, op->prec_flags, false);
         }
     } else {
         u_tmp = create_buffer(ctx, WGPUBufferUsage_Storage, branch_bytes, nullptr);
         if (!u_tmp) return FTQ_ERROR_OUT_OF_MEMORY;
         st = encode_gemm_f32_slice(ctx, w, enc, batch, 0u, out_rows,
-                                   buf_x, off_x, eff_xs, u_tmp, 0u, 0, gemm_flags, false);
+                                   buf_x, off_x, eff_xs, u_tmp, 0u, 0, op->prec_flags, false);
     }
 
     WGPUBuffer bias_bind = (buf_bias && !bias_is_y_overlap) ? buf_bias : ctx->dummy_u32;
@@ -424,188 +529,4 @@ ftq_status ftq_webgpu_encode_gemm_f32_with_epilogue(
     return st;
 }
 
-ftq_status ftq_webgpu_gemm_f32_with_epilogue(
-    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, const ftq_webgpu_tensor *w_gate,
-    uint32_t batch,
-    const float *x, ptrdiff_t x_row_stride_bytes,
-    const void *bias, const void *gate_bias,
-    const ftq_epilogue_desc *epilogue,
-    float *y, ptrdiff_t y_row_stride_bytes,
-    uint32_t gemm_flags) {
-    if (!epilogue) {
-        if (w_gate || bias || gate_bias) return FTQ_ERROR_INVALID_ARG;
-        return ftq_webgpu_gemm_f32(ctx, w, batch, x, x_row_stride_bytes, y, y_row_stride_bytes, gemm_flags);
-    }
-    if (!ctx || !w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-    if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
-
-    ftq_status vs = validate_epilogue_header(epilogue);
-    if (vs != FTQ_OK) return vs;
-
-    const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
-    const bool is_ext_up = (epilogue->flags & FTQ_EPILOGUE_EXT_UP) != 0u;
-    const bool glu = (epilogue->glu_op != FTQ_GLU_NONE) && !is_ext_up;
-    uint32_t out_rows = w->fmt.rows;
-    if (glu && is_packed) {
-        if (w_gate) return FTQ_ERROR_INVALID_ARG;
-        if ((w->fmt.rows & 1u) != 0u || w->fmt.rows < 2u) return FTQ_ERROR_BAD_SHAPE;
-        out_rows = w->fmt.rows / 2u;
-    } else if (glu) {
-        if (!w_gate || w_gate->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-        if (w_gate->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
-        if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return FTQ_ERROR_BAD_SHAPE;
-    } else {
-        if (is_packed) return FTQ_ERROR_UNSUPPORTED;
-        if (w_gate || epilogue->gate_bias_kind != FTQ_BIAS_NONE || gate_bias) return FTQ_ERROR_INVALID_ARG;
-    }
-
-    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
-    if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_ERROR_BAD_ALIGNMENT;
-    const ptrdiff_t eff_xs = (x_row_stride_bytes == 0) ? ptrdiff_t(size_t(w->fmt.cols) * 4u) : x_row_stride_bytes;
-    const ptrdiff_t eff_ys = (y_row_stride_bytes == 0) ? ptrdiff_t(size_t(out_rows) * 4u) : y_row_stride_bytes;
-    vs = ftq_internal::validate_row_stride_bytes(eff_xs, sizeof(float), w->fmt.cols, batch);
-    if (vs != FTQ_OK) return vs;
-    vs = ftq_internal::validate_row_stride_bytes(eff_ys, sizeof(float), out_rows, batch);
-    if (vs != FTQ_OK) return vs;
-
-    ResolvedBias rb{}, rgb{};
-    vs = validate_bias_spec(epilogue->bias_kind, bias != nullptr, epilogue->bias_row_stride_bytes,
-                            epilogue->bias_token_stride_bytes, out_rows, batch, &rb);
-    if (vs != FTQ_OK) return vs;
-    vs = validate_bias_spec(epilogue->gate_bias_kind, gate_bias != nullptr,
-                            epilogue->gate_bias_row_stride_bytes, epilogue->gate_bias_token_stride_bytes,
-                            out_rows, batch, &rgb);
-    if (vs != FTQ_OK) return vs;
-
-    if (batch == 0u) return FTQ_OK;
-    if (!x || !y) return FTQ_ERROR_INVALID_ARG;
-
-    const uint64_t x_bytes = uint64_t(batch) * uint64_t(w->fmt.cols) * sizeof(float);
-    const uint64_t y_bytes = uint64_t(batch) * uint64_t(out_rows) * sizeof(float);
-    const uint64_t b_tight_bytes = bias
-        ? uint64_t((rb.kind == FTQ_BIAS_BCAST) ? 1u : batch) * uint64_t(out_rows) * sizeof(float)
-        : 0ull;
-    const uint64_t gb_tight_bytes = gate_bias
-        ? uint64_t((rgb.kind == FTQ_BIAS_BCAST) ? 1u : batch) * uint64_t(out_rows) * sizeof(float)
-        : 0ull;
-    const uint64_t max_lim = std::min(ctx->limits.maxBufferSize, ctx->limits.maxStorageBufferBindingSize);
-    if (x_bytes > max_lim || y_bytes > max_lim || b_tight_bytes > max_lim || gb_tight_bytes > max_lim) {
-        return FTQ_ERROR_BUFFER_TOO_SMALL;
-    }
-
-    auto pack_host_2d = [](const void *src, uint32_t nrows, uint32_t ncols, uint64_t row_b, std::vector<float> &out) {
-        out.resize(size_t(nrows) * ncols);
-        const auto *s8 = static_cast<const uint8_t *>(src);
-        for (uint32_t r = 0u; r < nrows; ++r) {
-            std::memcpy(out.data() + size_t(r) * ncols, s8 + size_t(r) * size_t(row_b), size_t(ncols) * sizeof(float));
-        }
-    };
-
-    const bool bias_is_y =
-        bias && ftq_internal::ranges_overlap(bias, rb.span_b, y, uint64_t(batch - 1u) * uint64_t(eff_ys) + uint64_t(out_rows) * 4ull);
-    if (bias_is_y) {
-        if (!(bias == y && rb.kind == FTQ_BIAS_FULL && (is_ext_up ? FTQ_GLU_NONE : epilogue->glu_op) == FTQ_GLU_NONE &&
-              rb.row_b == uint64_t(eff_ys))) {
-            return FTQ_ERROR_INVALID_ARG;
-        }
-    }
-    if (gate_bias && ftq_internal::ranges_overlap(gate_bias, rgb.span_b, y, uint64_t(batch - 1u) * uint64_t(eff_ys) + uint64_t(out_rows) * 4ull)) {
-        return FTQ_ERROR_INVALID_ARG;
-    }
-
-    std::vector<float> x_tight_v, b_tight_v, gb_tight_v;
-    pack_host_2d(x, batch, w->fmt.cols, uint64_t(eff_xs), x_tight_v);
-
-    if (bias) {
-        if (rb.kind == FTQ_BIAS_BCAST) {
-            b_tight_v.resize(out_rows);
-            std::memcpy(b_tight_v.data(), bias, size_t(out_rows) * sizeof(float));
-        } else {
-            pack_host_2d(bias, batch, out_rows, rb.row_b, b_tight_v);
-        }
-    }
-    if (gate_bias) {
-        if (rgb.kind == FTQ_BIAS_BCAST) {
-            gb_tight_v.resize(out_rows);
-            std::memcpy(gb_tight_v.data(), gate_bias, size_t(out_rows) * sizeof(float));
-        } else {
-            pack_host_2d(gate_bias, batch, out_rows, rgb.row_b, gb_tight_v);
-        }
-    }
-
-    ScopedErrorGuard err_guard(ctx->device);
-    WGPUBuffer bx = create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, x_bytes, x_tight_v.data());
-    WGPUBuffer by = create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst,
-                                  y_bytes, bias_is_y ? b_tight_v.data() : nullptr);
-    WGPUBuffer stg = create_buffer(ctx, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, y_bytes, nullptr);
-    WGPUBuffer bb = (bias && !bias_is_y)
-        ? create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
-                        uint64_t(b_tight_v.size()) * sizeof(float), b_tight_v.data())
-        : nullptr;
-    WGPUBuffer bgb = gate_bias
-        ? create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
-                        uint64_t(gb_tight_v.size()) * sizeof(float), gb_tight_v.data())
-        : nullptr;
-
-    if (!bx || !by || !stg || (bias && !bias_is_y && !bb) || (gate_bias && !bgb)) {
-        if (bx) wgpuBufferRelease(bx);
-        if (by) wgpuBufferRelease(by);
-        if (stg) wgpuBufferRelease(stg);
-        if (bb) wgpuBufferRelease(bb);
-        if (bgb) wgpuBufferRelease(bgb);
-        return FTQ_ERROR_OUT_OF_MEMORY;
-    }
-
-    ftq_epilogue_desc tight_ep = *epilogue;
-    tight_ep.struct_size = static_cast<uint32_t>(sizeof(ftq_epilogue_desc));
-    tight_ep.bias_row_stride_bytes = 0ull;
-    tight_ep.bias_token_stride_bytes = 0ull;
-    tight_ep.gate_bias_row_stride_bytes = 0ull;
-    tight_ep.gate_bias_token_stride_bytes = 0ull;
-
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, nullptr);
-    ftq_status st = enc
-        ? ftq_webgpu_encode_gemm_f32_with_epilogue(
-              ctx, w, w_gate, enc, batch, bx, 0u, 0,
-              bias_is_y ? by : bb, 0u, bgb, 0u, &tight_ep, by, 0u, 0, gemm_flags)
-        : FTQ_ERROR_BACKEND;
-    if (st == FTQ_OK) {
-        wgpuCommandEncoderCopyBufferToBuffer(enc, by, 0u, stg, 0u, y_bytes);
-        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-        if (!cmd) {
-            st = FTQ_ERROR_BACKEND;
-        } else {
-            st = provider_submit_and_wait(ctx->device, ctx->queue, cmd);
-            wgpuCommandBufferRelease(cmd);
-        }
-    }
-    if (enc) wgpuCommandEncoderRelease(enc);
-
-    if (st == FTQ_OK) {
-        if (eff_ys == ptrdiff_t(size_t(out_rows) * sizeof(float))) {
-            st = provider_map_read_sync(ctx->device, stg, 0u, size_t(y_bytes), y);
-        } else {
-            std::vector<float> y_tmp(size_t(batch) * size_t(out_rows));
-            st = provider_map_read_sync(ctx->device, stg, 0u, size_t(y_bytes), y_tmp.data());
-            if (st == FTQ_OK) {
-                auto *d8 = reinterpret_cast<uint8_t *>(y);
-                for (uint32_t m = 0u; m < batch; ++m) {
-                    std::memcpy(d8 + size_t(m) * size_t(eff_ys),
-                                y_tmp.data() + size_t(m) * out_rows, size_t(out_rows) * sizeof(float));
-                }
-            }
-        }
-    }
-
-    const ftq_status scope_st = err_guard.finish();
-    if (st == FTQ_OK && scope_st != FTQ_OK) st = scope_st;
-    wgpuBufferRelease(bx);
-    wgpuBufferRelease(by);
-    wgpuBufferRelease(stg);
-    if (bb) wgpuBufferRelease(bb);
-    if (bgb) wgpuBufferRelease(bgb);
-    return st;
-}
-
-} // extern "C"
+} // namespace ftq_webgpu_internal

@@ -527,7 +527,7 @@ ftq_status create_standalone_context(int device_index, const uint8_t *req_uuid, 
     ftq_vulkan_ctx *ctx = new (std::nothrow) ftq_vulkan_ctx();
     if (!ctx) return FTQ_ERROR_OUT_OF_MEMORY;
     auto cleanup = [&](ftq_status st) {
-        ftq_vulkan_destroy(ctx);
+        vulkan_ctx_destroy(ctx);
         return st;
     };
 
@@ -962,8 +962,8 @@ static bool reclaim_pending_sync(ftq_vulkan_ctx *ctx, bool destroying) {
         }
         if (completed) {
             if (it->held_encoder) {
-                ftq_vulkan_encoder_retire(it->held_encoder);
-                ftq_vulkan_encoder_destroy(it->held_encoder);
+                vk_encoder_retire_impl(it->held_encoder);
+                vk_encoder_destroy_impl(it->held_encoder);
                 it->held_encoder = nullptr;
             }
             if (it->cmd != VK_NULL_HANDLE && ctx->sync_cmd_pool != VK_NULL_HANDLE && ctx->vk.vkFreeCommandBuffers) {
@@ -1444,14 +1444,14 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user,
     if (ctx->sync_cmd_pool == VK_NULL_HANDLE || ctx->compute_queue == VK_NULL_HANDLE) {
         return FTQ_ERROR_UNSUPPORTED;
     }
-    ftq_vulkan_encoder *enc = nullptr;
-    FTQ_VK_RETURN_IF_ERR(ftq_vulkan_encoder_create(ctx, &enc));
+    ftq_vk_encoder *enc = nullptr;
+    FTQ_VK_RETURN_IF_ERR(vk_encoder_create_impl(ctx, &enc));
 
     std::lock_guard<std::mutex> qlock(ctx->queue_mu);
     reclaim_pending_sync(ctx, false);
     PendingSyncSubmission *pending = acquire_pending_node_locked(ctx);
     if (!pending) {
-        ftq_vulkan_encoder_destroy(enc);
+        vk_encoder_destroy_impl(enc);
         return FTQ_ERROR_OUT_OF_MEMORY;
     }
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -1462,7 +1462,7 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user,
     cbai.commandBufferCount = 1u;
     if (ctx->vk.vkAllocateCommandBuffers(ctx->device, &cbai, &cmd) != VK_SUCCESS) {
         recycle_pending_node_locked(ctx, pending);
-        ftq_vulkan_encoder_destroy(enc);
+        vk_encoder_destroy_impl(enc);
         return FTQ_ERROR_BACKEND;
     }
 
@@ -1471,13 +1471,13 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user,
     if (ctx->vk.vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
         recycle_pending_node_locked(ctx, pending);
         ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &cmd);
-        ftq_vulkan_encoder_destroy(enc);
+        vk_encoder_destroy_impl(enc);
         return FTQ_ERROR_BACKEND;
     }
 
-    ftq_status st = ftq_vulkan_encoder_begin(enc, cmd);
+    ftq_status st = vk_encoder_begin_impl(enc, cmd);
     if (st == FTQ_OK) st = fn(enc, user);
-    ftq_status end_st = ftq_vulkan_encoder_end(enc);
+    ftq_status end_st = vk_encoder_end_impl(enc);
     if (st == FTQ_OK) st = end_st;
 
     if (ctx->vk.vkEndCommandBuffer(cmd) != VK_SUCCESS && st == FTQ_OK) {
@@ -1503,9 +1503,9 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user,
     }
 
     recycle_pending_node_locked(ctx, pending);
-    ftq_vulkan_encoder_retire(enc);
+    vk_encoder_retire_impl(enc);
     ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &cmd);
-    ftq_vulkan_encoder_destroy(enc);
+    vk_encoder_destroy_impl(enc);
     return st;
 }
 
@@ -1519,21 +1519,8 @@ uint32_t builtin_lut_u32_offset(uint8_t lut_kind) {
     }
 }
 
-} // namespace ftq_vulkan_internal
-
-extern "C" {
-
-FTQ_VULKAN_API ftq_status ftq_vulkan_create(int device_index, ftq_vulkan_ctx **out_ctx) {
-    return create_standalone_context(device_index, nullptr, out_ctx);
-}
-
-FTQ_VULKAN_API ftq_status ftq_vulkan_create_by_uuid(const uint8_t device_uuid[16], ftq_vulkan_ctx **out_ctx) {
-    if (!device_uuid || !out_ctx) return FTQ_ERROR_INVALID_ARG;
-    return create_standalone_context(-1, device_uuid, out_ctx);
-}
-
-FTQ_VULKAN_API ftq_status ftq_vulkan_create_with_device(const ftq_vulkan_external_device_desc *desc,
-                                                        ftq_vulkan_ctx **out_ctx) {
+ftq_status create_external_context(const ftq_vulkan_external_device_desc *desc,
+                                   ftq_vulkan_ctx **out_ctx) {
     if (!desc || !out_ctx) return FTQ_ERROR_INVALID_ARG;
     *out_ctx = nullptr;
     if (desc->struct_size < sizeof(ftq_vulkan_external_device_desc) ||
@@ -1562,7 +1549,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_create_with_device(const ftq_vulkan_externa
     ftq_vulkan_ctx *ctx = new (std::nothrow) ftq_vulkan_ctx();
     if (!ctx) return FTQ_ERROR_OUT_OF_MEMORY;
     auto cleanup = [&](ftq_status st) {
-        ftq_vulkan_destroy(ctx);
+        vulkan_ctx_destroy(ctx);
         return st;
     };
 
@@ -1687,7 +1674,8 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_create_with_device(const ftq_vulkan_externa
     return FTQ_OK;
 }
 
-FTQ_VULKAN_API void ftq_vulkan_destroy(ftq_vulkan_ctx *ctx) {
+void vulkan_ctx_destroy(void *impl) {
+    ftq_vulkan_ctx *ctx = static_cast<ftq_vulkan_ctx *>(impl);
     if (!ctx) return;
     if (ctx->device != VK_NULL_HANDLE) {
         bool sync_reclaimed = true;
@@ -1746,18 +1734,205 @@ FTQ_VULKAN_API void ftq_vulkan_destroy(ftq_vulkan_ctx *ctx) {
     delete ctx;
 }
 
-FTQ_VULKAN_API const char *ftq_vulkan_device_name(const ftq_vulkan_ctx *ctx) {
-    return ctx ? ctx->info.device_name : nullptr;
+namespace {
+
+ftq_status vulkan_ctx_get_info_cb(const void *impl, ftq_ctx_info *out_info) {
+    const auto *ctx = static_cast<const ftq_vulkan_ctx *>(impl);
+    if (!ctx || !out_info) return FTQ_ERROR_INVALID_ARG;
+    out_info->backend = FTQ_BACKEND_VULKAN;
+    uint32_t caps = FTQ_CAP_MOE_WEIGHTED_REDUCE | FTQ_CAP_EPILOGUE;
+    if (ctx->info.is_uma != 0u) caps |= FTQ_CAP_UMA;
+    out_info->caps = caps;
+    out_info->cpu_simd = 0u;
+    out_info->min_buf_align = std::max<uint64_t>(ctx->info.min_storage_buffer_offset_alignment, 16u);
+    out_info->max_buf_range = ctx->info.max_storage_buffer_range;
+    std::snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", ctx->info.device_name);
+    return FTQ_OK;
 }
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_get_device_info(const ftq_vulkan_ctx *ctx,
+ftq_status vulkan_ctx_warmup_cb(void *impl) {
+    auto *ctx = static_cast<ftq_vulkan_ctx *>(impl);
+    if (!ctx || ctx->device == VK_NULL_HANDLE || ctx->dsl_core8 == VK_NULL_HANDLE) {
+        return FTQ_ERROR_BACKEND;
+    }
+    return FTQ_OK;
+}
+
+ftq_status vulkan_op_check_cb(const void *ctx_impl, const ftq_op_check_arg *arg,
+                              ftq_op_requirements *out_req) {
+    auto *ctx = const_cast<ftq_vulkan_ctx *>(static_cast<const ftq_vulkan_ctx *>(ctx_impl));
+    if (!ctx || !arg || !out_req) return FTQ_ERROR_INVALID_ARG;
+    ftq_op_requirements_init(out_req);
+    switch (arg->op_kind) {
+        case FTQ_OP_LINEAR: {
+            if (!arg->weight || !arg->weight->impl || !arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *w = static_cast<const ftq_vulkan_tensor *>(arg->weight->impl);
+            const auto *op = static_cast<const ftq_linear_op *>(arg->op_desc);
+            return vulkan_linear_check_and_run(ctx, nullptr, w, op, out_req, false);
+        }
+        case FTQ_OP_MOE_ROUTED: {
+            if (!arg->moe_proj.table || !arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *op = static_cast<const ftq_moe_routed_op *>(arg->op_desc);
+            return vulkan_moe_routed_check_and_run(ctx, nullptr, arg->moe_proj, op, out_req, false);
+        }
+        case FTQ_OP_GET_ROWS: {
+            if (!arg->weight || !arg->weight->impl || !arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *w = static_cast<const ftq_vulkan_tensor *>(arg->weight->impl);
+            const auto *op = static_cast<const ftq_get_rows_op *>(arg->op_desc);
+            return vulkan_get_rows_check_and_run(ctx, nullptr, w, op, out_req, false);
+        }
+        case FTQ_OP_DECODE: {
+            if (!arg->weight || !arg->weight->impl || !arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *w = static_cast<const ftq_vulkan_tensor *>(arg->weight->impl);
+            const auto *op = static_cast<const ftq_decode_op *>(arg->op_desc);
+            return vulkan_decode_check_and_run(ctx, nullptr, w, op, out_req, false);
+        }
+        case FTQ_OP_FWHT128: {
+            if (!arg->op_desc) return FTQ_ERROR_INVALID_ARG;
+            const auto *op = static_cast<const ftq_fwht128_op *>(arg->op_desc);
+            return vulkan_fwht128_check_and_run(ctx, nullptr, op, out_req, false);
+        }
+        default:
+            out_req->supported = 0u;
+            out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
+            return FTQ_OK;
+    }
+}
+
+ftq_status vulkan_linear_cb(void *ctx_impl, const ftq_cmd *cmd,
+                            const ftq_weight *w_handle, const ftq_linear_op *op) {
+    auto *ctx = static_cast<ftq_vulkan_ctx *>(ctx_impl);
+    if (!ctx || !w_handle || !w_handle->impl || !op) return FTQ_ERROR_INVALID_ARG;
+    const auto *w = static_cast<const ftq_vulkan_tensor *>(w_handle->impl);
+    return vulkan_run_cmd(ctx, cmd, [&](ftq_vk_encoder *enc) {
+        return vulkan_linear_check_and_run(ctx, enc, w, op, nullptr, true);
+    });
+}
+
+ftq_status vulkan_moe_routed_cb(void *ctx_impl, const ftq_cmd *cmd,
+                                ftq_projection proj, const ftq_moe_routed_op *op) {
+    auto *ctx = static_cast<ftq_vulkan_ctx *>(ctx_impl);
+    if (!ctx || !op) return FTQ_ERROR_INVALID_ARG;
+    return vulkan_run_cmd(ctx, cmd, [&](ftq_vk_encoder *enc) {
+        return vulkan_moe_routed_check_and_run(ctx, enc, proj, op, nullptr, true);
+    });
+}
+
+ftq_status vulkan_get_rows_cb(void *ctx_impl, const ftq_cmd *cmd,
+                              const ftq_weight *w_handle, const ftq_get_rows_op *op) {
+    auto *ctx = static_cast<ftq_vulkan_ctx *>(ctx_impl);
+    if (!ctx || !w_handle || !w_handle->impl || !op) return FTQ_ERROR_INVALID_ARG;
+    const auto *w = static_cast<const ftq_vulkan_tensor *>(w_handle->impl);
+    return vulkan_run_cmd(ctx, cmd, [&](ftq_vk_encoder *enc) {
+        return vulkan_get_rows_check_and_run(ctx, enc, w, op, nullptr, true);
+    });
+}
+
+ftq_status vulkan_decode_cb(void *ctx_impl, const ftq_cmd *cmd,
+                            const ftq_weight *w_handle, const ftq_decode_op *op) {
+    auto *ctx = static_cast<ftq_vulkan_ctx *>(ctx_impl);
+    if (!ctx || !w_handle || !w_handle->impl || !op) return FTQ_ERROR_INVALID_ARG;
+    const auto *w = static_cast<const ftq_vulkan_tensor *>(w_handle->impl);
+    return vulkan_run_cmd(ctx, cmd, [&](ftq_vk_encoder *enc) {
+        return vulkan_decode_check_and_run(ctx, enc, w, op, nullptr, true);
+    });
+}
+
+ftq_status vulkan_fwht128_cb(void *ctx_impl, const ftq_cmd *cmd,
+                             const ftq_fwht128_op *op) {
+    auto *ctx = static_cast<ftq_vulkan_ctx *>(ctx_impl);
+    if (!ctx || !op) return FTQ_ERROR_INVALID_ARG;
+    return vulkan_run_cmd(ctx, cmd, [&](ftq_vk_encoder *enc) {
+        return vulkan_fwht128_check_and_run(ctx, enc, op, nullptr, true);
+    });
+}
+
+const ftq_backend_vtable g_vulkan_vtable = {
+    (uint32_t)sizeof(ftq_backend_vtable),
+    FTQ_INTERNAL_VTABLE_ABI,
+    FTQ_BUILD_ID_U64,
+    FTQ_BACKEND_VULKAN,
+    0u,
+    vulkan_ctx_destroy,
+    vulkan_ctx_get_info_cb,
+    vulkan_ctx_warmup_cb,
+    vulkan_tensor_bind_impl,
+    vulkan_tensor_destroy_impl,
+    vulkan_moe_table_create_impl,
+    nullptr,
+    nullptr,
+    vulkan_moe_table_get_info_impl,
+    vulkan_moe_table_destroy_impl,
+    vulkan_op_check_cb,
+    vulkan_linear_cb,
+    vulkan_moe_routed_cb,
+    nullptr,
+    vulkan_get_rows_cb,
+    vulkan_decode_cb,
+    vulkan_fwht128_cb,
+    nullptr,
+};
+
+} // namespace
+
+} // namespace ftq_vulkan_internal
+
+extern "C" {
+
+FTQ_VULKAN_API ftq_status ftq_ctx_create_vulkan(int device_index, ftq_ctx **out_ctx) {
+    if (!out_ctx) return FTQ_ERROR_INVALID_ARG;
+    *out_ctx = nullptr;
+    ftq_vulkan_ctx *impl = nullptr;
+    FTQ_VK_RETURN_IF_ERR(create_standalone_context(device_index, nullptr, &impl));
+    ftq_status st = ftq_internal_wrap_ctx(
+        FTQ_INTERNAL_VTABLE_ABI, FTQ_BUILD_ID_U64, &g_vulkan_vtable, impl, out_ctx);
+    if (st != FTQ_OK) {
+        vulkan_ctx_destroy(impl);
+        return st;
+    }
+    return FTQ_OK;
+}
+
+FTQ_VULKAN_API ftq_status ftq_ctx_create_vulkan_by_uuid(const uint8_t device_uuid[16], ftq_ctx **out_ctx) {
+    if (!device_uuid || !out_ctx) return FTQ_ERROR_INVALID_ARG;
+    *out_ctx = nullptr;
+    ftq_vulkan_ctx *impl = nullptr;
+    FTQ_VK_RETURN_IF_ERR(create_standalone_context(-1, device_uuid, &impl));
+    ftq_status st = ftq_internal_wrap_ctx(
+        FTQ_INTERNAL_VTABLE_ABI, FTQ_BUILD_ID_U64, &g_vulkan_vtable, impl, out_ctx);
+    if (st != FTQ_OK) {
+        vulkan_ctx_destroy(impl);
+        return st;
+    }
+    return FTQ_OK;
+}
+
+FTQ_VULKAN_API ftq_status ftq_ctx_create_vulkan_with_device(const ftq_vulkan_external_device_desc *desc,
+                                                            ftq_ctx **out_ctx) {
+    if (!out_ctx) return FTQ_ERROR_INVALID_ARG;
+    *out_ctx = nullptr;
+    ftq_vulkan_ctx *impl = nullptr;
+    FTQ_VK_RETURN_IF_ERR(create_external_context(desc, &impl));
+    ftq_status st = ftq_internal_wrap_ctx(
+        FTQ_INTERNAL_VTABLE_ABI, FTQ_BUILD_ID_U64, &g_vulkan_vtable, impl, out_ctx);
+    if (st != FTQ_OK) {
+        vulkan_ctx_destroy(impl);
+        return st;
+    }
+    return FTQ_OK;
+}
+
+FTQ_VULKAN_API ftq_status ftq_vulkan_get_device_info(const ftq_ctx *ctx,
                                                      ftq_vulkan_device_info *out_info) {
-    if (!ctx || !out_info) return FTQ_ERROR_INVALID_ARG;
+    if (!ctx || ctx->magic != FTQ_CTX_MAGIC || ctx->backend != FTQ_BACKEND_VULKAN || !ctx->impl || !out_info) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
     if (out_info->struct_size != 0u &&
         (out_info->struct_size < sizeof(ftq_vulkan_device_info) || out_info->struct_size > 4096u)) {
         return FTQ_ERROR_ABI_MISMATCH;
     }
-    *out_info = ctx->info;
+    const auto *vc = static_cast<const ftq_vulkan_ctx *>(ctx->impl);
+    *out_info = vc->info;
     return FTQ_OK;
 }
 

@@ -1373,106 +1373,75 @@ static bool mul_align256_size(size_t a, size_t b, size_t elem_size, size_t *out)
            align256_size(bytes, out);
 }
 
-} // namespace ftq_cuda_internal
-
-extern "C" {
-
-ftq_status ftq_cuda_gemv_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                             const float *x, float *y) {
+ftq_status cuda_gemv_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
+                                const uint16_t *x, uint16_t *y, cudaStream_t stream,
+                                uint32_t prec_flags, CudaScratchArena *arena) {
     if (!x || !y) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     if (w->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
-    Buffer<float> dx, dy;
-    FTQ_RETURN_IF_ERROR(dx.alloc(w->pc));
-    FTQ_RETURN_IF_ERROR(dy.alloc(w->pr));
-    FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(dx.p, x, size_t(w->fmt.cols) * sizeof(float), cudaMemcpyHostToDevice));
-    if (w->pc != w->fmt.cols)
-        FTQ_CUDA_RETURN_IF_ERROR(cudaMemset(dx.p + w->fmt.cols, 0, size_t(w->pc - w->fmt.cols) * sizeof(float)));
-    if (w->signs_in_ptr)
-        FTQ_RETURN_IF_ERROR(transform_rows(dx.p, w->pc / 128, 1, w->pc / 128, w->signs_in_ptr, true, nullptr));
-    FTQ_RETURN_IF_ERROR(launch_gemv(w->view(), w->pr, dx.p, w->pc, dy.p, w->pr, nullptr));
-    if (w->signs_out_ptr)
-        FTQ_RETURN_IF_ERROR(transform_rows(dy.p, w->pr / 128, 1, w->pr / 128, w->signs_out_ptr, false, nullptr));
-    FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(y, dy.p, size_t(w->fmt.rows) * sizeof(float), cudaMemcpyDeviceToHost));
-    FTQ_RETURN_IF_ERROR(dx.release());
-    return dy.release();
-}
-
-ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                    const uint16_t *x, uint16_t *y, void *cuda_stream) {
-    if (!x || !y) return FTQ_ERROR_INVALID_ARG;
-    DeviceGuard guard;
-    FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
-    if (w->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
-    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
-    bool overlap = ftq_internal::ranges_overlap(x, (uint64_t)w->fmt.cols * sizeof(uint16_t),
-                                                y, (uint64_t)w->fmt.rows * sizeof(uint16_t));
+    const bool allow_h2 = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && w->fp16_mma_safe;
+    const bool overlap = ftq_internal::ranges_overlap(x, uint64_t(w->fmt.cols) * sizeof(uint16_t),
+                                                      y, uint64_t(w->fmt.rows) * sizeof(uint16_t));
     if (!w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
-        return w->fp16_mma_safe
+        return allow_h2
             ? launch_gemv_h2(w->view(), w->pr, x, w->fmt.cols, y, w->fmt.rows, stream, ctx->sm_count, ctx)
             : launch_gemv(w->view(), w->pr, x, w->fmt.cols, y, w->fmt.rows, stream, ctx->sm_count);
     }
 
+    CudaScratchArena local_arena(ctx, nullptr, stream);
+    CudaScratchArena *eff_arena = arena ? arena : &local_arena;
+
     // Keep the rotated input in FP32. Finite half inputs can exceed 65504 after the FWHT.
     if (w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
         float *packed = nullptr;
-        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&packed), size_t(w->pc) * sizeof(float), stream));
-        auto enqueue_in = [&]() -> ftq_status {
-            size_t in_blocks = size_t(w->pc / 128u);
-            FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre(
-                x, w->fmt.cols, packed, in_blocks, in_blocks, w->signs_in_ptr, stream));
-            return w->fp16_mma_safe
-                ? launch_gemv_h2(w->view(), w->pr, packed, w->pc, y, w->fmt.rows, stream, ctx->sm_count, ctx)
-                : launch_gemv(w->view(), w->pr, packed, w->pc, y, w->fmt.rows, stream, ctx->sm_count);
-        };
-        ftq_status result = enqueue_in();
-        ftq_status cleanup = free_scratch_async(ctx, packed, stream);
-        return result == FTQ_OK ? cleanup : result;
+        FTQ_RETURN_IF_ERROR(eff_arena->alloc_typed<float>(size_t(w->pc), &packed));
+        const size_t in_blocks = size_t(w->pc / 128u);
+        FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre(
+            x, w->fmt.cols, packed, in_blocks, in_blocks, w->signs_in_ptr, stream));
+        return allow_h2
+            ? launch_gemv_h2(w->view(), w->pr, packed, w->pc, y, w->fmt.rows, stream, ctx->sm_count, ctx)
+            : launch_gemv(w->view(), w->pr, packed, w->pc, y, w->fmt.rows, stream, ctx->sm_count);
     }
 
     // Remaining cases (signs_out or x/y overlap): single stream-ordered scratch allocation + fused pre/post FWHT.
+    const size_t out_bytes = size_t(w->pr) * sizeof(float);
+    const size_t packed_bytes = w->signs_in_ptr ? size_t(w->pc) * sizeof(float) : 0u;
     void *tmp_raw = nullptr;
-    size_t out_bytes = size_t(w->pr) * sizeof(float);
-    size_t packed_bytes = w->signs_in_ptr ? size_t(w->pc) * sizeof(float) : 0u;
-    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, out_bytes + packed_bytes, stream));
+    FTQ_RETURN_IF_ERROR(eff_arena->alloc(out_bytes + packed_bytes, &tmp_raw));
     float *out = static_cast<float *>(tmp_raw);
-    auto enqueue = [&]() -> ftq_status {
-        auto run_gemv = [&](const auto *input, unsigned nx) -> ftq_status {
-            return w->fp16_mma_safe
-                ? launch_gemv_h2(w->view(), w->pr, input, nx, out, w->pr, stream, ctx->sm_count, ctx)
-                : launch_gemv(w->view(), w->pr, input, nx, out, w->pr, stream, ctx->sm_count);
-        };
-        if (w->signs_in_ptr) {
-            float *packed = out + w->pr;
-            size_t in_blocks = size_t(w->pc / 128u);
-            FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre(
-                x, w->fmt.cols, packed, in_blocks, in_blocks, w->signs_in_ptr, stream));
-            FTQ_RETURN_IF_ERROR(run_gemv(packed, w->pc));
-        } else {
-            FTQ_RETURN_IF_ERROR(run_gemv(x, w->fmt.cols));
-        }
-        if (w->signs_out_ptr) {
-            size_t out_blocks = size_t(w->pr / 128u);
-            return launch_fwht_f32_to_f16_post(
-                out, y, w->fmt.rows, out_blocks, out_blocks, w->signs_out_ptr, stream);
-        }
-        return launch_convert_f32_to_f16_1d(out, w->fmt.rows, y, w->fmt.rows, stream);
+    auto run_gemv = [&](const auto *input, unsigned nx) -> ftq_status {
+        return allow_h2
+            ? launch_gemv_h2(w->view(), w->pr, input, nx, out, w->pr, stream, ctx->sm_count, ctx)
+            : launch_gemv(w->view(), w->pr, input, nx, out, w->pr, stream, ctx->sm_count);
     };
-    ftq_status result = enqueue();
-    ftq_status cleanup = free_scratch_async(ctx, tmp_raw, stream);
-    return result == FTQ_OK ? cleanup : result;
+    if (w->signs_in_ptr) {
+        float *packed = out + w->pr;
+        size_t in_blocks = size_t(w->pc / 128u);
+        FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre(
+            x, w->fmt.cols, packed, in_blocks, in_blocks, w->signs_in_ptr, stream));
+        FTQ_RETURN_IF_ERROR(run_gemv(packed, w->pc));
+    } else {
+        FTQ_RETURN_IF_ERROR(run_gemv(x, w->fmt.cols));
+    }
+    if (w->signs_out_ptr) {
+        size_t out_blocks = size_t(w->pr / 128u);
+        return launch_fwht_f32_to_f16_post(
+            out, y, w->fmt.rows, out_blocks, out_blocks, w->signs_out_ptr, stream);
+    }
+    return launch_convert_f32_to_f16_1d(out, w->fmt.rows, y, w->fmt.rows, stream);
 }
 
-ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                    uint32_t batch,
-                                    const uint16_t *d_x, ptrdiff_t x_row_stride_bytes,
-                                    uint16_t *d_y, ptrdiff_t y_row_stride_bytes,
-                                    uint32_t gemm_flags, void *cuda_stream) {
+ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
+                                uint32_t batch,
+                                const uint16_t *d_x, ptrdiff_t x_row_stride_bytes,
+                                uint16_t *d_y, ptrdiff_t y_row_stride_bytes,
+                                uint32_t prec_flags, cudaStream_t stream,
+                                CudaScratchArena *arena) {
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     if (w->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
     if ((x_row_stride_bytes & 1) != 0 || (y_row_stride_bytes & 1) != 0) return FTQ_ERROR_BAD_ALIGNMENT;
     const ptrdiff_t ld_x = (x_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.cols)
@@ -1483,7 +1452,7 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     if (batch == 0u) return FTQ_OK;
     if (batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
     if (!d_x || !d_y) return FTQ_ERROR_INVALID_ARG;
-    if (batch == 1u) return ftq_cuda_gemv_f16_device(ctx, w, d_x, d_y, cuda_stream);
+    if (batch == 1u) return cuda_gemv_f16_device(ctx, w, d_x, d_y, stream, prec_flags, arena);
 
     size_t span_x_elems = 0, span_y_elems = 0;
     if (!ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_x), &span_x_elems) ||
@@ -1498,13 +1467,15 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         return FTQ_ERROR_BAD_SHAPE;
     }
 
-    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     const bool overlap = ftq_internal::ranges_overlap(d_x, uint64_t(span_x_elems) * sizeof(uint16_t),
                                                       d_y, uint64_t(span_y_elems) * sizeof(uint16_t));
     const unsigned k_pad32 = (w->pc + 31u) & ~31u;
     if (k_pad32 < w->pc) return FTQ_ERROR_BAD_SHAPE;
-    const bool want_w8a8 = ((gemm_flags & FTQ_GEMM_ALLOW_W8A8) != 0u) &&
-                           ftq_cuda_tensor_is_w8a8_eligible(w) && (k_pad32 <= 1048576u);
+    const bool want_w8a8 = ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) &&
+                           tensor_is_w8a8_eligible(w) && (k_pad32 <= 1048576u);
+
+    CudaScratchArena local_arena(ctx, nullptr, stream);
+    CudaScratchArena *eff_arena = arena ? arena : &local_arena;
 
     if (want_w8a8) {
         size_t qx_aligned = 0, xsc_aligned = 0, packed_aligned = 0, out_aligned = 0, total_bytes = 0;
@@ -1520,50 +1491,46 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         }
 
         void *tmp_raw = nullptr;
-        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
+        FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_bytes, &tmp_raw));
         uint8_t *cursor = static_cast<uint8_t *>(tmp_raw);
         int8_t *q_x = reinterpret_cast<int8_t *>(cursor); cursor += qx_aligned;
         float *x_scales = reinterpret_cast<float *>(cursor); cursor += xsc_aligned;
         float *packed_f32 = packed_aligned ? reinterpret_cast<float *>(cursor) : nullptr; cursor += packed_aligned;
         float *out = out_aligned ? reinterpret_cast<float *>(cursor) : nullptr;
 
-        auto enqueue = [&]() -> ftq_status {
-            if (w->signs_in_ptr) {
-                size_t in_bpr = size_t(w->pc / 128u);
-                FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre_batch(
-                    d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, stream));
-                FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
-                    packed_f32, ptrdiff_t(w->pc), w->pc, k_pad32, batch, q_x, x_scales, stream));
-            } else {
-                FTQ_RETURN_IF_ERROR(launch_quantize_f16_to_i8_rows(
-                    d_x, ld_x, w->fmt.cols, k_pad32, batch, q_x, x_scales, stream));
-            }
+        if (w->signs_in_ptr) {
+            size_t in_bpr = size_t(w->pc / 128u);
+            FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre_batch(
+                d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, stream));
+            FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
+                packed_f32, ptrdiff_t(w->pc), w->pc, k_pad32, batch, q_x, x_scales, stream));
+        } else {
+            FTQ_RETURN_IF_ERROR(launch_quantize_f16_to_i8_rows(
+                d_x, ld_x, w->fmt.cols, k_pad32, batch, q_x, x_scales, stream));
+        }
 
-            if (!need_f32_out) {
-                return launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
-                                        d_y, ld_y, w->fmt.rows, stream);
-            }
-            FTQ_RETURN_IF_ERROR(launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
-                                                 out, ptrdiff_t(w->pr), w->pr, stream));
-            if (w->signs_out_ptr) {
-                size_t out_bpr = size_t(w->pr / 128u);
-                return launch_fwht_f32_to_f16_post_batch(
-                    out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
-            }
-            return launch_convert_2d_f32_to_f16(
-                out, w->pr, d_y, ld_y, batch, w->fmt.rows, stream);
-        };
-        ftq_status result = enqueue();
-        ftq_status cleanup = free_scratch_async(ctx, tmp_raw, stream);
-        return result == FTQ_OK ? cleanup : result;
+        if (!need_f32_out) {
+            return launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
+                                    d_y, ld_y, w->fmt.rows, stream);
+        }
+        FTQ_RETURN_IF_ERROR(launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
+                                             out, ptrdiff_t(w->pr), w->pr, stream));
+        if (w->signs_out_ptr) {
+            size_t out_bpr = size_t(w->pr / 128u);
+            return launch_fwht_f32_to_f16_post_batch(
+                out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
+        }
+        return launch_convert_2d_f32_to_f16(
+            out, w->pr, d_y, ld_y, batch, w->fmt.rows, stream);
     }
 
-    const bool allow_mma = (ctx->prop.major >= 8 && w->fp16_mma_safe);
+    const bool allow_mma = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) &&
+                           (ctx->prop.major >= 8 && w->fp16_mma_safe);
     if (!w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
         return launch_gemm_f16(w->view(), w->pr, batch, d_x, ld_x, w->fmt.cols, d_y, ld_y, w->fmt.rows, allow_mma, stream);
     }
 
-    const bool need_f32_out = w->signs_out_ptr || overlap;
+    const bool need_f32_out = (w->signs_out_ptr != nullptr) || overlap;
     size_t out_bytes = 0u, packed_bytes = 0u, scale_bytes = 0u, total_bytes = 0u;
     if ((need_f32_out && !mul_align256_size(size_t(batch), size_t(w->pr), sizeof(float), &out_bytes)) ||
         (w->signs_in_ptr &&
@@ -1575,56 +1542,52 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     }
 
     void *tmp_raw = nullptr;
-    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
+    FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_bytes, &tmp_raw));
     uint8_t *cur = static_cast<uint8_t *>(tmp_raw);
     float *out = need_f32_out ? reinterpret_cast<float *>(cur) : nullptr;
     cur += out_bytes;
     uint16_t *packed = packed_bytes ? reinterpret_cast<uint16_t *>(cur) : nullptr;
     cur += packed_bytes;
     float *scales = scale_bytes ? reinterpret_cast<float *>(cur) : nullptr;
-    auto enqueue = [&]() -> ftq_status {
-        const uint16_t *input = d_x;
-        ptrdiff_t in_ld = ld_x;
-        unsigned nx = w->fmt.cols;
-        if (packed) {
-            float *inv_scales = scales + batch;
-            const size_t in_bpr = size_t(w->pc / 128u);
-            FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f16(
-                d_x, ld_x, nx, batch, kFp16FwhtInputLimit, scales, inv_scales, stream));
-            FTQ_RETURN_IF_ERROR(launch_fwht_f16_pad_copy_pre_batch(
-                d_x, ld_x, nx, packed, batch, in_bpr, w->signs_in_ptr, inv_scales, stream));
-            input = packed;
-            in_ld = ptrdiff_t(w->pc);
-            nx = w->pc;
-        }
-        if (!need_f32_out) {
-            return launch_gemm_f16(w->view(), w->pr, batch, input, in_ld, nx,
-                                   d_y, ld_y, w->fmt.rows, allow_mma, stream, scales);
-        }
-        FTQ_RETURN_IF_ERROR(launch_gemm_f16(w->view(), w->pr, batch, input, in_ld, nx,
-                                            out, ptrdiff_t(w->pr), w->pr, allow_mma, stream, scales));
-        if (w->signs_out_ptr) {
-            const size_t out_bpr = size_t(w->pr / 128u);
-            return launch_fwht_f32_to_f16_post_batch(
-                out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
-        }
-        return launch_convert_2d_f32_to_f16(
-            out, w->pr, d_y, ld_y, batch, w->fmt.rows, stream);
-    };
-    ftq_status result = enqueue();
-    ftq_status cleanup = free_scratch_async(ctx, tmp_raw, stream);
-    return result == FTQ_OK ? cleanup : result;
+    const uint16_t *input = d_x;
+    ptrdiff_t in_ld = ld_x;
+    unsigned nx = w->fmt.cols;
+    if (packed) {
+        float *inv_scales = scales + batch;
+        const size_t in_bpr = size_t(w->pc / 128u);
+        FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f16(
+            d_x, ld_x, nx, batch, kFp16FwhtInputLimit, scales, inv_scales, stream));
+        FTQ_RETURN_IF_ERROR(launch_fwht_f16_pad_copy_pre_batch(
+            d_x, ld_x, nx, packed, batch, in_bpr, w->signs_in_ptr, inv_scales, stream));
+        input = packed;
+        in_ld = ptrdiff_t(w->pc);
+        nx = w->pc;
+    }
+    if (!need_f32_out) {
+        return launch_gemm_f16(w->view(), w->pr, batch, input, in_ld, nx,
+                               d_y, ld_y, w->fmt.rows, allow_mma, stream, scales);
+    }
+    FTQ_RETURN_IF_ERROR(launch_gemm_f16(w->view(), w->pr, batch, input, in_ld, nx,
+                                        out, ptrdiff_t(w->pr), w->pr, allow_mma, stream, scales));
+    if (w->signs_out_ptr) {
+        const size_t out_bpr = size_t(w->pr / 128u);
+        return launch_fwht_f32_to_f16_post_batch(
+            out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
+    }
+    return launch_convert_2d_f32_to_f16(
+        out, w->pr, d_y, ld_y, batch, w->fmt.rows, stream);
 }
 
-ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                    uint32_t batch,
-                                    const float *d_x, ptrdiff_t x_row_stride_bytes,
-                                    float *d_y, ptrdiff_t y_row_stride_bytes,
-                                    uint32_t gemm_flags, void *cuda_stream) {
+ftq_status cuda_gemm_f32_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
+                                uint32_t batch,
+                                const float *d_x, ptrdiff_t x_row_stride_bytes,
+                                float *d_y, ptrdiff_t y_row_stride_bytes,
+                                uint32_t prec_flags, cudaStream_t stream,
+                                CudaScratchArena *arena) {
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     if (w->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
     if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_ERROR_BAD_ALIGNMENT;
     const ptrdiff_t ld_x = (x_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.cols)
@@ -1649,12 +1612,14 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         return FTQ_ERROR_BAD_SHAPE;
     }
 
-    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     const bool overlap = ftq_internal::ranges_overlap(d_x, uint64_t(span_x_elems) * sizeof(float),
                                                       d_y, uint64_t(span_y_elems) * sizeof(float));
 
+    CudaScratchArena local_arena(ctx, nullptr, stream);
+    CudaScratchArena *eff_arena = arena ? arena : &local_arena;
+
     if (batch == 1u) {
-        const bool fast_b1 = ((gemm_flags & FTQ_GEMM_ALLOW_FP16) != 0u) && w->fp16_mma_safe;
+        const bool fast_b1 = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && w->fp16_mma_safe;
         if (!w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
             return fast_b1
                 ? launch_gemv_h2(w->view(), w->pr, d_x, w->fmt.cols, d_y, w->fmt.rows, stream, ctx->sm_count, ctx)
@@ -1667,46 +1632,41 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         size_t total_bytes = 0u;
         if (!ftq_internal::safe_add_size(out_aligned, packed_aligned, &total_bytes)) return FTQ_ERROR_BAD_SHAPE;
         void *tmp_raw = nullptr;
-        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
+        FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_bytes, &tmp_raw));
         float *out = out_aligned ? static_cast<float *>(tmp_raw) : nullptr;
         float *packed = packed_aligned ? reinterpret_cast<float *>(static_cast<uint8_t *>(tmp_raw) + out_aligned) : nullptr;
-        auto enqueue_b1 = [&]() -> ftq_status {
-            const float *in_p = d_x;
-            unsigned nx = w->fmt.cols;
-            if (w->signs_in_ptr) {
-                size_t in_bpr = size_t(w->pc / 128u);
-                FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f32(
-                    d_x, ld_x, w->fmt.cols, packed, 1u, in_bpr, w->signs_in_ptr, nullptr, stream));
-                in_p = packed;
-                nx = w->pc;
-            }
-            FTQ_RETURN_IF_ERROR(fast_b1
-                ? launch_gemv_h2(w->view(), w->pr, in_p, nx,
-                                 need_out ? out : d_y,
-                                 need_out ? w->pr : w->fmt.rows, stream, ctx->sm_count, ctx)
-                : launch_gemv(w->view(), w->pr, in_p, nx,
-                              need_out ? out : d_y,
-                              need_out ? w->pr : w->fmt.rows, stream, ctx->sm_count));
-            if (w->signs_out_ptr) {
-                size_t out_bpr = size_t(w->pr / 128u);
-                return launch_fwht_f32_to_f32_post_batch(
-                    out, d_y, ld_y, w->fmt.rows, 1u, out_bpr, w->signs_out_ptr, stream);
-            } else if (overlap) {
-                return launch_copy_2d_f32(
-                    out, ptrdiff_t(w->pr), d_y, ld_y, 1u, w->fmt.rows, stream);
-            }
-            return FTQ_OK;
-        };
-        ftq_status res = enqueue_b1();
-        ftq_status cl = free_scratch_async(ctx, tmp_raw, stream);
-        return res == FTQ_OK ? cl : res;
+        const float *in_p = d_x;
+        unsigned nx = w->fmt.cols;
+        if (w->signs_in_ptr) {
+            size_t in_bpr = size_t(w->pc / 128u);
+            FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f32(
+                d_x, ld_x, w->fmt.cols, packed, 1u, in_bpr, w->signs_in_ptr, nullptr, stream));
+            in_p = packed;
+            nx = w->pc;
+        }
+        FTQ_RETURN_IF_ERROR(fast_b1
+            ? launch_gemv_h2(w->view(), w->pr, in_p, nx,
+                             need_out ? out : d_y,
+                             need_out ? w->pr : w->fmt.rows, stream, ctx->sm_count, ctx)
+            : launch_gemv(w->view(), w->pr, in_p, nx,
+                          need_out ? out : d_y,
+                          need_out ? w->pr : w->fmt.rows, stream, ctx->sm_count));
+        if (w->signs_out_ptr) {
+            size_t out_bpr = size_t(w->pr / 128u);
+            return launch_fwht_f32_to_f32_post_batch(
+                out, d_y, ld_y, w->fmt.rows, 1u, out_bpr, w->signs_out_ptr, stream);
+        } else if (overlap) {
+            return launch_copy_2d_f32(
+                out, ptrdiff_t(w->pr), d_y, ld_y, 1u, w->fmt.rows, stream);
+        }
+        return FTQ_OK;
     }
 
     const unsigned k_pad32 = (w->pc + 31u) & ~31u;
     if (k_pad32 < w->pc) return FTQ_ERROR_BAD_SHAPE;
-    const bool want_w8a8 = ((gemm_flags & FTQ_GEMM_ALLOW_W8A8) != 0u) &&
-                           ftq_cuda_tensor_is_w8a8_eligible(w) && (k_pad32 <= 1048576u);
-    const bool allow_f16_mma = (!want_w8a8) && ((gemm_flags & FTQ_GEMM_ALLOW_FP16) != 0u) &&
+    const bool want_w8a8 = ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) &&
+                           tensor_is_w8a8_eligible(w) && (k_pad32 <= 1048576u);
+    const bool allow_f16_mma = (!want_w8a8) && ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) &&
                                (ctx->prop.major >= 8) && w->fp16_mma_safe;
     const bool need_f32_out = (w->signs_out_ptr != nullptr) || overlap;
 
@@ -1723,42 +1683,37 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         }
 
         void *tmp_raw = nullptr;
-        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
+        FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_bytes, &tmp_raw));
         uint8_t *cursor = static_cast<uint8_t *>(tmp_raw);
         int8_t *q_x = reinterpret_cast<int8_t *>(cursor); cursor += qx_aligned;
         float *x_scales = reinterpret_cast<float *>(cursor); cursor += xsc_aligned;
         float *packed_f32 = packed_aligned ? reinterpret_cast<float *>(cursor) : nullptr; cursor += packed_aligned;
         float *out = out_aligned ? reinterpret_cast<float *>(cursor) : nullptr;
 
-        auto enqueue = [&]() -> ftq_status {
-            if (w->signs_in_ptr) {
-                size_t in_bpr = size_t(w->pc / 128u);
-                FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f32(
-                    d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, nullptr, stream));
-                FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
-                    packed_f32, ptrdiff_t(w->pc), w->pc, k_pad32, batch, q_x, x_scales, stream));
-            } else {
-                FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
-                    d_x, ld_x, w->fmt.cols, k_pad32, batch, q_x, x_scales, stream));
-            }
+        if (w->signs_in_ptr) {
+            size_t in_bpr = size_t(w->pc / 128u);
+            FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f32(
+                d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, nullptr, stream));
+            FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
+                packed_f32, ptrdiff_t(w->pc), w->pc, k_pad32, batch, q_x, x_scales, stream));
+        } else {
+            FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
+                d_x, ld_x, w->fmt.cols, k_pad32, batch, q_x, x_scales, stream));
+        }
 
-            if (!need_f32_out) {
-                return launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
-                                        d_y, ld_y, w->fmt.rows, stream);
-            }
-            FTQ_RETURN_IF_ERROR(launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
-                                                 out, ptrdiff_t(w->pr), w->pr, stream));
-            if (w->signs_out_ptr) {
-                size_t out_bpr = size_t(w->pr / 128u);
-                return launch_fwht_f32_to_f32_post_batch(
-                    out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
-            }
-            return launch_copy_2d_f32(
-                out, ptrdiff_t(w->pr), d_y, ld_y, batch, w->fmt.rows, stream);
-        };
-        ftq_status result = enqueue();
-        ftq_status cleanup = free_scratch_async(ctx, tmp_raw, stream);
-        return result == FTQ_OK ? cleanup : result;
+        if (!need_f32_out) {
+            return launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
+                                    d_y, ld_y, w->fmt.rows, stream);
+        }
+        FTQ_RETURN_IF_ERROR(launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
+                                             out, ptrdiff_t(w->pr), w->pr, stream));
+        if (w->signs_out_ptr) {
+            size_t out_bpr = size_t(w->pr / 128u);
+            return launch_fwht_f32_to_f32_post_batch(
+                out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
+        }
+        return launch_copy_2d_f32(
+            out, ptrdiff_t(w->pr), d_y, ld_y, batch, w->fmt.rows, stream);
     }
 
     if (allow_f16_mma) {
@@ -1775,47 +1730,42 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         const size_t f16_inv_aligned = f16_sc_aligned;
 
         void *tmp_raw = nullptr;
-        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
+        FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_bytes, &tmp_raw));
         uint8_t *cur16 = static_cast<uint8_t *>(tmp_raw);
         uint16_t *x16 = reinterpret_cast<uint16_t *>(cur16); cur16 += x16_aligned;
         float *f16_scales = reinterpret_cast<float *>(cur16); cur16 += f16_sc_aligned;
         float *f16_inv_scales = reinterpret_cast<float *>(cur16); cur16 += f16_inv_aligned;
         float *out = out_aligned ? reinterpret_cast<float *>(cur16) : nullptr;
 
-        auto enqueue_f16 = [&]() -> ftq_status {
-            const unsigned accum_k = std::min(256u, w->pc);
-            constexpr double x_f16_cap = 8.0;
-            /* Keep ~500 below 65504.0 for FP16 LUT/fine-delta rounding and mma ULP drift before FP32 widening. */
-            const bool f16_acc_safe = (w->signs_in_ptr == nullptr) && w->fp16_mma_safe &&
-                                      (double(accum_k) * double(w->max_abs_w) * x_f16_cap <= 65000.0);
-            if (w->signs_in_ptr) {
-                FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f32(
-                    d_x, ld_x, w->fmt.cols, batch, kFp16FwhtInputLimit, f16_scales, f16_inv_scales, stream));
-                size_t in_bpr = size_t(w->pc / 128u);
-                FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f16(
-                    d_x, ld_x, w->fmt.cols, x16, batch, in_bpr, w->signs_in_ptr, f16_inv_scales, stream));
-            } else {
-                FTQ_RETURN_IF_ERROR(launch_prep_f32_to_f16_rows(
-                    d_x, ld_x, in_cols, batch, 8.0f, x16, f16_scales, stream));
-            }
+        const unsigned accum_k = std::min(256u, w->pc);
+        constexpr double x_f16_cap = 8.0;
+        /* Keep ~500 below 65504.0 for FP16 LUT/fine-delta rounding and mma ULP drift before FP32 widening. */
+        const bool f16_acc_safe = (w->signs_in_ptr == nullptr) && w->fp16_mma_safe &&
+                                  (double(accum_k) * double(w->max_abs_w) * x_f16_cap <= 65000.0);
+        if (w->signs_in_ptr) {
+            FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f32(
+                d_x, ld_x, w->fmt.cols, batch, kFp16FwhtInputLimit, f16_scales, f16_inv_scales, stream));
+            size_t in_bpr = size_t(w->pc / 128u);
+            FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f16(
+                d_x, ld_x, w->fmt.cols, x16, batch, in_bpr, w->signs_in_ptr, f16_inv_scales, stream));
+        } else {
+            FTQ_RETURN_IF_ERROR(launch_prep_f32_to_f16_rows(
+                d_x, ld_x, in_cols, batch, 8.0f, x16, f16_scales, stream));
+        }
 
-            if (!need_f32_out) {
-                return launch_gemm_f16(w->view(), w->pr, batch, x16, ptrdiff_t(in_cols), in_cols,
-                                       d_y, ld_y, w->fmt.rows, true, stream, f16_scales, 1u, false, f16_acc_safe);
-            }
-            FTQ_RETURN_IF_ERROR(launch_gemm_f16(w->view(), w->pr, batch, x16, ptrdiff_t(in_cols), in_cols,
-                                                out, ptrdiff_t(w->pr), w->pr, true, stream, f16_scales, 1u, false, f16_acc_safe));
-            if (w->signs_out_ptr) {
-                size_t out_bpr = size_t(w->pr / 128u);
-                return launch_fwht_f32_to_f32_post_batch(
-                    out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
-            }
-            return launch_copy_2d_f32(
-                out, ptrdiff_t(w->pr), d_y, ld_y, batch, w->fmt.rows, stream);
-        };
-        ftq_status result = enqueue_f16();
-        ftq_status cleanup = free_scratch_async(ctx, tmp_raw, stream);
-        return result == FTQ_OK ? cleanup : result;
+        if (!need_f32_out) {
+            return launch_gemm_f16(w->view(), w->pr, batch, x16, ptrdiff_t(in_cols), in_cols,
+                                   d_y, ld_y, w->fmt.rows, true, stream, f16_scales, 1u, false, f16_acc_safe);
+        }
+        FTQ_RETURN_IF_ERROR(launch_gemm_f16(w->view(), w->pr, batch, x16, ptrdiff_t(in_cols), in_cols,
+                                            out, ptrdiff_t(w->pr), w->pr, true, stream, f16_scales, 1u, false, f16_acc_safe));
+        if (w->signs_out_ptr) {
+            size_t out_bpr = size_t(w->pr / 128u);
+            return launch_fwht_f32_to_f32_post_batch(
+                out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
+        }
+        return launch_copy_2d_f32(
+            out, ptrdiff_t(w->pr), d_y, ld_y, batch, w->fmt.rows, stream);
     }
 
     /* Strict pure-F32 path (flags == 0 or fallback when ALLOW_FP16 is unset) */
@@ -1834,40 +1784,35 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         return FTQ_ERROR_BAD_SHAPE;
     }
     void *tmp_raw = nullptr;
-    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
+    FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_bytes, &tmp_raw));
     float *packed_f32 = packed_aligned ? static_cast<float *>(tmp_raw) : nullptr;
     float *out = out_aligned ? reinterpret_cast<float *>(static_cast<uint8_t *>(tmp_raw) + packed_aligned) : nullptr;
 
-    auto enqueue_simt = [&]() -> ftq_status {
-        const float *in_p = d_x;
-        ptrdiff_t in_ld = ld_x;
-        unsigned nx = w->fmt.cols;
-        if (w->signs_in_ptr) {
-            size_t in_bpr = size_t(w->pc / 128u);
-            FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f32(
-                d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, nullptr, stream));
-            in_p = packed_f32;
-            in_ld = ptrdiff_t(w->pc);
-            nx = w->pc;
-        }
-        FTQ_RETURN_IF_ERROR(launch_gemm_f32_simt_strided(
-            w->view(), w->pr, batch, in_p, in_ld, nx, 0,
-            need_f32_out ? out : d_y,
-            need_f32_out ? ptrdiff_t(w->pr) : ld_y,
-            ny_out, nullptr, 1u, false, false, stream));
-        if (w->signs_out_ptr) {
-            size_t out_bpr = size_t(w->pr / 128u);
-            return launch_fwht_f32_to_f32_post_batch(
-                out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
-        } else if (overlap) {
-            return launch_copy_2d_f32(
-                out, ptrdiff_t(w->pr), d_y, ld_y, batch, w->fmt.rows, stream);
-        }
-        return FTQ_OK;
-    };
-    ftq_status result = enqueue_simt();
-    ftq_status cleanup = free_scratch_async(ctx, tmp_raw, stream);
-    return result == FTQ_OK ? cleanup : result;
+    const float *in_p = d_x;
+    ptrdiff_t in_ld = ld_x;
+    unsigned nx = w->fmt.cols;
+    if (w->signs_in_ptr) {
+        size_t in_bpr = size_t(w->pc / 128u);
+        FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f32(
+            d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, nullptr, stream));
+        in_p = packed_f32;
+        in_ld = ptrdiff_t(w->pc);
+        nx = w->pc;
+    }
+    FTQ_RETURN_IF_ERROR(launch_gemm_f32_simt_strided(
+        w->view(), w->pr, batch, in_p, in_ld, nx, 0,
+        need_f32_out ? out : d_y,
+        need_f32_out ? ptrdiff_t(w->pr) : ld_y,
+        ny_out, nullptr, 1u, false, false, stream));
+    if (w->signs_out_ptr) {
+        size_t out_bpr = size_t(w->pr / 128u);
+        return launch_fwht_f32_to_f32_post_batch(
+            out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
+    } else if (overlap) {
+        return launch_copy_2d_f32(
+            out, ptrdiff_t(w->pr), d_y, ld_y, batch, w->fmt.rows, stream);
+    }
+    return FTQ_OK;
 }
 
-} // extern "C"
+} // namespace ftq_cuda_internal

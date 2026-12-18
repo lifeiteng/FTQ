@@ -163,17 +163,23 @@ int run_cpu_row_tile_bench(const ftq_bench::BenchConfig &cfg) {
         ids_per_batch.push_back(ftq_bench::make_row_ids(cfg.vocab, b, 0xCAFE0000ULL + b));
     }
 
-    ftq_pool *pool = nullptr;
-    ftq_exec exec_mt{};
+    ftq_ctx *ctx_1 = nullptr;
+    ftq_status pst = ftq_ctx_create_cpu(nullptr, &ctx_1);
+    if (pst != FTQ_OK || !ctx_1) {
+        std::fprintf(stderr, "ftq_ctx_create_cpu(1) failed: %s\n", ftq_strerror(pst));
+        return 1;
+    }
+    ftq_ctx *ctx_mt = nullptr;
     if (cfg.threads > 1u) {
-        const ftq_status pst = ftq_pool_create(cfg.threads, &pool);
-        if (pst != FTQ_OK) {
-            std::fprintf(stderr, "ftq_pool_create failed: %s\n", ftq_strerror(pst));
+        ftq_cpu_cfg ccfg{};
+        ftq_cpu_cfg_init(&ccfg);
+        ccfg.n_threads = cfg.threads;
+        pst = ftq_ctx_create_cpu(&ccfg, &ctx_mt);
+        if (pst != FTQ_OK || !ctx_mt) {
+            std::fprintf(stderr, "ftq_ctx_create_cpu(%u) failed: %s\n", cfg.threads, ftq_strerror(pst));
+            ftq_ctx_destroy(ctx_1);
             return 1;
         }
-        exec_mt.pfor = ftq_pool_parallel_for;
-        exec_mt.pfor_ctx = pool;
-        exec_mt.n_workers = cfg.threads;
     }
 
     std::printf("\n================================================================================\n");
@@ -195,28 +201,53 @@ int run_cpu_row_tile_bench(const ftq_bench::BenchConfig &cfg) {
             (cfg.threads > 1u) ? std::vector<uint32_t>{1u, cfg.threads} : std::vector<uint32_t>{1u};
 
         for (uint32_t nt : thread_configs) {
-            const ftq_exec *exec_ptr = (nt > 1u) ? &exec_mt : nullptr;
+            ftq_ctx *ctx_cur = (nt > 1u && ctx_mt) ? ctx_mt : ctx_1;
+            ftq_weight_bind_desc bd16{}, bdrt{};
+            ftq_weight_bind_desc_init(&bd16);
+            ftq_weight_bind_desc_init(&bdrt);
+            bd16.flags = FTQ_BIND_FROM_HOST_TENSOR;
+            bd16.host_tensor = &t16.view;
+            bdrt.flags = FTQ_BIND_FROM_HOST_TENSOR;
+            bdrt.host_tensor = &trt.view;
+            ftq_weight *w16 = nullptr, *wrt = nullptr;
+            if (ftq_weight_bind(ctx_cur, &bd16, &w16) != FTQ_OK ||
+                ftq_weight_bind(ctx_cur, &bdrt, &wrt) != FTQ_OK) {
+                std::fprintf(stderr, "CPU ftq_weight_bind failed\n");
+                if (w16) ftq_weight_destroy(w16);
+                if (wrt) ftq_weight_destroy(wrt);
+                if (ctx_mt) ftq_ctx_destroy(ctx_mt);
+                ftq_ctx_destroy(ctx_1);
+                return 1;
+            }
+
             std::printf("  [threads=%u]\n", nt);
             std::printf("  %7s | %10s | %10s | %10s | %9s | %9s | %10s\n",
                         "n_rows", "FP16(us)", "16x16(us)", "RowT(us)", "vs 16x16", "vs FP16", "RT GB/s");
             for (size_t bi = 0; bi < cfg.batches.size(); ++bi) {
                 const uint32_t n_rows = cfg.batches[bi];
                 const int32_t *ids = ids_per_batch[bi].data();
+                ftq_get_rows_op op{};
+                ftq_get_rows_op_init(&op);
+                op.n_rows = n_rows;
+                op.dst_dtype = FTQ_DTYPE_F32;
+                op.row_ids = ftq_buf_ptr(ids, uint64_t(n_rows) * sizeof(int32_t));
+                op.dst = ftq_buf_ptr(dst.data(), uint64_t(dst.size()) * sizeof(float));
+
                 const auto s_fp16 = bench_cpu_op(flush_buf, cfg.warmup, cfg.iters, [&] {
                     gather_fp16_rows_cpu(fp16_table.data(), cfg.dim, ids, n_rows, dst.data(), nt);
                     g_cpu_sink ^= uint64_t(dst[0] * 100.0f);
                 });
                 const auto s_16 = bench_cpu_op(flush_buf, cfg.warmup, cfg.iters, [&] {
-                    const ftq_status st = ftq_get_rows_f32(&t16.view, ids, n_rows, dst.data(), 0, exec_ptr);
+                    const ftq_status st = ftq_get_rows(ctx_cur, nullptr, w16, &op);
                     if (st != FTQ_OK) {
-                        std::fprintf(stderr, "CPU 16x16 get_rows_f32 failed: %s\n", ftq_strerror(st));
+                        std::fprintf(stderr, "CPU 16x16 ftq_get_rows failed: %s\n", ftq_strerror(st));
                         std::exit(2);
                     }
                 });
                 const auto s_rt = bench_cpu_op(flush_buf, cfg.warmup, cfg.iters, [&] {
-                    const ftq_status st = ftq_get_rows_f32(&trt.view, ids, n_rows, dst.data(), 0, exec_ptr);
+                    const ftq_status st = ftq_get_rows(ctx_cur, nullptr, wrt, &op);
                     if (st != FTQ_OK) {
-                        std::fprintf(stderr, "CPU row-tile get_rows_f32 failed: %s\n", ftq_strerror(st));
+                        std::fprintf(stderr, "CPU row-tile ftq_get_rows failed: %s\n", ftq_strerror(st));
                         std::exit(2);
                     }
                 });
@@ -227,10 +258,13 @@ int run_cpu_row_tile_bench(const ftq_bench::BenchConfig &cfg) {
                             s_fp16.min_us / std::max(1e-6, s_rt.min_us),
                             ftq_bench::effective_gbps(row_bytes, s_rt.min_us));
             }
+            ftq_weight_destroy(wrt);
+            ftq_weight_destroy(w16);
         }
     }
 
-    if (pool) ftq_pool_destroy(pool);
+    if (ctx_mt) ftq_ctx_destroy(ctx_mt);
+    ftq_ctx_destroy(ctx_1);
     return 0;
 }
 

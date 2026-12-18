@@ -144,8 +144,8 @@ class BindingSafetyTests(unittest.TestCase):
         x = np.ones(17, dtype=np.float32)
         for name, invoke in (
             ("ftq_encode_f32", lambda pool: ftq.encode(self.w, pool=pool)),
-            ("ftq_decode_f32", lambda pool: self.tensor.decode(pool=pool)),
-            ("ftq_gemv_f32", lambda pool: self.tensor.gemv(x, pool=pool)),
+            ("ftq_decode", lambda pool: self.tensor.decode(pool=pool)),
+            ("ftq_cpu_linear_view", lambda pool: self.tensor.gemv(x, pool=pool)),
         ):
             pool = ftq.ThreadPool(2)
             entered, resume = threading.Event(), threading.Event()
@@ -735,6 +735,82 @@ class BindingSafetyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sw_mut.write(Path(td) / "mut_fail.safetensors")
             gc.collect()
+
+    def test_v2_abi_struct_sizes_and_context_inspect(self):
+        import ctypes
+
+        self.assertEqual(ftq.FTQ_ABI_VERSION, 2)
+        self.assertEqual(ctypes.sizeof(ftq.FtqBuf), 24)
+        self.assertEqual(ctypes.sizeof(ftq.FtqCmd), 72)
+        self.assertEqual(ctypes.sizeof(ftq._FtqReaderC), 40)
+        self.assertEqual(ctypes.sizeof(ftq.FtqActI8Desc), 32)
+        self.assertEqual(ctypes.sizeof(ftq.FtqActBlockI8Desc), 24)
+        self.assertEqual(ctypes.sizeof(ftq.FtqFormat), 32)
+        self.assertEqual(ctypes.sizeof(ftq.FtqRowMeta), 16)
+        self.assertEqual(ctypes.sizeof(ftq.FtqMoeClassDesc), 32)
+        self.assertEqual(ctypes.sizeof(ftq.FtqPartShape), 8)
+
+        rng = np.random.default_rng(777)
+        W = rng.standard_normal((32, 128), dtype=np.float32)
+        t0 = ftq.encode(W, bpw=2.0, hadamard=True, quality=ftq.FTQ_QUALITY_FAST)
+        t1 = ftq.encode(W, bpw=3.0, hadamard=True, quality=ftq.FTQ_QUALITY_FAST)
+        b0 = t0.to_bytes()
+        b1 = t1.to_bytes()
+        span_buf = b0 + b1
+
+        lay, hdr = ftq.inspect_blob(b0, verify_crc=True)
+        self.assertEqual(int(lay.blob_bytes), len(b0))
+        self.assertEqual(hdr, b0[:64])
+
+        sinfo, offsets, hdrs = ftq.inspect_span(
+            span_buf, 2, expected_rows=32, expected_cols=128,
+            inspect_flags=ftq.FTQ_INSPECT_VERIFY_CRC, return_headers=True,
+        )
+        self.assertEqual(int(sinfo.n_matrices), 2)
+        self.assertEqual(int(sinfo.total_bytes), len(span_buf))
+        self.assertEqual(int(sinfo.is_uniform_stride), 0)
+        self.assertEqual(int(sinfo.is_uniform_class), 0)
+        self.assertEqual(offsets.tolist(), [0, len(b0), len(span_buf)])
+        self.assertEqual(hdrs.shape, (2, 64))
+
+        binfo, bhdrs = ftq.inspect_bundle(span_buf, [(32, 128), (32, 128)], return_headers=True)
+        self.assertEqual(int(binfo.n_parts), 2)
+        self.assertEqual(int(binfo.total_bytes), len(span_buf))
+        self.assertEqual(bhdrs.shape, (2, 64))
+
+        with ftq.Context(n_threads=2) as ctx:
+            ci = ctx.info()
+            self.assertEqual(int(ci.abi_version), ftq.FTQ_ABI_VERSION)
+            self.assertEqual(int(ci.backend), ftq.FTQ_BACKEND_CPU)
+            ctx.warmup()
+            with ctx.bind_blob(b0, verify_crc=True) as w:
+                wi = w.info()
+                self.assertEqual((int(wi.fmt.rows), int(wi.fmt.cols)), (32, 128))
+                req = ctx.op_check_linear(w, 4)
+                self.assertEqual(int(req.supported), 1)
+                self.assertEqual(int(req.reject_reason), ftq.FTQ_OK)
+                x_batch = rng.standard_normal((4, 128), dtype=np.float32)
+                y_batch = ctx.linear(w, x_batch)
+                w_dec = ctx.decode(w)
+                np.testing.assert_allclose(y_batch, x_batch @ w_dec.T, rtol=1e-4, atol=1e-4)
+
+                # FTQ_EPI_EXT_UP + FTQ_GLU_SITU smoke check
+                ext_up = rng.standard_normal((4, 32), dtype=np.float32)
+                epi = ftq.FtqEpilogue(
+                    struct_size=ctypes.sizeof(ftq.FtqEpilogue),
+                    glu_op=ftq.FTQ_GLU_SITU,
+                    flags=ftq.FTQ_EPI_EXT_UP | ftq.FTQ_EPI_CUSTOM_ALPHA | ftq.FTQ_EPI_CUSTOM_LIMIT,
+                    bias_kind=ftq.FTQ_BIAS_NONE,
+                    gate_bias_kind=ftq.FTQ_BIAS_NONE,
+                    bias_dtype=ftq.FTQ_DTYPE_F32,
+                    glu_alpha=1.0,
+                    glu_limit=5.0,
+                    external_up=ftq.FtqBuf.from_array(ext_up),
+                    external_up_row_stride_bytes=ext_up.strides[0],
+                )
+                y_situ = ctx.linear(w, x_batch, epilogue=epi)
+                self.assertEqual(y_situ.shape, (4, 32))
+                self.assertTrue(np.isfinite(y_situ).all())
 
 
 if __name__ == "__main__":

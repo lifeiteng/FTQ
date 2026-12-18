@@ -879,27 +879,21 @@ void launch_moe_fwht_post_pairs_f32(
         d_y_rot, tbl->pr_max, d_y, y_slot_s, y_tok_s, tbl->rows, skip_missing);
 }
 
-} // namespace ftq_cuda_internal
-
-extern "C" {
-
-ftq_status ftq_cuda_moe_table_from_device_blobs(
-    ftq_cuda_ctx *ctx, uint32_t n_slots, const uint8_t *host_headers64,
-    const uint8_t *d_blobs_base, uint64_t blob_stride_bytes,
-    ftq_cuda_moe_table **out_table) {
+static ftq_status build_moe_table_part(
+    ::ftq_cuda_ctx *ctx, uint32_t n_slots, const uint8_t *host_headers64,
+    const uint8_t *d_blobs_base, size_t max_base_bytes, uint64_t blob_stride_bytes,
+    const ftq_moe_class_desc *exp_cls, std::unique_ptr<::ftq_cuda_moe_table> *out_table) {
     if (!out_table) return FTQ_ERROR_INVALID_ARG;
     *out_table = nullptr;
-    if (!ctx || n_slots == 0u || !host_headers64 || !d_blobs_base) return FTQ_ERROR_INVALID_ARG;
+    if (!ctx || n_slots == 0u || !d_blobs_base) return FTQ_ERROR_INVALID_ARG;
     if ((reinterpret_cast<uintptr_t>(d_blobs_base) & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
     if (blob_stride_bytes != 0ull) {
-        if (blob_stride_bytes < 64ull) return FTQ_ERROR_INVALID_ARG;
+        if (blob_stride_bytes < uint64_t(FTQ1_WIRE_HEADER_SIZE)) return FTQ_ERROR_INVALID_ARG;
         if ((blob_stride_bytes & 7ull) != 0ull) return FTQ_ERROR_BAD_ALIGNMENT;
     }
 
-    DeviceGuard guard;
-    FTQ_RETURN_IF_ERROR(guard.enter(ctx->device));
     try {
-        std::unique_ptr<ftq_cuda_moe_table> tbl(new(std::nothrow) ftq_cuda_moe_table{});
+        std::unique_ptr<::ftq_cuda_moe_table> tbl(new(std::nothrow) ::ftq_cuda_moe_table{});
         if (!tbl) return FTQ_ERROR_OUT_OF_MEMORY;
         tbl->owner_ctx = ctx;
         tbl->device = ctx->device;
@@ -925,24 +919,57 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
         bool all_sout_present = (n_slots > 0u);
         uint64_t shared_sin_bytes = 0ull;
         uint64_t shared_sout_bytes = 0ull;
+        uint8_t hdr_tmp[FTQ1_WIRE_HEADER_SIZE]{};
 
         for (uint32_t e = 0u; e < n_slots; ++e) {
-            ftq_blob_layout lay{};
-            FTQ_RETURN_IF_ERROR(ftq_internal::parse_blob_header_bounded(
-                host_headers64 + size_t(e) * 64u, blob_stride_bytes, &lay));
-            if ((lay.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
             uint64_t blob_off_u64 = 0ull;
             if (blob_stride_bytes > 0ull) {
                 if (uint64_t(e) > UINT64_MAX / blob_stride_bytes) return FTQ_ERROR_BAD_SHAPE;
                 blob_off_u64 = uint64_t(e) * blob_stride_bytes;
             } else {
                 blob_off_u64 = running_off_u64;
+            }
+            if (blob_off_u64 > SIZE_MAX) return FTQ_ERROR_BAD_SHAPE;
+            if (max_base_bytes != size_t(-1) &&
+                (blob_off_u64 > max_base_bytes || (max_base_bytes - blob_off_u64) < FTQ1_WIRE_HEADER_SIZE)) {
+                return FTQ_ERROR_INVALID_ARG;
+            }
+            const uint8_t *d_blob = d_blobs_base + size_t(blob_off_u64);
+            if ((reinterpret_cast<uintptr_t>(d_blob) & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+
+            const uint8_t *hdr_ptr = nullptr;
+            if (host_headers64 != nullptr) {
+                hdr_ptr = host_headers64 + size_t(e) * FTQ1_WIRE_HEADER_SIZE;
+            } else {
+                FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(hdr_tmp, d_blob, FTQ1_WIRE_HEADER_SIZE, cudaMemcpyDeviceToHost));
+                hdr_ptr = hdr_tmp;
+            }
+
+            ftq_blob_layout lay{};
+            const uint64_t avail_bytes = (max_base_bytes == size_t(-1))
+                ? UINT64_MAX
+                : uint64_t(max_base_bytes - blob_off_u64);
+            const uint64_t hdr_bound = (blob_stride_bytes > 0ull)
+                ? std::min(blob_stride_bytes, avail_bytes)
+                : avail_bytes;
+            FTQ_RETURN_IF_ERROR(ftq_internal::parse_blob_header_bounded(
+                hdr_ptr, hdr_bound, &lay));
+            if ((lay.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
+            if (max_base_bytes != size_t(-1) && lay.blob_bytes > (max_base_bytes - blob_off_u64)) {
+                return FTQ_ERROR_INVALID_ARG;
+            }
+            if (blob_stride_bytes == 0ull) {
                 if (lay.blob_bytes > UINT64_MAX - running_off_u64) return FTQ_ERROR_BAD_SHAPE;
                 running_off_u64 += lay.blob_bytes;
             }
-            if (blob_off_u64 > size_t(-1)) return FTQ_ERROR_BAD_SHAPE;
-            const uint8_t *d_blob = d_blobs_base + size_t(blob_off_u64);
-            if ((reinterpret_cast<uintptr_t>(d_blob) & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+            if (exp_cls != nullptr) {
+                if (lay.fmt.rows != exp_cls->rows || lay.fmt.cols != exp_cls->cols ||
+                    lay.fmt.flags != exp_cls->flags || lay.fmt.rate_q3 != exp_cls->rate_q3 ||
+                    lay.fmt.lut_kind != exp_cls->lut_kind || lay.fmt.scale_kind != exp_cls->scale_kind ||
+                    lay.fmt.lut_id != exp_cls->lut_id || lay.fmt.lut_version != exp_cls->lut_version) {
+                    return FTQ_ERROR_INVALID_ARG;
+                }
+            }
 
             if (e == 0u) {
                 tbl->rows = lay.fmt.rows;
@@ -1217,48 +1244,112 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
         }
         tbl->uniform_lut_h2 = ulut_h2;
         FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
-        *out_table = tbl.release();
+        *out_table = std::move(tbl);
         return FTQ_OK;
     } catch (const std::bad_alloc &) {
         return FTQ_ERROR_OUT_OF_MEMORY;
     }
 }
 
-void ftq_cuda_moe_table_destroy(ftq_cuda_moe_table *tbl) {
-    if (!tbl) return;
+static void fill_cuda_moe_part_info(const ::ftq_cuda_moe_bundle *b, uint32_t part,
+                                    ftq_moe_table_info *out_info) {
+    ftq_moe_table_info_init(out_info);
+    const ::ftq_cuda_moe_table *p = b->parts[part].get();
+    out_info->n_slots = b->n_slots;
+    out_info->n_parts = b->n_parts;
+    out_info->is_dynamic = 0u;
+    uint32_t caps = 0u;
+    if (p->all_w8a8_eligible) caps |= FTQ_MOE_CAP_W8A8_ELIGIBLE;
+    if (p->shared_rot_in)     caps |= FTQ_MOE_CAP_SHARED_ROT_IN;
+    if (p->shared_rot_out)    caps |= FTQ_MOE_CAP_SHARED_ROT_OUT;
+    if (!p->has_rot_in && !p->has_rot_out && p->all_fp16_mma_safe && p->uniform_lut_h2 != nullptr) {
+        caps |= FTQ_MOE_CAP_WEIGHTED_REDUCE;
+    }
+    if (moe_table_is_packed_glu_prefill_eligible(p)) {
+        caps |= FTQ_MOE_CAP_PACKED_GLU_PREFILL;
+    }
+    out_info->caps = caps;
+    out_info->rows = p->rows;
+    out_info->cols = p->cols;
+    out_info->generation = b->generation;
+    if (p->shared_rot_in && p->shared_signs_in) {
+        out_info->shared_signs_in = ftq_buf{
+            uint64_t(reinterpret_cast<uintptr_t>(p->shared_signs_in)), 0u, uint64_t(p->pc_max / 8u)
+        };
+    }
+    if (p->shared_rot_out && p->shared_signs_out) {
+        out_info->shared_signs_out = ftq_buf{
+            uint64_t(reinterpret_cast<uintptr_t>(p->shared_signs_out)), 0u, uint64_t(p->pr_max / 8u)
+        };
+    }
+}
+
+ftq_status cuda_moe_table_create(::ftq_cuda_ctx *ctx, const ftq_moe_table_desc *desc,
+                                 ::ftq_cuda_moe_bundle **out_bundle, ftq_moe_table_info *out_info) {
+    if (!out_bundle || !out_info) return FTQ_ERROR_INVALID_ARG;
+    *out_bundle = nullptr;
+    if (!ctx || !desc) return FTQ_ERROR_INVALID_ARG;
+    if (desc->mode == FTQ_MOE_TABLE_DYNAMIC) return FTQ_ERROR_UNSUPPORTED;
+    if (desc->mode != FTQ_MOE_TABLE_STATIC || desc->flags != 0u || desc->n_chunks != 0u) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+    if (desc->n_slots == 0u || desc->n_parts == 0u || desc->n_parts > FTQ_MAX_BUNDLE_PARTS || !desc->parts) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+
     DeviceGuard guard;
-    (void)guard.enter(tbl->device);
-    delete tbl;
-}
+    FTQ_RETURN_IF_ERROR(guard.enter(ctx->device));
+    std::unique_ptr<::ftq_cuda_moe_bundle> bundle(new (std::nothrow) ::ftq_cuda_moe_bundle{});
+    if (!bundle) return FTQ_ERROR_OUT_OF_MEMORY;
+    bundle->owner_ctx = ctx;
+    bundle->mode = desc->mode;
+    bundle->n_slots = desc->n_slots;
+    bundle->n_parts = desc->n_parts;
+    bundle->generation = desc->generation;
 
-int ftq_cuda_moe_table_is_packed_glu_prefill_eligible(const ftq_cuda_moe_table *tbl) {
-    return ftq_cuda_internal::moe_table_is_packed_glu_prefill_eligible(tbl) ? 1 : 0;
-}
+    for (uint32_t p = 0u; p < desc->n_parts; ++p) {
+        const ftq_moe_part_desc &pd = desc->parts[p];
+        if (pd.base.handle == 0u) return FTQ_ERROR_INVALID_ARG;
+        if (pd.offset > uint64_t(SIZE_MAX)) return FTQ_ERROR_BAD_SHAPE;
+        if (pd.base.size != FTQ_BUF_UNSIZED && pd.offset > pd.base.size) return FTQ_ERROR_INVALID_ARG;
+        const size_t max_base_bytes = (pd.base.size == FTQ_BUF_UNSIZED)
+            ? size_t(-1)
+            : size_t(pd.base.size - pd.offset);
+        const uint8_t *d_base = cuda_buf_ptr<const uint8_t>(pd.base) + size_t(pd.offset);
+        const uint8_t *hdrs = desc->host_headers64
+            ? (desc->host_headers64 + (size_t(p) * size_t(desc->n_slots)) * FTQ1_WIRE_HEADER_SIZE)
+            : nullptr;
+        const ftq_moe_class_desc *exp_cls = (pd.cls.rows != 0u) ? &pd.cls : nullptr;
+        if (exp_cls) {
+            if (exp_cls->struct_size != sizeof(ftq_moe_class_desc)) return FTQ_ERROR_ABI_MISMATCH;
+            if (exp_cls->reserved[0] != 0u || exp_cls->reserved[1] != 0u) return FTQ_ERROR_UNSUPPORTED;
+        }
+        FTQ_RETURN_IF_ERROR(build_moe_table_part(
+            ctx, desc->n_slots, hdrs, d_base, max_base_bytes, pd.stride_bytes, exp_cls, &bundle->parts[p]));
+    }
 
-int ftq_cuda_moe_table_has_shared_rot_in(const ftq_cuda_moe_table *tbl) {
-    return (tbl && tbl->shared_rot_in) ? 1 : 0;
-}
-
-int ftq_cuda_moe_table_has_shared_rot_out(const ftq_cuda_moe_table *tbl) {
-    return (tbl && tbl->shared_rot_out) ? 1 : 0;
-}
-
-ftq_status ftq_cuda_moe_table_shared_signs_in(const ftq_cuda_moe_table *tbl, const uint8_t **out_d_ptr) {
-    if (!out_d_ptr) return FTQ_ERROR_INVALID_ARG;
-    *out_d_ptr = nullptr;
-    if (!tbl) return FTQ_ERROR_INVALID_ARG;
-    if (!tbl->shared_rot_in || !tbl->shared_signs_in) return FTQ_ERROR_UNSUPPORTED;
-    *out_d_ptr = tbl->shared_signs_in;
+    fill_cuda_moe_part_info(bundle.get(), 0u, out_info);
+    *out_bundle = bundle.release();
     return FTQ_OK;
 }
 
-ftq_status ftq_cuda_moe_table_shared_signs_out(const ftq_cuda_moe_table *tbl, const uint8_t **out_d_ptr) {
-    if (!out_d_ptr) return FTQ_ERROR_INVALID_ARG;
-    *out_d_ptr = nullptr;
-    if (!tbl) return FTQ_ERROR_INVALID_ARG;
-    if (!tbl->shared_rot_out || !tbl->shared_signs_out) return FTQ_ERROR_UNSUPPORTED;
-    *out_d_ptr = tbl->shared_signs_out;
+ftq_status cuda_moe_table_get_info(const ::ftq_cuda_ctx *ctx, const ::ftq_cuda_moe_bundle *bundle,
+                                   uint32_t part, ftq_moe_table_info *out_info) {
+    if (!ctx || !bundle || bundle->owner_ctx != ctx || !out_info || part >= bundle->n_parts || !bundle->parts[part]) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    fill_cuda_moe_part_info(bundle, part, out_info);
     return FTQ_OK;
 }
 
-} // extern "C"
+void cuda_moe_table_destroy(::ftq_cuda_ctx *ctx, ::ftq_cuda_moe_bundle *bundle) {
+    (void)ctx;
+    if (!bundle) return;
+    DeviceGuard guard;
+    if (bundle->n_parts > 0u && bundle->parts[0]) {
+        (void)guard.enter(bundle->parts[0]->device);
+    }
+    delete bundle;
+}
+
+} // namespace ftq_cuda_internal

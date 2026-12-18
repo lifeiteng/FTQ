@@ -11,33 +11,52 @@ using namespace ftq_vulkan_internal;
 
 namespace ftq_vulkan_internal {
 
-ftq_status validate_vk_epilogue_header(const ftq_epilogue_desc *ep, bool is_moe) {
+ftq_status validate_vk_epilogue_header(const ftq_epilogue *ep, bool is_moe, bool allow_null_buf) {
     if (!ep) return FTQ_ERROR_INVALID_ARG;
-    if (ep->struct_size < 64u || ep->struct_size > 4096u) return FTQ_ERROR_ABI_MISMATCH;
-    const auto *raw = reinterpret_cast<const uint8_t *>(ep);
-    for (uint32_t i = 64u; i < ep->struct_size; ++i) {
-        if (raw[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
-    }
-    const uint32_t known_flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED |
-                                 (is_moe ? 0u : FTQ_EPILOGUE_EXT_UP);
+    FTQ_VK_RETURN_IF_ERR(ftq_internal::validate_ext_struct(
+        ep, ep->struct_size, static_cast<uint32_t>(sizeof(ftq_epilogue)), 4096u));
+    const uint32_t known_flags = FTQ_EPI_PACKED_GATE_UP | FTQ_EPI_PACKED_SWAPPED |
+                                 FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT |
+                                 (is_moe ? 0u : FTQ_EPI_EXT_UP);
     if ((ep->flags & ~known_flags) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if ((ep->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(ep->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
+    if ((ep->flags & FTQ_EPI_PACKED_SWAPPED) && !(ep->flags & FTQ_EPI_PACKED_GATE_UP)) {
         return FTQ_ERROR_UNSUPPORTED;
     }
-    if ((ep->flags & FTQ_EPILOGUE_EXT_UP) != 0u) {
-        if ((ep->flags & (FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED)) != 0u ||
-            ep->glu_op == FTQ_GLU_NONE || ep->bias_kind == FTQ_BIAS_NONE ||
-            ep->gate_bias_kind != FTQ_BIAS_NONE) {
-            return FTQ_ERROR_UNSUPPORTED;
+    if ((ep->flags & FTQ_EPI_CUSTOM_ALPHA) && !std::isfinite(ep->glu_alpha)) return FTQ_ERROR_INVALID_ARG;
+    if ((ep->flags & FTQ_EPI_CUSTOM_LIMIT) && !std::isfinite(ep->glu_limit)) return FTQ_ERROR_INVALID_ARG;
+    if ((ep->flags & FTQ_EPI_EXT_UP) != 0u) {
+        if ((ep->flags & (FTQ_EPI_PACKED_GATE_UP | FTQ_EPI_PACKED_SWAPPED)) != 0u ||
+            ep->glu_op == FTQ_GLU_NONE || ep->bias_kind != FTQ_BIAS_NONE ||
+            ep->gate_bias_kind != FTQ_BIAS_NONE ||
+            ep->bias.handle != 0u || ep->bias.offset != 0u || ep->bias.size != 0u ||
+            ep->gate_bias.handle != 0u || ep->gate_bias.offset != 0u || ep->gate_bias.size != 0u ||
+            ep->bias_row_stride_bytes != 0ull || ep->bias_token_stride_bytes != 0ull ||
+            ep->gate_bias_row_stride_bytes != 0ull || ep->gate_bias_token_stride_bytes != 0ull) {
+            return FTQ_ERROR_INVALID_ARG;
         }
-    }
-    if (ep->glu_op > FTQ_GLU_SITU) return FTQ_ERROR_UNSUPPORTED;
-    if (ep->glu_op == FTQ_GLU_SITU &&
-        !(std::isfinite(ep->glu_alpha) && ep->glu_alpha > 0.0f &&
-          std::isfinite(ep->glu_limit) && ep->glu_limit >= 0.0f)) {
+        if (ep->external_up.handle == 0u) {
+            if (!allow_null_buf || ep->external_up.offset != 0u || ep->external_up.size != 0u) {
+                return FTQ_ERROR_INVALID_ARG;
+            }
+        } else if (ep->external_up.size == 0u) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+    } else if (ep->external_up.handle != 0u || ep->external_up.offset != 0u || ep->external_up.size != 0u ||
+               ep->external_up_row_stride_bytes != 0ull) {
         return FTQ_ERROR_INVALID_ARG;
     }
-    if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_ERROR_UNSUPPORTED;
+    if (ep->glu_op > FTQ_GLU_SITU) return FTQ_ERROR_UNSUPPORTED;
+    if (ep->glu_op == FTQ_GLU_SITU) {
+        if ((ep->flags & (FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT)) !=
+            (FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT)) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+        if (!(std::isfinite(ep->glu_alpha) && ep->glu_alpha > 0.0f &&
+              std::isfinite(ep->glu_limit) && ep->glu_limit >= 0.0f)) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+    }
+    if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_DTYPE_F32) return FTQ_ERROR_UNSUPPORTED;
     if (ep->bias_kind > FTQ_BIAS_EXPERT || ep->gate_bias_kind > FTQ_BIAS_EXPERT) return FTQ_ERROR_UNSUPPORTED;
     if (!is_moe && (ep->bias_kind == FTQ_BIAS_EXPERT || ep->gate_bias_kind == FTQ_BIAS_EXPERT)) {
         return FTQ_ERROR_UNSUPPORTED;
@@ -49,7 +68,7 @@ ftq_status validate_vk_bias_spec(
     const ftq_vulkan_ctx *ctx, uint32_t kind, ftq_vulkan_buffer buf,
     uint64_t row_stride, uint64_t tok_stride,
     uint32_t out_rows, uint32_t n_tokens, uint32_t top_k, uint32_t n_expert_entries,
-    bool is_moe, ResolvedVkBias *out) {
+    bool is_moe, ResolvedVkBias *out, bool allow_null_buf) {
     (void)ctx;
     *out = ResolvedVkBias{};
     out->kind = kind;
@@ -60,15 +79,18 @@ ftq_status validate_vk_bias_spec(
         }
         return FTQ_OK;
     }
-    if (buf.buffer == VK_NULL_HANDLE) return FTQ_ERROR_INVALID_ARG;
-    if ((buf.offset & 3u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    if (buf.buffer == VK_NULL_HANDLE) {
+        if (!allow_null_buf || buf.offset != 0u || buf.size != 0u) return FTQ_ERROR_INVALID_ARG;
+    } else if ((buf.offset & 3u) != 0u) {
+        return FTQ_ERROR_BAD_ALIGNMENT;
+    }
     out->buf = buf;
 
     const uint64_t min_row_b = uint64_t(out_rows) * sizeof(float);
     if (kind == FTQ_BIAS_BCAST) {
         if (row_stride != 0ull || tok_stride != 0ull) return FTQ_ERROR_INVALID_ARG;
         out->span_bytes = min_row_b;
-        return (out->span_bytes > buf.size) ? FTQ_ERROR_BUFFER_TOO_SMALL : FTQ_OK;
+        return (buf.buffer != VK_NULL_HANDLE && out->span_bytes > buf.size) ? FTQ_ERROR_BUFFER_TOO_SMALL : FTQ_OK;
     }
     if ((row_stride & 3ull) != 0ull || (tok_stride & 3ull) != 0ull) return FTQ_ERROR_BAD_ALIGNMENT;
     const uint64_t eff_row_b = (row_stride == 0ull) ? min_row_b : row_stride;
@@ -84,7 +106,7 @@ ftq_status validate_vk_bias_spec(
             return FTQ_ERROR_BAD_SHAPE;
         }
         out->span_bytes = (n_expert_entries > 1u ? uint64_t(n_expert_entries - 1u) * eff_row_b : 0ull) + min_row_b;
-        return (out->span_bytes > buf.size) ? FTQ_ERROR_BUFFER_TOO_SMALL : FTQ_OK;
+        return (buf.buffer != VK_NULL_HANDLE && out->span_bytes > buf.size) ? FTQ_ERROR_BUFFER_TOO_SMALL : FTQ_OK;
     }
 
     if (!is_moe) {
@@ -95,7 +117,7 @@ ftq_status validate_vk_bias_spec(
             return FTQ_ERROR_BAD_SHAPE;
         }
         out->span_bytes = (n_tokens > 1u ? uint64_t(n_tokens - 1u) * eff_row_b : 0ull) + min_row_b;
-        return (out->span_bytes > buf.size) ? FTQ_ERROR_BUFFER_TOO_SMALL : FTQ_OK;
+        return (buf.buffer != VK_NULL_HANDLE && out->span_bytes > buf.size) ? FTQ_ERROR_BUFFER_TOO_SMALL : FTQ_OK;
     }
 
     if (uint64_t(top_k) > UINT64_MAX / eff_row_b) return FTQ_ERROR_BAD_SHAPE;
@@ -111,7 +133,7 @@ ftq_status validate_vk_bias_spec(
         return FTQ_ERROR_BAD_SHAPE;
     }
     out->span_bytes = uint64_t(n_tokens - 1u) * eff_tok_b + tail_b;
-    return (out->span_bytes > buf.size) ? FTQ_ERROR_BUFFER_TOO_SMALL : FTQ_OK;
+    return (buf.buffer != VK_NULL_HANDLE && out->span_bytes > buf.size) ? FTQ_ERROR_BUFFER_TOO_SMALL : FTQ_OK;
 }
 
 ftq_status encode_vk_copy_pad_2d(
@@ -189,7 +211,7 @@ ftq_status encode_vk_copy_pad_2d(
 }
 
 ftq_status encode_vk_epilogue_dispatch(
-    ftq_vulkan_encoder *enc, const ftq_epilogue_desc *ep,
+    ftq_vulkan_encoder *enc, const ftq_epilogue *ep,
     bool is_moe, uint32_t out_rows, uint32_t n_tokens, uint32_t top_k,
     uint32_t n_slots, uint32_t n_logical,
     ftq_vulkan_buffer y_up, uint32_t up_row_s, uint32_t up_tok_s, uint64_t up_span,
@@ -279,12 +301,12 @@ ftq_status encode_vk_epilogue_dispatch(
     push.top_k      = is_moe ? top_k : 1u;
     push.glu_op     = ep->glu_op;
     push.ep_flags   = (ep->flags & 7u) | (is_moe ? 0x80000000u : 0u);
-    push.bias_kind  = ep->bias_kind;
-    push.gbias_kind = ep->gate_bias_kind;
+    push.bias_kind  = bias.kind;
+    push.gbias_kind = gbias.kind;
     push.n_slots    = n_slots;
     push.n_logical  = n_logical;
-    push.glu_alpha  = ep->glu_alpha;
-    push.glu_limit  = ep->glu_limit;
+    push.glu_alpha  = ((ep->flags & FTQ_EPI_CUSTOM_ALPHA) != 0u) ? ep->glu_alpha : 1.702f;
+    push.glu_limit  = ((ep->flags & FTQ_EPI_CUSTOM_LIMIT) != 0u) ? ep->glu_limit : 7.0f;
 
     VkDescriptorBufferInfo binds[8] = {
         b_up.info, b_gate.info, b_bias.info, b_gbias.info,
@@ -492,7 +514,7 @@ ftq_status encode_dense_single_branch(
             encoder_compute_barrier(enc);
             ftq_vulkan_buffer signs_in = ftq_vulkan_buffer_make(
                 w->blob_buf.buffer, w->blob_buf.offset + w->signs_in_rel_off, w->signs_in_bytes);
-            FTQ_VK_RETURN_IF_ERR(ftq_vulkan_encode_fwht128_batch_f32(enc, x_rot, batch, w->pc, signs_in, 1));
+            FTQ_VK_RETURN_IF_ERR(encode_vk_fwht128_batch(enc, x_rot, batch, w->pc, signs_in, 1, false));
             encoder_compute_barrier(enc);
             x_use = x_rot;
             x_s = w->pc;
@@ -524,7 +546,7 @@ ftq_status encode_dense_single_branch(
             encoder_compute_barrier(enc);
             ftq_vulkan_buffer signs_out = ftq_vulkan_buffer_make(
                 w->blob_buf.buffer, w->blob_buf.offset + w->signs_out_rel_off, w->signs_out_bytes);
-            FTQ_VK_RETURN_IF_ERR(ftq_vulkan_encode_fwht128_batch_f32(enc, y_f32, batch, w->pr, signs_out, 0));
+            FTQ_VK_RETURN_IF_ERR(encode_vk_fwht128_batch(enc, y_f32, batch, w->pr, signs_out, 0, false));
         }
         encoder_compute_barrier(enc);
         return encode_vk_copy_pad_2d(
@@ -546,7 +568,7 @@ ftq_status encode_dense_single_branch(
         encoder_compute_barrier(enc);
         ftq_vulkan_buffer signs_in = ftq_vulkan_buffer_make(
             w->blob_buf.buffer, w->blob_buf.offset + w->signs_in_rel_off, w->signs_in_bytes);
-        FTQ_VK_RETURN_IF_ERR(ftq_vulkan_encode_fwht128_batch_f32(enc, x_rot, batch, w->pc, signs_in, 1));
+        FTQ_VK_RETURN_IF_ERR(encode_vk_fwht128_batch(enc, x_rot, batch, w->pc, signs_in, 1, false));
         encoder_compute_barrier(enc);
         x_use = x_rot;
         x_s = w->pc;
@@ -573,7 +595,7 @@ ftq_status encode_dense_single_branch(
         encoder_compute_barrier(enc);
         ftq_vulkan_buffer signs_out = ftq_vulkan_buffer_make(
             w->blob_buf.buffer, w->blob_buf.offset + w->signs_out_rel_off, w->signs_out_bytes);
-        FTQ_VK_RETURN_IF_ERR(ftq_vulkan_encode_fwht128_batch_f32(enc, y_use, batch, w->pr, signs_out, 0));
+        FTQ_VK_RETURN_IF_ERR(encode_vk_fwht128_batch(enc, y_use, batch, w->pr, signs_out, 0, false));
         encoder_compute_barrier(enc);
         FTQ_VK_RETURN_IF_ERR(encode_vk_copy_pad_2d(
             enc, y_use, w->pr, y, y_stride_elems, w->fmt.rows, w->fmt.rows, batch, false, false));
@@ -585,262 +607,304 @@ ftq_status encode_dense_single_branch(
     return FTQ_OK;
 }
 
+size_t align_up_sz(size_t val, size_t align) {
+    return (val + align - 1u) & ~(align - 1u);
+}
+
+size_t estimate_branch_scratch(const ftq_vulkan_tensor *w, uint32_t batch, bool is_f16_io,
+                               bool may_alias_y, size_t align) {
+    if (batch == 0u) return 0u;
+    size_t total = 0u;
+    if (is_f16_io && (w->has_rot_in || w->has_rot_out)) {
+        const size_t x_cols = w->has_rot_in ? w->pc : w->fmt.cols;
+        const size_t y_cols = w->has_rot_out ? w->pr : w->fmt.rows;
+        total += align_up_sz(size_t(batch) * x_cols * sizeof(float), align);
+        total += align_up_sz(size_t(batch) * y_cols * sizeof(float), align);
+        return total;
+    }
+    const size_t elem_sz = is_f16_io ? sizeof(uint16_t) : sizeof(float);
+    if (w->has_rot_in) {
+        total += align_up_sz(size_t(batch) * w->pc * elem_sz, align);
+    }
+    if (w->has_rot_out) {
+        total += align_up_sz(size_t(batch) * w->pr * elem_sz, align);
+    } else if (may_alias_y) {
+        total += align_up_sz(size_t(batch) * w->fmt.rows * elem_sz, align);
+    }
+    return total;
+}
+
 } // namespace
 
-extern "C" {
+namespace ftq_vulkan_internal {
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_encode_gemv_f32(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *w,
-                                                     ftq_vulkan_buffer x, ftq_vulkan_buffer y) {
-    if (!enc || !enc->recording || !w || w->owner != enc->owner) return FTQ_ERROR_INVALID_ARG;
-    return ftq_vulkan_encode_gemm_f32(enc, w, 1u, x, 0, y, 0, FTQ_GEMM_DEFAULT);
-}
-
-FTQ_VULKAN_API ftq_status ftq_vulkan_encode_gemv_f16(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *w,
-                                                     ftq_vulkan_buffer x, ftq_vulkan_buffer y) {
-    if (!enc || !enc->recording || !w || w->owner != enc->owner) return FTQ_ERROR_INVALID_ARG;
-    ftq_vulkan_ctx *ctx = enc->owner;
-    if (!ctx->info.active_features.storage_buffer_16bit ||
-        !ctx->info.active_features.shader_float16) {
-        return FTQ_ERROR_UNSUPPORTED;
+ftq_status vulkan_linear_check_and_run(ftq_vulkan_ctx *ctx, ftq_vk_encoder *enc,
+                                       const ftq_vulkan_tensor *w,
+                                       const ftq_linear_op *op, ftq_op_requirements *out_req,
+                                       bool execute) {
+    if (!ctx || !w || w->owner != ctx || !op) return FTQ_ERROR_INVALID_ARG;
+    FTQ_VK_RETURN_IF_ERR(ftq_internal::validate_ext_struct(
+        op, op->struct_size, static_cast<uint32_t>(sizeof(ftq_linear_op)), 4096u));
+    if (op->epilogue != nullptr) {
+        FTQ_VK_RETURN_IF_ERR(ftq_internal::validate_ext_struct(
+            op->epilogue, op->epilogue->struct_size,
+            static_cast<uint32_t>(sizeof(ftq_epilogue)), 4096u));
     }
-    uint64_t x_span = 0u, y_span = 0u;
-    FTQ_VK_RETURN_IF_ERR(validate_2d_buffer_span(ctx, x, 1u, w->fmt.cols, sizeof(uint16_t), 0, sizeof(uint16_t), &x_span));
-    FTQ_VK_RETURN_IF_ERR(validate_2d_buffer_span(ctx, y, 1u, w->fmt.rows, sizeof(uint16_t), 0, sizeof(uint16_t), &y_span));
-    FTQ_VK_RETURN_IF_ERR(check_blob_dst_overlap_vk(w->blob_buf, y, y_span));
-    bool x_y_alias = (x.buffer == y.buffer && ftq_internal::byte_ranges_overlap(x.offset, x_span, y.offset, y_span));
-    return encode_dense_single_branch(enc, w, 1u, x, w->fmt.cols, x_span, y, w->fmt.rows, y_span, true, x_y_alias);
-}
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_encode_gemm_f32(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *w,
-                                                     uint32_t batch,
-                                                     ftq_vulkan_buffer x, ptrdiff_t x_row_stride_bytes,
-                                                     ftq_vulkan_buffer y, ptrdiff_t y_row_stride_bytes,
-                                                     uint32_t gemm_flags) {
-    if (!enc || !enc->recording || !w || w->owner != enc->owner) return FTQ_ERROR_INVALID_ARG;
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    ftq_vulkan_ctx *ctx = enc->owner;
-    uint64_t x_span = 0u, y_span = 0u;
-    FTQ_VK_RETURN_IF_ERR(validate_2d_buffer_span(ctx, x, batch ? batch : 1u, w->fmt.cols, sizeof(float), x_row_stride_bytes, 4u, &x_span));
-    FTQ_VK_RETURN_IF_ERR(validate_2d_buffer_span(ctx, y, batch ? batch : 1u, w->fmt.rows, sizeof(float), y_row_stride_bytes, 4u, &y_span));
-    FTQ_VK_RETURN_IF_ERR(check_blob_dst_overlap_vk(w->blob_buf, y, y_span));
-    if (batch == 0u) return FTQ_OK;
-
-    const uint32_t xs = (x_row_stride_bytes == 0) ? w->fmt.cols : static_cast<uint32_t>(x_row_stride_bytes / 4u);
-    const uint32_t ys = (y_row_stride_bytes == 0) ? w->fmt.rows : static_cast<uint32_t>(y_row_stride_bytes / 4u);
-    bool x_y_alias = (x.buffer == y.buffer && ftq_internal::byte_ranges_overlap(x.offset, x_span, y.offset, y_span));
-    return encode_dense_single_branch(enc, w, batch, x, xs, x_span, y, ys, y_span, false, x_y_alias);
-}
-
-FTQ_VULKAN_API ftq_status ftq_vulkan_encode_gemm_f32_with_epilogue(
-    ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *w, const ftq_vulkan_tensor *w_gate,
-    uint32_t batch,
-    ftq_vulkan_buffer x, ptrdiff_t x_row_stride_bytes,
-    ftq_vulkan_buffer bias, ftq_vulkan_buffer gate_bias,
-    const ftq_epilogue_desc *epilogue,
-    ftq_vulkan_buffer y, ptrdiff_t y_row_stride_bytes,
-    uint32_t gemm_flags) {
-    if (!enc || !enc->recording || !w || w->owner != enc->owner) return FTQ_ERROR_INVALID_ARG;
-    if (!epilogue) return FTQ_ERROR_INVALID_ARG;
-    FTQ_VK_RETURN_IF_ERR(validate_vk_epilogue_header(epilogue, false));
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
-
-    const bool is_glu = (epilogue->glu_op != FTQ_GLU_NONE);
-    const bool packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
-    const bool ext_up = (epilogue->flags & FTQ_EPILOGUE_EXT_UP) != 0u;
-
-    if (!is_glu) {
-        if (w_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE ||
-            packed || ext_up) {
-            return FTQ_ERROR_INVALID_ARG;
+    auto reject = [&](ftq_status err) -> ftq_status {
+        if (out_req) {
+            ftq_op_requirements_init(out_req);
+            out_req->supported = 0u;
+            out_req->reject_reason = err;
         }
-    } else if (packed || ext_up) {
-        if (w_gate != nullptr) return FTQ_ERROR_INVALID_ARG;
-        if (packed && (w->fmt.rows & 1u) != 0u) return FTQ_ERROR_BAD_SHAPE;
-    } else {
-        if (!w_gate || w_gate->owner != enc->owner) return FTQ_ERROR_INVALID_ARG;
-        if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return FTQ_ERROR_BAD_SHAPE;
+        return execute ? err : FTQ_OK;
+    };
+
+    if ((op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16) ||
+        (op->y_dtype != FTQ_DTYPE_F32 && op->y_dtype != FTQ_DTYPE_F16)) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if ((op->x_dtype == FTQ_DTYPE_F16) != (op->y_dtype == FTQ_DTYPE_F16)) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    const bool is_f16_io = (op->x_dtype == FTQ_DTYPE_F16);
+    if (is_f16_io) {
+        if (op->batch != 1u || op->epilogue != nullptr) return reject(FTQ_ERROR_UNSUPPORTED);
+        if (!ctx->info.active_features.storage_buffer_16bit ||
+            !ctx->info.active_features.shader_float16) {
+            return reject(FTQ_ERROR_UNSUPPORTED);
+        }
+    }
+    if (op->is_scattered != 0u || op->beta != 0.0f) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (op->x_ptrs != nullptr || op->y_ptrs != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->act_i8 != nullptr || op->act_block_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->x_scales.handle != 0u || op->x_scales.offset != 0u || op->x_scales.size != 0u) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
+    if (op->x_domain != 0u && op->x_domain != FTQ_DOMAIN_LOGICAL) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if ((op->prec_flags & ~(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8)) != 0u) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
+        return reject(((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u)
+                          ? FTQ_ERROR_INVALID_ARG
+                          : FTQ_ERROR_UNSUPPORTED);
+    }
+
+    const ftq_epilogue *ep = op->epilogue;
+    const ftq_vulkan_tensor *w_gate = nullptr;
+    bool is_glu = false;
+    bool packed = false;
+    bool ext_up = false;
+
+    if (ep != nullptr) {
+        ftq_status est = validate_vk_epilogue_header(ep, false, !execute);
+        if (est != FTQ_OK) return reject(est);
+        if (ep->gate_proj.table != nullptr || ep->gate_proj.part != 0u) {
+            return reject(FTQ_ERROR_INVALID_ARG);
+        }
+        is_glu = (ep->glu_op != FTQ_GLU_NONE);
+        packed = (ep->flags & FTQ_EPI_PACKED_GATE_UP) != 0u;
+        ext_up = (ep->flags & FTQ_EPI_EXT_UP) != 0u;
+        if (!is_glu) {
+            if (ep->w_gate != nullptr || ep->gate_bias_kind != FTQ_BIAS_NONE ||
+                ep->gate_bias.handle != 0u || ep->gate_bias.offset != 0u || ep->gate_bias.size != 0u ||
+                ep->gate_bias_row_stride_bytes != 0ull || ep->gate_bias_token_stride_bytes != 0ull ||
+                packed || ext_up) {
+                return reject(FTQ_ERROR_INVALID_ARG);
+            }
+        } else if (packed || ext_up) {
+            if (ep->w_gate != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
+            if (packed && ((w->fmt.rows & 1u) != 0u || w->fmt.rows < 2u)) {
+                return reject(FTQ_ERROR_BAD_SHAPE);
+            }
+        } else {
+            if (!ep->w_gate || !ep->w_gate->impl || ep->w_gate->backend != FTQ_BACKEND_VULKAN) {
+                return reject(FTQ_ERROR_INVALID_ARG);
+            }
+            w_gate = static_cast<const ftq_vulkan_tensor *>(ep->w_gate->impl);
+            if (w_gate->owner != ctx) return reject(FTQ_ERROR_INVALID_ARG);
+            if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) {
+                return reject(FTQ_ERROR_BAD_SHAPE);
+            }
+        }
     }
 
     const uint32_t out_rows = packed ? (w->fmt.rows / 2u) : w->fmt.rows;
-    ftq_vulkan_ctx *ctx = enc->owner;
-    const uint32_t check_rows = batch ? batch : 1u;
+    if (op->row_begin != 0u || (op->row_end != 0u && op->row_end != out_rows)) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if (op->x_row_stride_bytes > uint64_t(PTRDIFF_MAX) ||
+        op->y_row_stride_bytes > uint64_t(PTRDIFF_MAX)) {
+        return reject(FTQ_ERROR_BAD_SHAPE);
+    }
+    if (op->x.handle == 0u && (op->x.offset != 0u || op->x.size != 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
+    if (op->y.handle == 0u && (op->y.offset != 0u || op->y.size != 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
 
-    uint64_t x_span = 0u, y_span = 0u;
-    FTQ_VK_RETURN_IF_ERR(validate_2d_buffer_span(ctx, x, check_rows, w->fmt.cols, sizeof(float), x_row_stride_bytes, 4u, &x_span));
-    FTQ_VK_RETURN_IF_ERR(validate_2d_buffer_span(ctx, y, check_rows, out_rows, sizeof(float), y_row_stride_bytes, 4u, &y_span));
-    FTQ_VK_RETURN_IF_ERR(check_blob_dst_overlap_vk(w->blob_buf, y, y_span));
-    if (w_gate) FTQ_VK_RETURN_IF_ERR(check_blob_dst_overlap_vk(w_gate->blob_buf, y, y_span));
+    const size_t io_elem_sz = is_f16_io ? sizeof(uint16_t) : sizeof(float);
+    const uint32_t check_rows = op->batch ? op->batch : 1u;
+    if (op->x_row_stride_bytes != 0ull) {
+        ftq_status st = ftq_internal::validate_row_stride_bytes(
+            static_cast<ptrdiff_t>(op->x_row_stride_bytes), io_elem_sz, w->fmt.cols, check_rows);
+        if (st != FTQ_OK) return reject(st);
+    }
+    if (op->y_row_stride_bytes != 0ull) {
+        ftq_status st = ftq_internal::validate_row_stride_bytes(
+            static_cast<ptrdiff_t>(op->y_row_stride_bytes), io_elem_sz, out_rows, check_rows);
+        if (st != FTQ_OK) return reject(st);
+    }
 
     ResolvedVkBias rb{}, rgb{};
-    FTQ_VK_RETURN_IF_ERR(validate_vk_bias_spec(
-        ctx, epilogue->bias_kind, bias, epilogue->bias_row_stride_bytes, 0ull,
-        out_rows, check_rows, 1u, 0u, false, &rb));
-    FTQ_VK_RETURN_IF_ERR(validate_vk_bias_spec(
-        ctx, epilogue->gate_bias_kind, gate_bias, epilogue->gate_bias_row_stride_bytes, 0ull,
-        out_rows, check_rows, 1u, 0u, false, &rgb));
+    if (ep != nullptr) {
+        ftq_status bst = FTQ_OK;
+        if (ext_up) {
+            bst = validate_vk_bias_spec(
+                ctx, FTQ_BIAS_FULL, vk_buf_from_ftq_buf(ep->external_up),
+                ep->external_up_row_stride_bytes, 0ull,
+                out_rows, check_rows, 1u, 0u, false, &rb, !execute);
+        } else {
+            bst = validate_vk_bias_spec(
+                ctx, ep->bias_kind, vk_buf_from_ftq_buf(ep->bias),
+                ep->bias_row_stride_bytes, ep->bias_token_stride_bytes,
+                out_rows, check_rows, 1u, 0u, false, &rb, !execute);
+        }
+        if (bst != FTQ_OK) return reject(bst);
+        bst = validate_vk_bias_spec(
+            ctx, ep->gate_bias_kind, vk_buf_from_ftq_buf(ep->gate_bias),
+            ep->gate_bias_row_stride_bytes, ep->gate_bias_token_stride_bytes,
+            out_rows, check_rows, 1u, 0u, false, &rgb, !execute);
+        if (bst != FTQ_OK) return reject(bst);
+    }
 
-    const uint64_t eff_y_row_b = (y_row_stride_bytes == 0) ? uint64_t(out_rows) * sizeof(float) : uint64_t(y_row_stride_bytes);
-    if (rb.buf.buffer == y.buffer && ftq_internal::byte_ranges_overlap(rb.buf.offset, rb.span_bytes, y.offset, y_span)) {
-        if (!(rb.buf.offset == y.offset && rb.kind == FTQ_BIAS_FULL && !is_glu && rb.row_stride_bytes == eff_y_row_b)) {
-            return FTQ_ERROR_INVALID_ARG;
+    ftq_vulkan_buffer x_buf = vk_buf_from_ftq_buf(op->x);
+    ftq_vulkan_buffer y_buf = vk_buf_from_ftq_buf(op->y);
+    uint64_t x_span = 0ull, y_span = 0ull;
+    if (x_buf.buffer != VK_NULL_HANDLE) {
+        ftq_status st = validate_2d_buffer_span(
+            ctx, x_buf, check_rows, w->fmt.cols, io_elem_sz,
+            static_cast<ptrdiff_t>(op->x_row_stride_bytes), io_elem_sz, &x_span);
+        if (st != FTQ_OK) return reject(st);
+    }
+    if (y_buf.buffer != VK_NULL_HANDLE) {
+        ftq_status st = validate_2d_buffer_span(
+            ctx, y_buf, check_rows, out_rows, io_elem_sz,
+            static_cast<ptrdiff_t>(op->y_row_stride_bytes), io_elem_sz, &y_span);
+        if (st != FTQ_OK) return reject(st);
+        st = check_blob_dst_overlap_vk(w->blob_buf, y_buf, y_span);
+        if (st != FTQ_OK) return reject(st);
+        if (w_gate != nullptr) {
+            st = check_blob_dst_overlap_vk(w_gate->blob_buf, y_buf, y_span);
+            if (st != FTQ_OK) return reject(st);
+        }
+        const uint64_t eff_y_row_b = op->y_row_stride_bytes
+            ? op->y_row_stride_bytes
+            : uint64_t(out_rows) * io_elem_sz;
+        if (rb.buf.buffer != VK_NULL_HANDLE && rb.buf.buffer == y_buf.buffer &&
+            ftq_internal::byte_ranges_overlap(rb.buf.offset, rb.span_bytes, y_buf.offset, y_span)) {
+            if (!(rb.buf.offset == y_buf.offset && rb.kind == FTQ_BIAS_FULL &&
+                  (!is_glu || ext_up) && rb.row_stride_bytes == eff_y_row_b)) {
+                return reject(FTQ_ERROR_INVALID_ARG);
+            }
+        }
+        if (rgb.buf.buffer != VK_NULL_HANDLE && rgb.buf.buffer == y_buf.buffer &&
+            ftq_internal::byte_ranges_overlap(rgb.buf.offset, rgb.span_bytes, y_buf.offset, y_span)) {
+            return reject(FTQ_ERROR_INVALID_ARG);
         }
     }
-    if (rgb.buf.buffer == y.buffer && ftq_internal::byte_ranges_overlap(rgb.buf.offset, rgb.span_bytes, y.offset, y_span)) {
+
+    const size_t scratch_align = static_cast<size_t>(
+        std::max<uint64_t>(ctx->info.min_storage_buffer_offset_alignment, 16u));
+    const bool x_y_alias = (x_buf.buffer != VK_NULL_HANDLE && y_buf.buffer != VK_NULL_HANDLE &&
+                            x_buf.buffer == y_buf.buffer &&
+                            ftq_internal::byte_ranges_overlap(x_buf.offset, x_span, y_buf.offset, y_span));
+    const bool rb_y_alias = (ep != nullptr && rb.buf.buffer != VK_NULL_HANDLE &&
+                             (y_buf.buffer == VK_NULL_HANDLE ||
+                              (rb.buf.buffer == y_buf.buffer &&
+                               ftq_internal::byte_ranges_overlap(rb.buf.offset, rb.span_bytes, y_buf.offset, y_span))));
+    const bool need_tmp_up = (ep != nullptr) && (is_glu || rb_y_alias || x_y_alias || y_buf.buffer == VK_NULL_HANDLE);
+
+    size_t req_scratch = 0u;
+    if (ep != nullptr && (is_glu || ep->bias_kind != FTQ_BIAS_NONE)) {
+        if (need_tmp_up) {
+            req_scratch += align_up_sz(size_t(op->batch) * w->fmt.rows * sizeof(float), scratch_align);
+        }
+        req_scratch += estimate_branch_scratch(w, op->batch, false, !need_tmp_up && (x_y_alias || x_buf.buffer == VK_NULL_HANDLE), scratch_align);
+        if (w_gate != nullptr) {
+            req_scratch += align_up_sz(size_t(op->batch) * out_rows * sizeof(float), scratch_align);
+            req_scratch += estimate_branch_scratch(w_gate, op->batch, false, false, scratch_align);
+        }
+    } else {
+        req_scratch = estimate_branch_scratch(w, op->batch, is_f16_io, x_y_alias || x_buf.buffer == VK_NULL_HANDLE || y_buf.buffer == VK_NULL_HANDLE, scratch_align);
+    }
+
+    if (out_req) {
+        ftq_op_requirements_init(out_req);
+        out_req->supported = 1u;
+        out_req->reject_reason = FTQ_OK;
+        out_req->selected_path = w->is_row_tile ? FTQ_PATH_ROW_TILE : FTQ_PATH_F32;
+        out_req->scratch_bytes = req_scratch;
+        out_req->scratch_align = scratch_align;
+    }
+
+    if (!execute) return FTQ_OK;
+
+    if (x_buf.buffer == VK_NULL_HANDLE || y_buf.buffer == VK_NULL_HANDLE) {
         return FTQ_ERROR_INVALID_ARG;
     }
+    if (op->batch == 0u) return FTQ_OK;
 
-    if (batch == 0u) return FTQ_OK;
+    const uint32_t xs = op->x_row_stride_bytes
+        ? static_cast<uint32_t>(op->x_row_stride_bytes / io_elem_sz)
+        : w->fmt.cols;
+    const uint32_t ys = op->y_row_stride_bytes
+        ? static_cast<uint32_t>(op->y_row_stride_bytes / io_elem_sz)
+        : out_rows;
 
-    const uint32_t xs = (x_row_stride_bytes == 0) ? w->fmt.cols : static_cast<uint32_t>(x_row_stride_bytes / 4u);
-    const uint32_t ys = (y_row_stride_bytes == 0) ? out_rows : static_cast<uint32_t>(y_row_stride_bytes / 4u);
-
-    if (!is_glu && epilogue->bias_kind == FTQ_BIAS_NONE) {
-        bool x_y_alias = (x.buffer == y.buffer && ftq_internal::byte_ranges_overlap(x.offset, x_span, y.offset, y_span));
-        return encode_dense_single_branch(enc, w, batch, x, xs, x_span, y, ys, y_span, false, x_y_alias);
+    if (ep == nullptr || (!is_glu && ep->bias_kind == FTQ_BIAS_NONE)) {
+        return encode_dense_single_branch(
+            enc, w, op->batch, x_buf, xs, x_span, y_buf, ys, y_span, is_f16_io, x_y_alias);
     }
 
-    // Fast path when !is_glu: compute W*x directly into scratch (if bias aliases y or x aliases y) or y, then epilogue add
-    bool need_tmp_up = is_glu ||
-        (rb.buf.buffer == y.buffer && ftq_internal::byte_ranges_overlap(rb.buf.offset, rb.span_bytes, y.offset, y_span)) ||
-        (x.buffer == y.buffer && ftq_internal::byte_ranges_overlap(x.offset, x_span, y.offset, y_span));
+    const bool real_need_tmp_up = is_glu || x_y_alias ||
+        (rb.buf.buffer == y_buf.buffer &&
+         ftq_internal::byte_ranges_overlap(rb.buf.offset, rb.span_bytes, y_buf.offset, y_span));
 
-    ftq_vulkan_buffer y_up_buf = y;
+    ftq_vulkan_buffer y_up_buf = y_buf;
     uint32_t y_up_s = ys;
     uint64_t y_up_span = y_span;
-    if (need_tmp_up) {
-        y_up_span = uint64_t(batch) * w->fmt.rows * sizeof(float);
+    if (real_need_tmp_up) {
+        y_up_span = uint64_t(op->batch) * w->fmt.rows * sizeof(float);
         FTQ_VK_RETURN_IF_ERR(encoder_checkout_scratch(enc, y_up_span, 16u, &y_up_buf));
         y_up_s = w->fmt.rows;
     }
     FTQ_VK_RETURN_IF_ERR(encode_dense_single_branch(
-        enc, w, batch, x, xs, x_span, y_up_buf, y_up_s, y_up_span, false, false));
+        enc, w, op->batch, x_buf, xs, x_span, y_up_buf, y_up_s, y_up_span, false, false));
 
     ftq_vulkan_buffer y_gate_buf = ftq_vulkan_buffer_null();
     uint32_t y_gate_s = out_rows;
     uint64_t y_gate_span = 0ull;
     if (w_gate != nullptr) {
-        y_gate_span = uint64_t(batch) * out_rows * sizeof(float);
+        y_gate_span = uint64_t(op->batch) * out_rows * sizeof(float);
         FTQ_VK_RETURN_IF_ERR(encoder_checkout_scratch(enc, y_gate_span, 16u, &y_gate_buf));
         FTQ_VK_RETURN_IF_ERR(encode_dense_single_branch(
-            enc, w_gate, batch, x, xs, x_span, y_gate_buf, y_gate_s, y_gate_span, false, false));
+            enc, w_gate, op->batch, x_buf, xs, x_span, y_gate_buf, y_gate_s, y_gate_span, false, false));
     }
 
     encoder_compute_barrier(enc);
     return encode_vk_epilogue_dispatch(
-        enc, epilogue, false, out_rows, batch, 1u, 0u, 0u,
+        enc, ep, false, out_rows, op->batch, 1u, 0u, 0u,
         y_up_buf, y_up_s, y_up_s, y_up_span,
         y_gate_buf, y_gate_s, y_gate_s, y_gate_span,
         rb, rgb,
         ftq_vulkan_buffer_null(), 0u, 0u, 0ull,
         ftq_vulkan_buffer_null(), 0ull, ftq_vulkan_buffer_null(),
-        y, ys, ys, y_span);
+        y_buf, ys, ys, y_span);
 }
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_gemv_f32(ftq_vulkan_ctx *ctx, const ftq_vulkan_tensor *w,
-                                              const float *x, float *y) {
-    if (!ctx || !w || w->owner != ctx || !x || !y) return FTQ_ERROR_INVALID_ARG;
-    VulkanBuffer dx, dy;
-    FTQ_VK_RETURN_IF_ERR(upload_to_device_buffer(
-        ctx, x, size_t(w->fmt.cols) * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dx));
-    FTQ_VK_RETURN_IF_ERR(alloc_buffer(
-        ctx, size_t(w->fmt.rows) * sizeof(float),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u, false, dy));
-
-    struct Args {
-        const ftq_vulkan_tensor *w;
-        VkBuffer x, y;
-        VkDeviceSize xsz, ysz;
-    } args{w, dx.buffer, dy.buffer, dx.size, dy.size};
-
-    VulkanBuffer *pins[2] = {&dx, &dy};
-    FTQ_VK_RETURN_IF_ERR(run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
-        auto *a = static_cast<Args *>(u);
-        return ftq_vulkan_encode_gemv_f32(
-            enc, a->w, ftq_vulkan_buffer_make(a->x, 0u, a->xsz), ftq_vulkan_buffer_make(a->y, 0u, a->ysz));
-    }, &args, pins, 2u));
-    return download_from_device_buffer(ctx, dy, 0u, y, dy.size);
-}
-
-FTQ_VULKAN_API ftq_status ftq_vulkan_gemv_f16(ftq_vulkan_ctx *ctx, const ftq_vulkan_tensor *w,
-                                              const uint16_t *x, uint16_t *y) {
-    if (!ctx || !w || w->owner != ctx || !x || !y) return FTQ_ERROR_INVALID_ARG;
-    if (!ctx->info.active_features.storage_buffer_16bit ||
-        !ctx->info.active_features.shader_float16) {
-        return FTQ_ERROR_UNSUPPORTED;
-    }
-    VulkanBuffer dx, dy;
-    FTQ_VK_RETURN_IF_ERR(upload_to_device_buffer(
-        ctx, x, size_t(w->fmt.cols) * sizeof(uint16_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dx));
-    FTQ_VK_RETURN_IF_ERR(alloc_buffer(
-        ctx, size_t(w->fmt.rows) * sizeof(uint16_t),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u, false, dy));
-
-    struct Args {
-        const ftq_vulkan_tensor *w;
-        VkBuffer x, y;
-        VkDeviceSize xsz, ysz;
-    } args{w, dx.buffer, dy.buffer, dx.size, dy.size};
-
-    VulkanBuffer *pins[2] = {&dx, &dy};
-    FTQ_VK_RETURN_IF_ERR(run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
-        auto *a = static_cast<Args *>(u);
-        return ftq_vulkan_encode_gemv_f16(
-            enc, a->w, ftq_vulkan_buffer_make(a->x, 0u, a->xsz), ftq_vulkan_buffer_make(a->y, 0u, a->ysz));
-    }, &args, pins, 2u));
-    return download_from_device_buffer(ctx, dy, 0u, y, dy.size);
-}
-
-FTQ_VULKAN_API ftq_status ftq_vulkan_gemm_f32(ftq_vulkan_ctx *ctx, const ftq_vulkan_tensor *w,
-                                              uint32_t batch,
-                                              const float *x, ptrdiff_t x_row_stride_bytes,
-                                              float *y, ptrdiff_t y_row_stride_bytes,
-                                              uint32_t gemm_flags) {
-    if (!ctx || !w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
-    if (batch > 0u && (!x || !y)) return FTQ_ERROR_INVALID_ARG;
-    if (x_row_stride_bytes > 0) {
-        FTQ_VK_RETURN_IF_ERR(ftq_internal::validate_row_stride_bytes(
-            x_row_stride_bytes, sizeof(float), w->fmt.cols, batch ? batch : 1u));
-    }
-    if (y_row_stride_bytes > 0) {
-        FTQ_VK_RETURN_IF_ERR(ftq_internal::validate_row_stride_bytes(
-            y_row_stride_bytes, sizeof(float), w->fmt.rows, batch ? batch : 1u));
-    }
-    if (batch == 0u) return FTQ_OK;
-
-    const size_t x_rs = x_row_stride_bytes ? size_t(x_row_stride_bytes) : size_t(w->fmt.cols) * sizeof(float);
-    const size_t y_rs = y_row_stride_bytes ? size_t(y_row_stride_bytes) : size_t(w->fmt.rows) * sizeof(float);
-    const size_t x_span = (batch - 1u) * x_rs + size_t(w->fmt.cols) * sizeof(float);
-    const size_t y_span = (batch - 1u) * y_rs + size_t(w->fmt.rows) * sizeof(float);
-
-    VulkanBuffer dx, dy;
-    FTQ_VK_RETURN_IF_ERR(upload_to_device_buffer(ctx, x, x_span, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dx));
-    FTQ_VK_RETURN_IF_ERR(alloc_buffer(
-        ctx, y_span,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u, false, dy));
-
-    struct Args {
-        const ftq_vulkan_tensor *w;
-        uint32_t batch;
-        VkBuffer x, y;
-        VkDeviceSize xsz, ysz;
-        ptrdiff_t xs, ys;
-        uint32_t flags;
-    } args{w, batch, dx.buffer, dy.buffer, dx.size, dy.size, x_row_stride_bytes, y_row_stride_bytes, gemm_flags};
-
-    VulkanBuffer *pins[2] = {&dx, &dy};
-    FTQ_VK_RETURN_IF_ERR(run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
-        auto *a = static_cast<Args *>(u);
-        return ftq_vulkan_encode_gemm_f32(
-            enc, a->w, a->batch,
-            ftq_vulkan_buffer_make(a->x, 0u, a->xsz), a->xs,
-            ftq_vulkan_buffer_make(a->y, 0u, a->ysz), a->ys, a->flags);
-    }, &args, pins, 2u));
-    return download_from_device_buffer(ctx, dy, 0u, y, dy.size);
-}
-
-} // extern "C"
+} // namespace ftq_vulkan_internal

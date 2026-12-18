@@ -6,6 +6,7 @@
 
 #include "ftq/ftq_cuda.h"
 #include "../core/ftq_internal.hpp"
+#include "../internal/ftq_backend_vtable.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -2257,7 +2258,9 @@ struct ftq_cuda_ctx {
     std::mutex lut_cache_mtx;
     std::vector<std::shared_ptr<ftq_cuda_internal::BuiltinLutCacheEntry>> builtin_luts;
 };
+
 struct ftq_cuda_tensor {
+    const ftq_cuda_ctx *owner_ctx = nullptr;
     int device;
     int sm_major = 0;
     ftq_format fmt;
@@ -2274,6 +2277,8 @@ struct ftq_cuda_tensor {
     ftq_cuda_internal::Buffer<ftq_cuda_internal::TileRowRate> rates;
     ftq_cuda_internal::Buffer<uint8_t> tile_row_i8_grid_eligible;
     ftq_cuda_internal::Buffer<uint8_t> payload, signs_in, signs_out;
+    ftq_cuda_internal::Buffer<uint8_t> owned_blob, owned_row_meta;
+    std::vector<uint8_t> h_signs_in;
     ftq_cuda_internal::Buffer<float> scales;
     ftq_cuda_internal::Buffer<float2> precise;
     ftq_cuda_internal::Buffer<uint32_t> lut_h2;
@@ -2334,10 +2339,87 @@ struct ftq_cuda_moe_table {
     std::vector<ftq_cuda_internal::Buffer<uint16_t>> custom_lut_i8_bufs;
 };
 
+struct ftq_cuda_moe_bundle {
+    const ftq_cuda_ctx *owner_ctx = nullptr;
+    uint32_t mode = FTQ_MOE_TABLE_STATIC;
+    uint32_t n_slots = 0u;
+    uint32_t n_parts = 0u;
+    uint64_t generation = 0u;
+    uint64_t cls[FTQ_MAX_BUNDLE_PARTS]{};
+    std::unique_ptr<ftq_cuda_moe_table> parts[FTQ_MAX_BUNDLE_PARTS];
+};
+
 namespace ftq_cuda_internal {
 
+struct CudaDeviceSpans {
+    const void *payload = nullptr;
+    size_t payload_bytes = 0;
+    size_t tile_row_pitch_bytes = 0;
+    const void *scales = nullptr;
+    size_t scales_bytes = 0;
+    const void *row_meta = nullptr;
+    size_t row_meta_bytes = 0;
+    const void *custom_lut = nullptr;
+    size_t custom_lut_bytes = 0;
+    const void *signs_in = nullptr;
+    size_t signs_in_bytes = 0;
+    const void *signs_out = nullptr;
+    size_t signs_out_bytes = 0;
+};
+
+template<class T>
+inline T *cuda_buf_ptr(ftq_buf b) {
+    if (b.handle == 0u) return nullptr;
+    return reinterpret_cast<T *>(static_cast<uintptr_t>(b.handle) + static_cast<size_t>(b.offset));
+}
+
+inline ftq_status check_buf_bytes(ftq_buf b, size_t need_bytes, size_t align = 1u) {
+    if (need_bytes == 0u) return FTQ_OK;
+    if (b.handle == 0u) return FTQ_ERROR_INVALID_ARG;
+    const uintptr_t addr = static_cast<uintptr_t>(b.handle) + static_cast<size_t>(b.offset);
+    if (align > 1u && (addr & (align - 1u)) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    if (b.size != FTQ_BUF_UNSIZED && b.size < need_bytes) return FTQ_ERROR_INVALID_ARG;
+    return FTQ_OK;
+}
+
+inline ftq_status validate_cuda_cmd(const ::ftq_cuda_ctx *ctx, const ftq_cmd *cmd,
+                                    cudaStream_t *out_stream, bool *out_dbg_graph) {
+    if (!ctx || !cmd || !out_stream || !out_dbg_graph) return FTQ_ERROR_INVALID_ARG;
+    if ((cmd->flags & ~FTQ_CMD_DEBUG_ASSERT_GRAPH) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (cmd->encoder != 0u) return FTQ_ERROR_INVALID_ARG;
+    const cudaStream_t stream = reinterpret_cast<cudaStream_t>(cmd->stream);
+    const bool dbg_graph = (cmd->flags & FTQ_CMD_DEBUG_ASSERT_GRAPH) != 0u;
+    (void)ctx;
+    if (dbg_graph) {
+        if (stream == nullptr) return FTQ_ERROR_CAPTURE_UNSAFE;
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        cudaError_t ce = cudaStreamIsCapturing(stream, &cap_st);
+        if (ce != cudaSuccess) return status(ce);
+        if (cap_st == cudaStreamCaptureStatusInvalidated) return FTQ_ERROR_CAPTURE_UNSAFE;
+    }
+    *out_stream = stream;
+    *out_dbg_graph = dbg_graph;
+    return FTQ_OK;
+}
+
+inline ftq_status resolve_moe_part(const ::ftq_cuda_ctx *ctx, ftq_projection proj,
+                                   const ::ftq_cuda_moe_table **out_tbl) {
+    if (!ctx || !out_tbl || !proj.table || !proj.table->impl) return FTQ_ERROR_INVALID_ARG;
+    const auto *bundle = static_cast<const ::ftq_cuda_moe_bundle *>(proj.table->impl);
+    if (bundle->owner_ctx != ctx || proj.part >= bundle->n_parts || !bundle->parts[proj.part]) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    *out_tbl = bundle->parts[proj.part].get();
+    return FTQ_OK;
+}
+
+inline bool tensor_is_w8a8_eligible(const ::ftq_cuda_tensor *w) {
+    return (w && w->sm_major >= 8 && w->i8_grid_mode == i8_grid_all_eligible &&
+            w->lut_i8_u16_ptr != nullptr && !w->has_actual_i8_overflow);
+}
+
 inline ftq_status bind(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w, DeviceGuard &guard) {
-    if (!ctx || !w || ctx->device != w->device) return FTQ_ERROR_INVALID_ARG;
+    if (!ctx || !w || w->owner_ctx != ctx || ctx->device != w->device) return FTQ_ERROR_INVALID_ARG;
     return guard.enter(ctx->device);
 }
 
@@ -2462,6 +2544,212 @@ ftq_status launch_fwht_f64_to_f32_post_batch(const double *out_f64, float *y_f32
 ftq_status launch_prep_f32_to_f16_rows(const float *x_f32, ptrdiff_t ld_x, unsigned valid_cols,
                                        uint32_t batch, float safe_limit, uint16_t *x_f16,
                                        float *scales, cudaStream_t stream);
+ftq_status launch_convert_f16_to_f32_2d(const uint16_t *src, ptrdiff_t ld_src, unsigned rows,
+                                        unsigned cols, float *dst, ptrdiff_t ld_dst,
+                                        cudaStream_t stream);
+ftq_status launch_convert_f32_to_f16_2d(const float *src, ptrdiff_t ld_src, unsigned rows,
+                                        unsigned cols, uint16_t *dst, ptrdiff_t ld_dst,
+                                        cudaStream_t stream);
+ftq_status launch_beta_add_f32_2d(const float *src, ptrdiff_t ld_src, unsigned rows,
+                                  unsigned cols, float beta, float *dst, ptrdiff_t ld_dst,
+                                  cudaStream_t stream);
+ftq_status launch_beta_add_f16_2d(const float *src, ptrdiff_t ld_src, unsigned rows,
+                                  unsigned cols, float beta, uint16_t *dst, ptrdiff_t ld_dst,
+                                  cudaStream_t stream);
+ftq_status launch_dequant_block_i8_to_f32_2d(const uint8_t *src_bytes, size_t src_row_stride_bytes,
+                                             uint32_t block_elems, uint32_t block_bytes,
+                                             uint32_t scale_offset, uint32_t data_offset,
+                                             unsigned batch, unsigned cols,
+                                             float *dst, ptrdiff_t ld_dst, cudaStream_t stream);
+ftq_status cuda_fwht128_check(const ::ftq_cuda_ctx *ctx, const ftq_fwht128_op *op,
+                             ftq_op_requirements *out_req);
+ftq_status cuda_fwht128_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, const ftq_fwht128_op *op);
+
+// Internal tensor / vtable helpers implemented across CUDA TUs
+ftq_status cuda_tensor_create(::ftq_cuda_ctx *ctx, const ftq_tensor *t, ::ftq_cuda_tensor **out);
+ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt,
+                                        const CudaDeviceSpans *spans, bool copy_to_owned,
+                                        ::ftq_cuda_tensor **out);
+ftq_status cuda_tensor_from_device_blob(::ftq_cuda_ctx *ctx, const void *d_blob, size_t blob_bytes,
+                                        const void *host_hdr64, bool verify_crc, bool copy_to_owned,
+                                        ::ftq_cuda_tensor **out);
+void cuda_tensor_destroy(::ftq_cuda_tensor *w);
+void fill_weight_info_cuda(const ::ftq_cuda_tensor *w, uint64_t generation, ftq_weight_info *out);
+
+// Decode & get_rows (ftq_cuda_decode.cu)
+ftq_status cuda_decode_check(const ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
+                             const ftq_decode_op *op, ftq_op_requirements *out_req);
+ftq_status cuda_decode_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, const ::ftq_cuda_tensor *w,
+                            const ftq_decode_op *op);
+ftq_status cuda_get_rows_check(const ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
+                               const ftq_get_rows_op *op, ftq_op_requirements *out_req);
+ftq_status cuda_get_rows_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, const ::ftq_cuda_tensor *w,
+                              const ftq_get_rows_op *op);
+
+struct CudaScratchArena;
+
+// Quantize act & W8A8 GEMM (ftq_cuda_gemm_i8.cu)
+ftq_status cuda_quantize_x_i8_device(
+    ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w, uint32_t batch, uint32_t cols,
+    const void *d_x, uint32_t x_dtype, ptrdiff_t x_row_stride_bytes,
+    int8_t *d_qx, float *d_x_scales, ftq_act_i8_desc *out_act_desc,
+    cudaStream_t stream);
+ftq_status cuda_gemm_i8_device(
+    ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w, uint32_t batch,
+    const int8_t *d_qx, const float *d_x_scales, const ftq_act_i8_desc *act,
+    float *d_y, ptrdiff_t y_row_stride_bytes, uint32_t prec_flags,
+    cudaStream_t stream, CudaScratchArena *arena = nullptr);
+ftq_status cuda_quantize_act_check(const ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w_rot_ref,
+                                   const ftq_quantize_act_op *op, ftq_op_requirements *out_req);
+ftq_status cuda_quantize_act_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, const ::ftq_cuda_tensor *w_rot_ref,
+                                  const ftq_quantize_act_op *op);
+
+// Dense GEMV / GEMM (ftq_cuda_gemm.cu)
+ftq_status cuda_gemv_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
+                                const uint16_t *d_x, uint16_t *d_y, cudaStream_t stream,
+                                uint32_t prec_flags = FTQ_PREC_ALLOW_FP16,
+                                CudaScratchArena *arena = nullptr);
+ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
+                                uint32_t batch, const uint16_t *d_x, ptrdiff_t x_row_stride_bytes,
+                                uint16_t *d_y, ptrdiff_t y_row_stride_bytes,
+                                uint32_t prec_flags, cudaStream_t stream,
+                                CudaScratchArena *arena = nullptr);
+ftq_status cuda_gemm_f32_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
+                                uint32_t batch, const float *d_x, ptrdiff_t x_row_stride_bytes,
+                                float *d_y, ptrdiff_t y_row_stride_bytes,
+                                uint32_t prec_flags, cudaStream_t stream,
+                                CudaScratchArena *arena = nullptr);
+
+// Fused Epilogue & Linear vtable dispatch (ftq_cuda_gemm_fused.cu)
+ftq_status cuda_gemm_f32_device_with_epilogue(
+    ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w_up, const ::ftq_cuda_tensor *w_gate,
+    uint32_t batch, const float *d_x, ptrdiff_t x_row_stride_bytes,
+    float *d_y, ptrdiff_t y_row_stride_bytes, uint32_t prec_flags,
+    const ftq_epilogue *epilogue, cudaStream_t stream, CudaScratchArena *arena = nullptr);
+ftq_status cuda_moe_gemm_f32_device(
+    ::ftq_cuda_ctx *ctx, const ::ftq_cuda_moe_table *tbl,
+    uint32_t n_tokens, uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    uint32_t prec_flags, uint32_t moe_flags,
+    const int32_t *d_ids, uint64_t ids_slot_stride_bytes, uint64_t ids_token_stride_bytes,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, uint64_t x_slot_stride_bytes, uint64_t x_token_stride_bytes,
+    float *d_y, uint64_t y_slot_stride_bytes, uint64_t y_token_stride_bytes,
+    cudaStream_t stream, CudaScratchArena *arena = nullptr);
+ftq_status cuda_moe_gemm_f32_device_with_epilogue(
+    ::ftq_cuda_ctx *ctx, const ::ftq_cuda_moe_table *tbl, const ::ftq_cuda_moe_table *tbl_gate,
+    uint32_t n_tokens, uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    uint32_t prec_flags, uint32_t moe_flags,
+    const int32_t *d_ids, uint64_t ids_slot_stride_bytes, uint64_t ids_token_stride_bytes,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, uint64_t x_slot_stride_bytes, uint64_t x_token_stride_bytes,
+    float *d_y, uint64_t y_slot_stride_bytes, uint64_t y_token_stride_bytes,
+    const ftq_epilogue *epilogue, cudaStream_t stream, CudaScratchArena *arena = nullptr);
+ftq_status cuda_moe_gemm_f32_weighted_reduce(
+    ::ftq_cuda_ctx *ctx, const ::ftq_cuda_moe_table *tbl,
+    uint32_t n_tokens, uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    uint32_t prec_flags, uint32_t moe_flags,
+    const int32_t *d_ids, uint64_t ids_slot_stride_bytes, uint64_t ids_token_stride_bytes,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, uint64_t x_slot_stride_bytes, uint64_t x_token_stride_bytes,
+    const float *d_probs, uint64_t probs_slot_stride_bytes, uint64_t probs_token_stride_bytes,
+    const float *d_residual, uint64_t residual_row_stride_bytes,
+    float *d_y, uint64_t y_token_stride_bytes,
+    cudaStream_t stream);
+ftq_status cuda_linear_check(const ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
+                             const ftq_linear_op *op, ftq_op_requirements *out_req);
+ftq_status cuda_linear_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, const ::ftq_cuda_tensor *w,
+                            const ftq_linear_op *op);
+
+// MoE table & MoE dispatch (ftq_cuda_moe_table.cu, ftq_cuda_moe_gemm.cu, ftq_cuda_moe_grouped.cu)
+ftq_status cuda_moe_table_create(::ftq_cuda_ctx *ctx, const ftq_moe_table_desc *desc,
+                                 ::ftq_cuda_moe_bundle **out_bundle, ftq_moe_table_info *out_info);
+ftq_status cuda_moe_table_get_info(const ::ftq_cuda_ctx *ctx, const ::ftq_cuda_moe_bundle *bundle,
+                                   uint32_t part, ftq_moe_table_info *out_info);
+void cuda_moe_table_destroy(::ftq_cuda_ctx *ctx, ::ftq_cuda_moe_bundle *bundle);
+ftq_status cuda_moe_routed_check(const ::ftq_cuda_ctx *ctx, ftq_projection proj,
+                                 const ftq_moe_routed_op *op, ftq_op_requirements *out_req);
+ftq_status cuda_moe_routed_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, ftq_projection proj,
+                                const ftq_moe_routed_op *op);
+ftq_status cuda_moe_grouped_check(const ::ftq_cuda_ctx *ctx, const ftq_moe_grouped_op *op,
+                                  ftq_op_requirements *out_req);
+ftq_status cuda_moe_grouped_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, const ftq_moe_grouped_op *op);
+
+struct CudaScratchArena {
+    ::ftq_cuda_ctx *ctx = nullptr;
+    cudaStream_t stream = nullptr;
+    uint8_t *caller_base = nullptr;
+    size_t caller_size = 0u;
+    size_t caller_off = 0u;
+    bool has_caller = false;
+    bool caller_unsized = false;
+    std::vector<void *> owned_chunks;
+
+    CudaScratchArena(::ftq_cuda_ctx *c, const ftq_cmd *cmd, cudaStream_t s)
+        : ctx(c), stream(s) {
+        if (cmd && cmd->scratch.handle != 0u) {
+            has_caller = true;
+            caller_base = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(cmd->scratch.handle)) +
+                          static_cast<size_t>(cmd->scratch.offset);
+            caller_unsized = (cmd->scratch.size == FTQ_BUF_UNSIZED);
+            caller_size = static_cast<size_t>(cmd->scratch.size);
+        }
+    }
+
+    ~CudaScratchArena() {
+        (void)release();
+    }
+
+    ftq_status alloc(size_t bytes, void **out_ptr, size_t align = 256u) {
+        if (!out_ptr) return FTQ_ERROR_INVALID_ARG;
+        *out_ptr = nullptr;
+        if (bytes == 0u) return FTQ_OK;
+        if (has_caller) {
+            const uintptr_t base_addr = reinterpret_cast<uintptr_t>(caller_base);
+            const uintptr_t cur_addr = base_addr + caller_off;
+            const uintptr_t mask = align > 1u ? (align - 1u) : 0u;
+            const uintptr_t aligned_addr = (cur_addr + mask) & ~mask;
+            const size_t aligned_off = static_cast<size_t>(aligned_addr - base_addr);
+            size_t next_off = 0u;
+            if (!ftq_internal::safe_add_size(aligned_off, bytes, &next_off)) return FTQ_ERROR_SCRATCH_TOO_SMALL;
+            if (!caller_unsized && next_off > caller_size) return FTQ_ERROR_SCRATCH_TOO_SMALL;
+            caller_off = next_off;
+            *out_ptr = reinterpret_cast<void *>(aligned_addr);
+            return FTQ_OK;
+        }
+        void *p = nullptr;
+        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &p, bytes, stream));
+        try {
+            owned_chunks.push_back(p);
+        } catch (const std::bad_alloc &) {
+            (void)free_scratch_async(ctx, p, stream);
+            return FTQ_ERROR_OUT_OF_MEMORY;
+        }
+        *out_ptr = p;
+        return FTQ_OK;
+    }
+
+    template<class T>
+    ftq_status alloc_typed(size_t count, T **out_ptr, size_t align = 256u) {
+        *out_ptr = nullptr;
+        if (count == 0u) return FTQ_OK;
+        size_t bytes = 0u;
+        if (!ftq_internal::safe_mul_size(count, sizeof(T), &bytes)) return FTQ_ERROR_BAD_SHAPE;
+        void *p = nullptr;
+        FTQ_RETURN_IF_ERROR(alloc(bytes, &p, align));
+        *out_ptr = static_cast<T *>(p);
+        return FTQ_OK;
+    }
+
+    ftq_status release() {
+        ftq_status first_err = FTQ_OK;
+        for (size_t i = owned_chunks.size(); i > 0u; --i) {
+            ftq_status st = free_scratch_async(ctx, owned_chunks[i - 1u], stream);
+            if (first_err == FTQ_OK && st != FTQ_OK) first_err = st;
+        }
+        owned_chunks.clear();
+        return first_err;
+    }
+};
 
 // Cross-TU internal kernel launchers implemented in ftq_cuda_gemm_i8.cu
 bool try_launch_gemm_w8a8_bn64_bm64(

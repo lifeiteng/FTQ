@@ -177,21 +177,17 @@ ftq_status encoder_bind_and_dispatch(ftq_vulkan_encoder *enc,
     return FTQ_OK;
 }
 
-} // namespace ftq_vulkan_internal
-
-extern "C" {
-
-FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_create(ftq_vulkan_ctx *ctx, ftq_vulkan_encoder **out_enc) {
+ftq_status vk_encoder_create_impl(ftq_vulkan_ctx *ctx, ftq_vk_encoder **out_enc) {
     if (!ctx || !out_enc) return FTQ_ERROR_INVALID_ARG;
     *out_enc = nullptr;
-    ftq_vulkan_encoder *enc = new (std::nothrow) ftq_vulkan_encoder();
+    ftq_vk_encoder *enc = new (std::nothrow) ftq_vk_encoder();
     if (!enc) return FTQ_ERROR_OUT_OF_MEMORY;
     enc->owner = ctx;
     *out_enc = enc;
     return FTQ_OK;
 }
 
-FTQ_VULKAN_API void ftq_vulkan_encoder_destroy(ftq_vulkan_encoder *enc) {
+void vk_encoder_destroy_impl(ftq_vk_encoder *enc) {
     if (!enc) return;
     ftq_vulkan_ctx *ctx = enc->owner;
     enc->used_scratches.clear();
@@ -207,7 +203,7 @@ FTQ_VULKAN_API void ftq_vulkan_encoder_destroy(ftq_vulkan_encoder *enc) {
     delete enc;
 }
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_begin(ftq_vulkan_encoder *enc, VkCommandBuffer cmd_buf) {
+ftq_status vk_encoder_begin_impl(ftq_vk_encoder *enc, VkCommandBuffer cmd_buf) {
     if (!enc || cmd_buf == VK_NULL_HANDLE) return FTQ_ERROR_INVALID_ARG;
     if (enc->recording) return FTQ_ERROR_INVALID_ARG;
     enc->cmd = cmd_buf;
@@ -218,7 +214,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_begin(ftq_vulkan_encoder *enc, VkCo
     return FTQ_OK;
 }
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_set_scratch(ftq_vulkan_encoder *enc, ftq_vulkan_buffer scratch) {
+ftq_status vk_encoder_set_scratch_impl(ftq_vk_encoder *enc, ftq_vulkan_buffer scratch) {
     if (!enc || !enc->recording) return FTQ_ERROR_INVALID_ARG;
     if (scratch.buffer == VK_NULL_HANDLE) {
         if (scratch.offset != 0u || scratch.size != 0u) return FTQ_ERROR_INVALID_ARG;
@@ -227,6 +223,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_set_scratch(ftq_vulkan_encoder *enc
         enc->user_scratch_needs_barrier = false;
         return FTQ_OK;
     }
+    if (scratch.size == 0u) return FTQ_ERROR_INVALID_ARG;
     VkDeviceSize req_align = std::max<VkDeviceSize>(enc->owner->info.min_storage_buffer_offset_alignment, 16u);
     if ((scratch.offset % req_align) != 0u) {
         return FTQ_ERROR_BAD_ALIGNMENT;
@@ -237,14 +234,14 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_set_scratch(ftq_vulkan_encoder *enc
     return FTQ_OK;
 }
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_end(ftq_vulkan_encoder *enc) {
+ftq_status vk_encoder_end_impl(ftq_vk_encoder *enc) {
     if (!enc || !enc->recording) return FTQ_ERROR_INVALID_ARG;
     enc->cmd = VK_NULL_HANDLE;
     enc->recording = false;
     return FTQ_OK;
 }
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_retire(ftq_vulkan_encoder *enc) {
+ftq_status vk_encoder_retire_impl(ftq_vk_encoder *enc) {
     if (!enc) return FTQ_ERROR_INVALID_ARG;
     if (enc->recording) return FTQ_ERROR_INVALID_ARG;
     ftq_vulkan_ctx *ctx = enc->owner;
@@ -271,43 +268,41 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_retire(ftq_vulkan_encoder *enc) {
     return FTQ_OK;
 }
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_workspace_size(const ftq_vulkan_ctx *ctx, uint32_t op,
-                                                    const ftq_vulkan_tensor *w, uint32_t batch,
-                                                    uint32_t flags, size_t *out_bytes, size_t *out_align) {
-    if (!ctx || !out_bytes || !out_align) return FTQ_ERROR_INVALID_ARG;
-    *out_bytes = 0u;
-    *out_align = static_cast<size_t>(std::max<uint64_t>(ctx->info.min_storage_buffer_offset_alignment, 16u));
-    switch (op) {
-    case FTQ_VULKAN_OP_FWHT:
-        return FTQ_OK;
-    case FTQ_VULKAN_OP_DECODE:
-        if (!w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-        if (w->is_row_tile) {
-            *out_bytes = size_t(w->fmt.rows) * w->fmt.cols * sizeof(float);
-        } else if (!(flags & FTQ_DECODE_KEEP_ROTATED) && w->has_rot_out) {
-            *out_bytes = size_t(w->pr) * w->pc * sizeof(float);
-        }
-        return FTQ_OK;
-    case FTQ_VULKAN_OP_DEQUANT_I8:
-        if (!w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-        *out_bytes = size_t((flags & FTQ_DECODE_PADDED) ? w->pr : w->fmt.rows) * 16u;
-        return FTQ_OK;
-    case FTQ_VULKAN_OP_GET_ROWS:
-        return FTQ_OK;
-    case FTQ_VULKAN_OP_GEMV:
-        if (!w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-        *out_bytes = (size_t(w->pc) + 2u * size_t(w->pr)) * sizeof(float) + 512u;
-        return FTQ_OK;
-    case FTQ_VULKAN_OP_GEMM:
-        if (!w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-        *out_bytes = (size_t(std::max<uint32_t>(batch, 1u)) * (size_t(w->pc) + 2u * size_t(w->pr)) +
-                      size_t(w->pr) * w->pc) * sizeof(float) + 1024u;
-        return FTQ_OK;
-    case FTQ_VULKAN_OP_MOE_GEMM:
-        return FTQ_ERROR_UNSUPPORTED;
-    default:
-        return FTQ_ERROR_UNSUPPORTED;
+} // namespace ftq_vulkan_internal
+
+extern "C" {
+
+FTQ_VULKAN_API ftq_status ftq_vk_encoder_create(ftq_ctx *ctx, ftq_vk_encoder **out_enc) {
+    if (out_enc) *out_enc = nullptr;
+    if (!ctx || ctx->magic != FTQ_CTX_MAGIC || !ctx->vtbl || ctx->backend != FTQ_BACKEND_VULKAN || !ctx->impl || !out_enc) {
+        return FTQ_ERROR_INVALID_ARG;
     }
+    return vk_encoder_create_impl(static_cast<ftq_vulkan_ctx *>(ctx->impl), out_enc);
+}
+
+FTQ_VULKAN_API void ftq_vk_encoder_destroy(ftq_vk_encoder *enc) {
+    vk_encoder_destroy_impl(enc);
+}
+
+FTQ_VULKAN_API ftq_status ftq_vk_encoder_begin(ftq_vk_encoder *enc, VkCommandBuffer cmd_buf) {
+    return vk_encoder_begin_impl(enc, cmd_buf);
+}
+
+FTQ_VULKAN_API ftq_status ftq_vk_encoder_set_scratch(ftq_vk_encoder *enc, ftq_buf scratch) {
+    if (scratch.handle == 0u) {
+        if (scratch.offset != 0u || scratch.size != 0u) return FTQ_ERROR_INVALID_ARG;
+        return vk_encoder_set_scratch_impl(enc, ftq_vulkan_buffer_null());
+    }
+    if (scratch.size == 0u) return FTQ_ERROR_INVALID_ARG;
+    return vk_encoder_set_scratch_impl(enc, vk_buf_from_ftq_buf(scratch));
+}
+
+FTQ_VULKAN_API ftq_status ftq_vk_encoder_end(ftq_vk_encoder *enc) {
+    return vk_encoder_end_impl(enc);
+}
+
+FTQ_VULKAN_API ftq_status ftq_vk_encoder_retire(ftq_vk_encoder *enc) {
+    return vk_encoder_retire_impl(enc);
 }
 
 } // extern "C"

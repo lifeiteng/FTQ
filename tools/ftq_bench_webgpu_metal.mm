@@ -17,7 +17,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 struct MetalNativeImpl {
-    ftq_metal_ctx *ctx = nullptr;
+    ftq_ctx *ctx = nullptr;
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
 };
@@ -106,31 +106,46 @@ namespace ftq_bench_wgpu {
 
 bool native_init(int /*cuda_device*/, NativeRunner &out) {
     auto *m = new MetalNativeImpl();
-    if (ftq_metal_create(&m->ctx) != FTQ_OK || !m->ctx) {
+    if (ftq_ctx_create_metal(nil, &m->ctx) != FTQ_OK || !m->ctx) {
         delete m;
         return false;
     }
     m->dev = (__bridge id<MTLDevice>)ftq_metal_device(m->ctx);
     m->queue = [m->dev newCommandQueue];
     if (!m->dev || !m->queue) {
-        ftq_metal_destroy(m->ctx);
+        ftq_ctx_destroy(m->ctx);
         delete m;
         return false;
     }
+    ftq_ctx_info info{};
+    ftq_ctx_info_init(&info);
+    ftq_ctx_get_info(m->ctx, &info);
     out.impl = m;
     out.backend_name = "Metal";
-    out.device_name = ftq_metal_device_name(m->ctx) ? ftq_metal_device_name(m->ctx) : "Apple Metal";
+    out.device_name = info.device_name[0] ? info.device_name : "Apple Metal";
     return true;
 }
 
 void native_destroy(NativeRunner &r) {
     auto *m = static_cast<MetalNativeImpl *>(r.impl);
     if (m) {
-        if (m->ctx) ftq_metal_destroy(m->ctx);
+        if (m->ctx) ftq_ctx_destroy(m->ctx);
         delete m;
     }
     r.impl = nullptr;
 }
+
+namespace {
+
+bool bind_host_weight(MetalNativeImpl *m, const ftq_tensor *w, ftq_weight **out_wt) {
+    ftq_weight_bind_desc bd{};
+    ftq_weight_bind_desc_init(&bd);
+    bd.flags = FTQ_BIND_FROM_HOST_TENSOR;
+    bd.host_tensor = w;
+    return ftq_weight_bind(m->ctx, &bd, out_wt) == FTQ_OK;
+}
+
+} // namespace
 
 bool native_bench_gemv_f32(
     NativeRunner &r, const ftq_tensor *w,
@@ -138,8 +153,8 @@ bool native_bench_gemv_f32(
     uint32_t batch_submit, uint32_t warmup, uint32_t iters,
     std::vector<float> &out_y, NativeStats &stats) {
     auto *m = static_cast<MetalNativeImpl *>(r.impl);
-    ftq_metal_tensor *mt = nullptr;
-    if (ftq_metal_tensor_create(m->ctx, w, &mt) != FTQ_OK) return false;
+    ftq_weight *wt = nullptr;
+    if (!bind_host_weight(m, w, &wt)) return false;
 
     const size_t rows = w->fmt.rows;
     const size_t x_bytes = x.size() * sizeof(float);
@@ -147,22 +162,33 @@ bool native_bench_gemv_f32(
     id<MTLBuffer> bx = [m->dev newBufferWithBytes:x.data() length:x_bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> by = [m->dev newBufferWithLength:y_bytes options:MTLResourceStorageModeShared];
 
+    ftq_linear_op op{};
+    ftq_linear_op_init(&op);
+    op.batch = 1u;
+    op.x_dtype = FTQ_DTYPE_F32;
+    op.y_dtype = FTQ_DTYPE_F32;
+    op.prec_flags = FTQ_PREC_F32;
+    op.x = ftq_buf_mtl((__bridge void *)bx, 0u, [bx length]);
+    op.y = ftq_buf_mtl((__bridge void *)by, 0u, [by length]);
+
     bool ok = run_metal_timed(m, batch_submit, warmup, iters, true, [&](id<MTLCommandBuffer> cb) {
-        return ftq_metal_encode_gemv_f32(m->ctx, mt, (__bridge void *)cb, (__bridge void *)bx, 0, (__bridge void *)by, 0);
+        ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+        return ftq_linear(m->ctx, &cmd, wt, &op);
     }, stats);
 
     if (ok && stats.supported) {
         // Re-run single clean pass to capture deterministic output
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [m->queue commandBuffer];
-            ftq_metal_encode_gemv_f32(m->ctx, mt, (__bridge void *)cb, (__bridge void *)bx, 0, (__bridge void *)by, 0);
+            ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+            ftq_linear(m->ctx, &cmd, wt, &op);
             [cb commit];
             [cb waitUntilCompleted];
         }
         out_y.resize(rows);
         std::memcpy(out_y.data(), [by contents], y_bytes);
     }
-    ftq_metal_tensor_destroy(mt);
+    ftq_weight_destroy(wt);
     return ok;
 }
 
@@ -172,8 +198,8 @@ bool native_bench_gemv_f16(
     uint32_t batch_submit, uint32_t warmup, uint32_t iters,
     std::vector<uint16_t> &out_y16, NativeStats &stats) {
     auto *m = static_cast<MetalNativeImpl *>(r.impl);
-    ftq_metal_tensor *mt = nullptr;
-    if (ftq_metal_tensor_create(m->ctx, w, &mt) != FTQ_OK) return false;
+    ftq_weight *wt = nullptr;
+    if (!bind_host_weight(m, w, &wt)) return false;
 
     const size_t rows = w->fmt.rows;
     const size_t x_bytes = x16.size() * sizeof(uint16_t);
@@ -181,32 +207,43 @@ bool native_bench_gemv_f16(
     id<MTLBuffer> bx = [m->dev newBufferWithBytes:x16.data() length:x_bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> by = [m->dev newBufferWithLength:y_bytes options:MTLResourceStorageModeShared];
 
+    ftq_linear_op op{};
+    ftq_linear_op_init(&op);
+    op.batch = 1u;
+    op.x_dtype = FTQ_DTYPE_F16;
+    op.y_dtype = FTQ_DTYPE_F16;
+    op.prec_flags = FTQ_PREC_F32;
+    op.x = ftq_buf_mtl((__bridge void *)bx, 0u, [bx length]);
+    op.y = ftq_buf_mtl((__bridge void *)by, 0u, [by length]);
+
     bool ok = run_metal_timed(m, batch_submit, warmup, iters, true, [&](id<MTLCommandBuffer> cb) {
-        return ftq_metal_encode_gemv_f16(m->ctx, mt, (__bridge void *)cb, (__bridge void *)bx, 0, (__bridge void *)by, 0);
+        ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+        return ftq_linear(m->ctx, &cmd, wt, &op);
     }, stats);
 
     if (ok && stats.supported) {
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [m->queue commandBuffer];
-            ftq_metal_encode_gemv_f16(m->ctx, mt, (__bridge void *)cb, (__bridge void *)bx, 0, (__bridge void *)by, 0);
+            ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+            ftq_linear(m->ctx, &cmd, wt, &op);
             [cb commit];
             [cb waitUntilCompleted];
         }
         out_y16.resize(rows);
         std::memcpy(out_y16.data(), [by contents], y_bytes);
     }
-    ftq_metal_tensor_destroy(mt);
+    ftq_weight_destroy(wt);
     return ok;
 }
 
 bool native_bench_gemm_f32(
     NativeRunner &r, const ftq_tensor *w, uint32_t batch,
-    const std::vector<float> &x, uint32_t gemm_flags,
+    const std::vector<float> &x, uint32_t prec_flags,
     uint32_t batch_submit, uint32_t warmup, uint32_t iters,
     std::vector<float> &out_y, NativeStats &stats) {
     auto *m = static_cast<MetalNativeImpl *>(r.impl);
-    ftq_metal_tensor *mt = nullptr;
-    if (ftq_metal_tensor_create(m->ctx, w, &mt) != FTQ_OK) return false;
+    ftq_weight *wt = nullptr;
+    if (!bind_host_weight(m, w, &wt)) return false;
 
     const size_t rows = w->fmt.rows;
     const size_t x_bytes = x.size() * sizeof(float);
@@ -214,23 +251,32 @@ bool native_bench_gemm_f32(
     id<MTLBuffer> bx = [m->dev newBufferWithBytes:x.data() length:x_bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> by = [m->dev newBufferWithLength:y_bytes options:MTLResourceStorageModeShared];
 
+    ftq_linear_op op{};
+    ftq_linear_op_init(&op);
+    op.batch = batch;
+    op.x_dtype = FTQ_DTYPE_F32;
+    op.y_dtype = FTQ_DTYPE_F32;
+    op.prec_flags = prec_flags;
+    op.x = ftq_buf_mtl((__bridge void *)bx, 0u, [bx length]);
+    op.y = ftq_buf_mtl((__bridge void *)by, 0u, [by length]);
+
     bool ok = run_metal_timed(m, batch_submit, warmup, iters, false, [&](id<MTLCommandBuffer> cb) {
-        return ftq_metal_encode_gemm_f32(m->ctx, mt, (__bridge void *)cb, batch,
-                                         (__bridge void *)bx, 0, 0, (__bridge void *)by, 0, 0, gemm_flags);
+        ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+        return ftq_linear(m->ctx, &cmd, wt, &op);
     }, stats);
 
     if (ok && stats.supported) {
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [m->queue commandBuffer];
-            ftq_metal_encode_gemm_f32(m->ctx, mt, (__bridge void *)cb, batch,
-                                      (__bridge void *)bx, 0, 0, (__bridge void *)by, 0, 0, gemm_flags);
+            ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+            ftq_linear(m->ctx, &cmd, wt, &op);
             [cb commit];
             [cb waitUntilCompleted];
         }
         out_y.resize(size_t(batch) * rows);
         std::memcpy(out_y.data(), [by contents], y_bytes);
     }
-    ftq_metal_tensor_destroy(mt);
+    ftq_weight_destroy(wt);
     return ok;
 }
 
@@ -244,12 +290,21 @@ bool native_bench_fwht_f32(
     id<MTLBuffer> bd = [m->dev newBufferWithBytes:data_in.data() length:d_bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> bs = signs.empty() ? nil : [m->dev newBufferWithBytes:signs.data() length:signs.size() options:MTLResourceStorageModeShared];
 
+    ftq_fwht128_op op{};
+    ftq_fwht128_op_init(&op);
+    op.dtype = FTQ_DTYPE_F32;
+    op.batch = batch;
+    op.padded_width = width;
+    op.pre_sign = pre_sign;
+    op.data = ftq_buf_mtl((__bridge void *)bd, 0u, [bd length]);
+    op.signs = bs ? ftq_buf_mtl((__bridge void *)bs, 0u, [bs length]) : ftq_buf_null();
+
     // Capture reference on fresh buffer first (FWHT is in-place)
     {
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [m->queue commandBuffer];
-            if (ftq_metal_encode_fwht128_batch_f32(m->ctx, (__bridge void *)cb, (__bridge void *)bd, 0,
-                                                   batch, width, (__bridge void *)bs, 0, pre_sign) != FTQ_OK) {
+            ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+            if (ftq_fwht128(m->ctx, &cmd, &op) != FTQ_OK) {
                 return false;
             }
             [cb commit];
@@ -260,8 +315,8 @@ bool native_bench_fwht_f32(
     }
 
     bool ok = run_metal_timed(m, batch_submit, warmup, iters, false, [&](id<MTLCommandBuffer> cb) {
-        return ftq_metal_encode_fwht128_batch_f32(m->ctx, (__bridge void *)cb, (__bridge void *)bd, 0,
-                                                  batch, width, (__bridge void *)bs, 0, pre_sign);
+        ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+        return ftq_fwht128(m->ctx, &cmd, &op);
     }, stats);
     return ok;
 }
@@ -272,24 +327,31 @@ bool native_bench_get_rows_f32(
     uint32_t batch_submit, uint32_t warmup, uint32_t iters,
     std::vector<float> &out_dst, NativeStats &stats) {
     auto *m = static_cast<MetalNativeImpl *>(r.impl);
-    ftq_metal_tensor *mt = nullptr;
-    if (ftq_metal_tensor_create(m->ctx, w, &mt) != FTQ_OK) return false;
+    ftq_weight *wt = nullptr;
+    if (!bind_host_weight(m, w, &wt)) return false;
 
     const uint32_t n_rows = uint32_t(row_ids.size());
     const size_t d_bytes = size_t(n_rows) * w->fmt.cols * sizeof(float);
     id<MTLBuffer> bid = [m->dev newBufferWithBytes:row_ids.data() length:row_ids.size() * sizeof(int32_t) options:MTLResourceStorageModeShared];
     id<MTLBuffer> bdst = [m->dev newBufferWithLength:d_bytes options:MTLResourceStorageModeShared];
 
+    ftq_get_rows_op op{};
+    ftq_get_rows_op_init(&op);
+    op.n_rows = n_rows;
+    op.dst_dtype = FTQ_DTYPE_F32;
+    op.row_ids = ftq_buf_mtl((__bridge void *)bid, 0u, [bid length]);
+    op.dst = ftq_buf_mtl((__bridge void *)bdst, 0u, [bdst length]);
+
     bool ok = run_metal_timed(m, batch_submit, warmup, iters, false, [&](id<MTLCommandBuffer> cb) {
-        return ftq_metal_encode_get_rows_f32(m->ctx, mt, (__bridge void *)cb,
-                                             (__bridge void *)bid, 0, n_rows, (__bridge void *)bdst, 0, 0);
+        ftq_cmd cmd = ftq_cmd_metal((__bridge void *)cb, nil, ftq_buf_null(), FTQ_CMD_DEFAULT);
+        return ftq_get_rows(m->ctx, &cmd, wt, &op);
     }, stats);
 
     if (ok && stats.supported) {
         out_dst.resize(size_t(n_rows) * w->fmt.cols);
         std::memcpy(out_dst.data(), [bdst contents], d_bytes);
     }
-    ftq_metal_tensor_destroy(mt);
+    ftq_weight_destroy(wt);
     return ok;
 }
 

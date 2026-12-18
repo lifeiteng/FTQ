@@ -25,11 +25,12 @@ struct InflightClaimToken {
     }
 };
 
-bool encode_stored_matrix_decode_f32(Command cmd, const ftq_metal_tensor *w, Buffer out) {
-    Encoder e = [cmd computeCommandEncoder];
+static bool encode_stored_matrix_decode_f32(const ftq_metal_ctx *c, Command cmd, const ftq_metal_tensor *w, Buffer out) {
+    bool enc_owned = true, enc_conc = false;
+    Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
     if (!e)
         return false;
-    uint32_t tiles = w->pc / 16;
+    uint32_t tiles = w->pc / 16u;
     [e setComputePipelineState:w->decode_f32_stored];
     [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
     [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
@@ -37,15 +38,16 @@ bool encode_stored_matrix_decode_f32(Command cmd, const ftq_metal_tensor *w, Buf
     [e setBuffer:w->scales offset:0 atIndex:3];
     [e setBuffer:out offset:0 atIndex:4];
     [e setBytes:&tiles length:sizeof(tiles) atIndex:5];
-    dispatch(e, (tiles + 7u) / 8u, w->pr / 16u, 128u);
+    dispatch_end(e, enc_owned, (tiles + 7u) / 8u, w->pr / 16u, 128u);
     return true;
 }
 
-bool encode_rot_in_matrix_decode_f32(Command cmd, const ftq_metal_tensor *w, Buffer out) {
-    Encoder e = [cmd computeCommandEncoder];
+static bool encode_rot_in_matrix_decode_f32(const ftq_metal_ctx *c, Command cmd, const ftq_metal_tensor *w, Buffer out) {
+    bool enc_owned = true, enc_conc = false;
+    Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
     if (!e)
         return false;
-    uint32_t tiles = w->pc / 16;
+    uint32_t tiles = w->pc / 16u;
     [e setComputePipelineState:w->decode_f32_rot_in];
     [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
     [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
@@ -54,13 +56,8 @@ bool encode_rot_in_matrix_decode_f32(Command cmd, const ftq_metal_tensor *w, Buf
     [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:4];
     [e setBuffer:out offset:0 atIndex:5];
     [e setBytes:&tiles length:sizeof(tiles) atIndex:6];
-    dispatch(e, w->pc / 128u, w->pr / 16u, 128u);
+    dispatch_end(e, enc_owned, w->pc / 128u, w->pr / 16u, 128u);
     return true;
-}
-
-Buffer matrix(ftq_metal_ctx *c, const ftq_metal_tensor *w) {
-    size_t elements = size_t(w->pr) * w->pc;
-    return elements <= c->device.maxBufferLength / 4 ? allocate(c, elements * 4) : nil;
 }
 } // namespace
 
@@ -186,13 +183,13 @@ static Buffer prepare_i8_row_params_async(ftq_metal_ctx *c, const ftq_metal_tens
     return target;
 }
 
-ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor *w,
-                                       void *mtl_cmd_buf,
-                                       void *mtl_buf_q8, size_t off_q8,
-                                       ptrdiff_t dst_row_stride_bytes,
-                                       void *mtl_buf_scales, size_t off_scales,
-                                       uint32_t decode_flags) {
-    if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_q8 || !mtl_buf_scales)
+static ftq_status encode_dequant_i8_impl(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                          Command cmd,
+                                          void *mtl_buf_q8, size_t off_q8,
+                                          ptrdiff_t dst_row_stride_bytes,
+                                          void *mtl_buf_scales, size_t off_scales,
+                                          uint32_t decode_flags) {
+    if (!c || !w || w->owner != c || !cmd || !mtl_buf_q8 || !mtl_buf_scales)
         return FTQ_ERROR_INVALID_ARG;
     if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
     if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u)
@@ -208,7 +205,6 @@ ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor 
         !ftq_internal::safe_mul_size((size_t)out_rows, sizeof(float), &sc_span))
         return FTQ_ERROR_BAD_SHAPE;
     @autoreleasepool {
-        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
         id<MTLBuffer> bq = (__bridge id<MTLBuffer>)mtl_buf_q8;
         id<MTLBuffer> bs = (__bridge id<MTLBuffer>)mtl_buf_scales;
         if (cmd.device != c->device || bq.device != c->device || bs.device != c->device)
@@ -242,12 +238,12 @@ ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor 
     }
 }
 
-ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w,
-                                       void *mtl_cmd_buf,
-                                       void *mtl_buf_f16, size_t off_f16,
-                                       ptrdiff_t dst_row_stride_bytes,
-                                       uint32_t decode_flags) {
-    if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_f16)
+static ftq_status encode_decode_f16_impl(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                           Command cmd,
+                                           void *mtl_buf_f16, size_t off_f16,
+                                           ptrdiff_t dst_row_stride_bytes,
+                                           uint32_t decode_flags) {
+    if (!c || !w || w->owner != c || !cmd || !mtl_buf_f16)
         return FTQ_ERROR_INVALID_ARG;
     if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u)
         return FTQ_ERROR_UNSUPPORTED;
@@ -265,7 +261,6 @@ ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *c, const ftq_metal_tensor 
     if (!compute_2d_span(out_rows, out_cols, sizeof(uint16_t), dst_row_stride_bytes, &f16_span))
         return FTQ_ERROR_BAD_SHAPE;
     @autoreleasepool {
-        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
         id<MTLBuffer> bf = (__bridge id<MTLBuffer>)mtl_buf_f16;
         if (cmd.device != c->device || bf.device != c->device) return FTQ_ERROR_INVALID_ARG;
         if ((off_f16 & 1u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
@@ -375,12 +370,12 @@ ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *c, const ftq_metal_tensor 
     }
 }
 
-static ftq_status encode_fwht128_batch_impl(ftq_metal_ctx *c, void *mtl_cmd_buf,
+static ftq_status encode_fwht128_batch_impl(ftq_metal_ctx *c, Command cmd,
                                            void *mtl_buf_data, size_t off_data,
                                            uint32_t batch, uint32_t padded_width,
                                            void *mtl_buf_signs, size_t off_signs,
                                            int pre_sign, size_t elem_bytes, Pipeline pipe) {
-    if (!c || !mtl_cmd_buf || !mtl_buf_data)
+    if (!c || !cmd || !mtl_buf_data)
         return FTQ_ERROR_INVALID_ARG;
     if (batch == 0u || padded_width == 0u || (padded_width & 127u) != 0u)
         return FTQ_ERROR_BAD_SHAPE;
@@ -393,7 +388,6 @@ static ftq_status encode_fwht128_batch_impl(ftq_metal_ctx *c, void *mtl_cmd_buf,
     if ((off_data & (elem_bytes - 1u)) != 0u)
         return FTQ_ERROR_BAD_ALIGNMENT;
     @autoreleasepool {
-        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
         id<MTLBuffer> bd = (__bridge id<MTLBuffer>)mtl_buf_data;
         id<MTLBuffer> bs = mtl_buf_signs ? (__bridge id<MTLBuffer>)mtl_buf_signs : nil;
         if (cmd.device != c->device || bd.device != c->device)
@@ -431,45 +425,52 @@ static ftq_status encode_fwht128_batch_impl(ftq_metal_ctx *c, void *mtl_cmd_buf,
     }
 }
 
-ftq_status ftq_metal_encode_fwht128_batch_f32(ftq_metal_ctx *c, void *mtl_cmd_buf,
-                                              void *mtl_buf_data, size_t off_data,
-                                              uint32_t batch, uint32_t padded_width,
-                                              void *mtl_buf_signs, size_t off_signs,
-                                              int pre_sign) {
-    if (!c) return FTQ_ERROR_INVALID_ARG;
-    return encode_fwht128_batch_impl(c, mtl_cmd_buf, mtl_buf_data, off_data, batch, padded_width,
-                                     mtl_buf_signs, off_signs, pre_sign, sizeof(float), c->fwht);
-}
-
-ftq_status ftq_metal_encode_fwht128_batch_f16(ftq_metal_ctx *c, void *mtl_cmd_buf,
-                                              void *mtl_buf_data, size_t off_data,
-                                              uint32_t batch, uint32_t padded_width,
-                                              void *mtl_buf_signs, size_t off_signs,
-                                              int pre_sign) {
-    if (!c) return FTQ_ERROR_INVALID_ARG;
-    return encode_fwht128_batch_impl(c, mtl_cmd_buf, mtl_buf_data, off_data, batch, padded_width,
-                                     mtl_buf_signs, off_signs, pre_sign, sizeof(uint16_t), c->fwht16);
-}
-
-ftq_status ftq_metal_decode_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, float *dst, uint32_t flags) {
-    if (!c || !w || w->owner != c || !dst)
+static ftq_status encode_decode_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                           Command cmd,
+                                           void *mtl_buf_f32, size_t off_f32,
+                                           ptrdiff_t dst_row_stride_bytes,
+                                           uint32_t decode_flags) {
+    if (!c || !w || w->owner != c || !cmd || !mtl_buf_f32)
         return FTQ_ERROR_INVALID_ARG;
-    if ((flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u)
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u)
         return FTQ_ERROR_UNSUPPORTED;
-    const bool keep_rot = (flags & FTQ_DECODE_KEEP_ROTATED) != 0u;
-    const bool padded   = (flags & FTQ_DECODE_PADDED) != 0u;
+    const bool keep_rot = (decode_flags & FTQ_DECODE_KEEP_ROTATED) != 0u;
+    const bool padded   = (decode_flags & FTQ_DECODE_PADDED) != 0u;
     if (padded && !keep_rot) return FTQ_ERROR_INVALID_ARG;
+    const uint32_t out_rows = padded ? (w->is_row_tile ? w->fmt.rows : w->pr) : w->fmt.rows;
+    const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
+    ftq_status st = ftq_internal::validate_row_stride_bytes(dst_row_stride_bytes, sizeof(float), out_cols, out_rows);
+    if (st != FTQ_OK) return st;
+    const uint64_t stride_elems_64 = (uint64_t)(dst_row_stride_bytes / (ptrdiff_t)sizeof(float));
+    if (stride_elems_64 > UINT32_MAX) return FTQ_ERROR_BAD_SHAPE;
+    const uint32_t stride_elems = (uint32_t)stride_elems_64;
+    size_t f32_span = 0u;
+    if (!compute_2d_span(out_rows, out_cols, sizeof(float), dst_row_stride_bytes, &f32_span))
+        return FTQ_ERROR_BAD_SHAPE;
     @autoreleasepool {
-        Buffer a = matrix(c, w);
-        if (!a)
-            return FTQ_ERROR_OUT_OF_MEMORY;
-        Command cmd = [c->queue commandBuffer];
+        id<MTLBuffer> bd = (__bridge id<MTLBuffer>)mtl_buf_f32;
+        if (cmd.device != c->device || bd.device != c->device) return FTQ_ERROR_INVALID_ARG;
+        if ((off_f32 & 3u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+        if (!check_mtl_span(bd, c->device, off_f32, f32_span, 4u))
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
+        if ((bd == w->payload && ftq_internal::byte_ranges_overlap((uint64_t)off_f32, (uint64_t)f32_span,
+                                                                   (uint64_t)w->payload_offset_bytes,
+                                                                   (uint64_t)w->packed_payload_bytes)) ||
+            (bd == w->scales && ftq_internal::byte_ranges_overlap((uint64_t)off_f32, (uint64_t)f32_span,
+                                                                  0ull, (uint64_t)w->scales.length)) ||
+            (w->inSigns && bd == w->inSigns && ftq_internal::byte_ranges_overlap(
+                (uint64_t)off_f32, (uint64_t)f32_span, (uint64_t)w->inSignsOffset, (uint64_t)(w->pc / 8u))) ||
+            (w->outSigns && bd == w->outSigns && ftq_internal::byte_ranges_overlap(
+                (uint64_t)off_f32, (uint64_t)f32_span, (uint64_t)w->outSignsOffset, (uint64_t)(w->pr / 8u)))) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
         if (w->is_row_tile) {
-            Encoder e = [cmd computeCommandEncoder];
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
             if (!e) return FTQ_ERROR_BACKEND;
             RowTileCfg rcfg{};
-            rcfg.rows = w->fmt.rows;
-            rcfg.cols = w->pc;
+            rcfg.rows = out_rows;
+            rcfg.cols = out_cols;
             rcfg.pc = w->pc;
             rcfg.nc = w->row_tile_nc;
             rcfg.fb = w->row_tile_fb;
@@ -478,80 +479,63 @@ ftq_status ftq_metal_decode_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, flo
             rcfg.lut_shift = (w->lutEntries == FTQ_LUT_FIB1024) ? 21u : 22u;
             rcfg.lut_mask = w->lutEntries - 1u;
             rcfg.rot_in = (!keep_rot && w->inSigns) ? 1u : 0u;
-            rcfg.dst_stride_elems = w->pc;
+            rcfg.dst_stride_elems = stride_elems;
             [e setComputePipelineState:c->decodeRow128F32];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->lut32 offset:0 atIndex:1];
             [e setBuffer:w->scales offset:0 atIndex:2];
             [e setBuffer:(w->inSigns ? w->inSigns : w->scales) offset:(w->inSigns ? w->inSignsOffset : 0u) atIndex:3];
-            [e setBuffer:a offset:0 atIndex:4];
+            [e setBuffer:bd offset:off_f32 atIndex:4];
             [e setBytes:&rcfg length:sizeof(rcfg) atIndex:5];
-            dispatch(e, w->pc / FTQ_ROW_TILE_COLS, (w->fmt.rows + 7u) / 8u, 256u);
-            ftq_status st = finish(cmd);
-            if (st != FTQ_OK) return st;
-            auto *src = static_cast<const float *>(a.contents);
-            const uint32_t out_rows = w->fmt.rows;
-            const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
-            for (uint32_t r = 0; r < out_rows; ++r)
-                memcpy(dst + size_t(r) * out_cols, src + size_t(r) * w->pc, size_t(out_cols) * 4u);
+            dispatch_end(e, enc_owned, w->pc / FTQ_ROW_TILE_COLS, (out_rows + 7u) / 8u, 256u);
             return FTQ_OK;
         }
-        bool ok = (!keep_rot && w->inSigns) ? encode_rot_in_matrix_decode_f32(cmd, w, a)
-                                            : encode_stored_matrix_decode_f32(cmd, w, a);
-        if (!ok)
-            return FTQ_ERROR_BACKEND;
+
+        size_t elements = 0u, scratch_bytes = 0u;
+        if (!ftq_internal::safe_mul_size((size_t)w->pr, (size_t)w->pc, &elements) ||
+            !ftq_internal::safe_mul_size(elements, sizeof(float), &scratch_bytes))
+            return FTQ_ERROR_BAD_SHAPE;
+        Buffer a = (scratch_bytes <= c->device.maxBufferLength) ? checkout_scratch(c, cmd, scratch_bytes) : nil;
+        if (!a) return FTQ_ERROR_OUT_OF_MEMORY;
+        bool ok = (!keep_rot && w->inSigns) ? encode_rot_in_matrix_decode_f32(c, cmd, w, a)
+                                            : encode_stored_matrix_decode_f32(c, cmd, w, a);
+        if (!ok) return FTQ_ERROR_BACKEND;
+
+        bool enc_owned = true, enc_conc = false;
+        Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+        if (!e) return FTQ_ERROR_BACKEND;
+        stage_barrier(e, enc_conc, a);
         if (!keep_rot && w->outSigns) {
-            Encoder e = [cmd computeCommandEncoder];
-            if (!e) return FTQ_ERROR_BACKEND;
             uint32_t pc = w->pc;
             [e setComputePipelineState:c->fwhtColsF32];
             [e setBuffer:a offset:0 atIndex:0];
             [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:1];
             [e setBytes:&pc length:sizeof(pc) atIndex:2];
-            dispatch(e, w->pr / 128u, (w->pc + 31u) / 32u, 128u);
+            [e dispatchThreadgroups:MTLSizeMake(w->pr / 128u, (w->pc + 31u) / 32u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            stage_barrier(e, enc_conc, a);
         }
-        ftq_status st = finish(cmd);
-        if (st != FTQ_OK)
-            return st;
-        auto *src = static_cast<const float *>(a.contents);
-        const uint32_t out_rows = padded ? w->pr : w->fmt.rows;
-        const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
-        for (uint32_t r = 0; r < out_rows; ++r)
-            memcpy(dst + size_t(r) * out_cols, src + size_t(r) * w->pc, size_t(out_cols) * 4);
+        uint32_t dims[2] = {out_cols, out_rows};
+        uint64_t strides[2] = {(uint64_t)w->pc, (uint64_t)stride_elems};
+        [e setComputePipelineState:c->f32Copy2d];
+        [e setBuffer:a offset:0 atIndex:0];
+        [e setBuffer:bd offset:off_f32 atIndex:1];
+        [e setBytes:dims length:sizeof(dims) atIndex:2];
+        [e setBytes:strides length:sizeof(strides) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((out_cols + 15u) / 16u, (out_rows + 15u) / 16u, 1u)
+          threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        if (enc_owned) [e endEncoding];
         return FTQ_OK;
     }
 }
 
-ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor *w, int8_t *dst, float *scales) {
-    if (!c || !w || w->owner != c || !dst || !scales)
-        return FTQ_ERROR_INVALID_ARG;
-    const uint32_t out_rows = w->fmt.rows;
-    const uint32_t out_cols = w->fmt.cols;
-    @autoreleasepool {
-        Buffer q = allocate(c, size_t(out_rows) * out_cols);
-        Buffer sc = allocate(c, size_t(out_rows) * sizeof(float));
-        if (!q || !sc) return FTQ_ERROR_OUT_OF_MEMORY;
-        Command cmd = [c->queue commandBuffer];
-        ftq_status st = ftq_metal_encode_dequant_i8(c, w, (__bridge void *)cmd,
-                                                    (__bridge void *)q, 0, ptrdiff_t(out_cols),
-                                                    (__bridge void *)sc, 0, FTQ_DECODE_DEFAULT);
-        if (st != FTQ_OK) return st;
-        st = finish(cmd);
-        if (st == FTQ_OK) {
-            memcpy(dst, q.contents, size_t(out_rows) * out_cols);
-            memcpy(scales, sc.contents, size_t(out_rows) * sizeof(float));
-        }
-        return st;
-    }
-}
-
-ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w,
-                                         void *mtl_cmd_buf,
-                                         void *mtl_buf_row_ids, size_t off_row_ids,
-                                         uint32_t n_rows,
-                                         void *mtl_buf_dst, size_t off_dst,
-                                         ptrdiff_t dst_row_stride_bytes) {
-    if (!c || !w || w->owner != c || !mtl_cmd_buf) return FTQ_ERROR_INVALID_ARG;
+static ftq_status encode_get_rows_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                           Command cmd,
+                                           void *mtl_buf_row_ids, size_t off_row_ids,
+                                           uint32_t n_rows,
+                                           void *mtl_buf_dst, size_t off_dst,
+                                           ptrdiff_t dst_row_stride_bytes) {
+    if (!c || !w || w->owner != c || !cmd) return FTQ_ERROR_INVALID_ARG;
     if (!w->is_row_tile && w->outSigns) return FTQ_ERROR_UNSUPPORTED;
     if (n_rows == 0u) return FTQ_OK;
     if (!mtl_buf_row_ids || !mtl_buf_dst) return FTQ_ERROR_INVALID_ARG;
@@ -567,7 +551,6 @@ ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *c, const ftq_metal_tenso
         !compute_2d_span(n_rows, w->fmt.cols, sizeof(float), eff_stride, &dst_span))
         return FTQ_ERROR_BAD_SHAPE;
     @autoreleasepool {
-        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
         id<MTLBuffer> bi = (__bridge id<MTLBuffer>)mtl_buf_row_ids;
         id<MTLBuffer> bd = (__bridge id<MTLBuffer>)mtl_buf_dst;
         if (cmd.device != c->device || bi.device != c->device || bd.device != c->device)
@@ -634,3 +617,138 @@ ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *c, const ftq_metal_tenso
         return FTQ_OK;
     }
 }
+
+namespace ftq_metal_internal {
+
+ftq_status metal_get_rows_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
+                               const ftq_get_rows_op *op) {
+    if (!c || !w || w->owner != c || !cmd || !op) return FTQ_ERROR_INVALID_ARG;
+    if (op->dst_dtype != FTQ_DTYPE_F32) return FTQ_ERROR_UNSUPPORTED;
+    if ((op->flags & ~FTQ_GET_ROWS_STRICT_OOB) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((op->flags & FTQ_GET_ROWS_STRICT_OOB) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (op->status.handle != 0u || op->status.offset != 0u || op->status.size != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (op->dst_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX)) return FTQ_ERROR_BAD_SHAPE;
+    if (op->n_rows == 0u) return FTQ_OK;
+    const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
+        ? ptrdiff_t(size_t(w->fmt.cols) * sizeof(float))
+        : ptrdiff_t(op->dst_row_stride_bytes);
+    ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(float), w->fmt.cols, op->n_rows);
+    if (st != FTQ_OK) return st;
+    size_t ids_span = 0u, dst_span = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(op->n_rows), sizeof(int32_t), &ids_span) ||
+        !compute_2d_span(op->n_rows, w->fmt.cols, sizeof(float), eff_stride, &dst_span)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    st = check_mtl_ftq_buf(op->row_ids, c->device, ids_span, 4u);
+    if (st != FTQ_OK) return st;
+    st = check_mtl_ftq_buf(op->dst, c->device, dst_span, 4u);
+    if (st != FTQ_OK) return st;
+    return encode_get_rows_f32_impl(
+        c, w, cmd,
+        (void *)(uintptr_t)op->row_ids.handle, (size_t)op->row_ids.offset,
+        op->n_rows,
+        (void *)(uintptr_t)op->dst.handle, (size_t)op->dst.offset,
+        (ptrdiff_t)op->dst_row_stride_bytes);
+}
+
+ftq_status metal_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
+                             const ftq_decode_op *op) {
+    if (!c || !w || w->owner != c || !cmd || !op) return FTQ_ERROR_INVALID_ARG;
+    if (op->domain != FTQ_DOMAIN_LOGICAL && op->domain != FTQ_DOMAIN_STORED) return FTQ_ERROR_INVALID_ARG;
+    if ((op->flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (op->tile_row_end != 0u && op->tile_row_begin > op->tile_row_end) return FTQ_ERROR_INVALID_ARG;
+    const uint32_t expected_tile_rows = w->is_row_tile ? w->fmt.rows : (w->pr / 16u);
+    if (op->tile_row_begin != 0u || (op->tile_row_end != 0u && op->tile_row_end != expected_tile_rows)) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+    if (op->dst_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX)) return FTQ_ERROR_BAD_SHAPE;
+
+    const bool keep_rot = (op->domain == FTQ_DOMAIN_STORED) || ((op->flags & FTQ_DECODE_KEEP_ROTATED) != 0u);
+    const bool padded   = (op->flags & FTQ_DECODE_PADDED) != 0u;
+    const uint32_t out_rows = padded ? w->pr : w->fmt.rows;
+    const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
+    const uint32_t decode_flags = (keep_rot ? FTQ_DECODE_KEEP_ROTATED : 0u) | (padded ? FTQ_DECODE_PADDED : 0u);
+
+    if (op->dst_dtype == FTQ_DTYPE_I8) {
+        if (op->domain != FTQ_DOMAIN_STORED) return FTQ_ERROR_UNSUPPORTED;
+        const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
+            ? ptrdiff_t(size_t(out_cols) * sizeof(int8_t))
+            : ptrdiff_t(op->dst_row_stride_bytes);
+        ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(int8_t), out_cols, out_rows);
+        if (st != FTQ_OK) return st;
+        size_t dst_span = 0u, sc_span = 0u;
+        if (!compute_2d_span(out_rows, out_cols, sizeof(int8_t), eff_stride, &dst_span) ||
+            !ftq_internal::safe_mul_size(size_t(out_rows), sizeof(float), &sc_span)) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+        st = check_mtl_ftq_buf(op->dst, c->device, dst_span, 1u);
+        if (st != FTQ_OK) return st;
+        st = check_mtl_ftq_buf(op->dst_scales, c->device, sc_span, 4u);
+        if (st != FTQ_OK) return st;
+        return encode_dequant_i8_impl(
+            c, w, cmd,
+            (void *)(uintptr_t)op->dst.handle, (size_t)op->dst.offset, eff_stride,
+            (void *)(uintptr_t)op->dst_scales.handle, (size_t)op->dst_scales.offset,
+            decode_flags);
+    }
+
+    if (op->dst_scales.handle != 0u || op->dst_scales.offset != 0u || op->dst_scales.size != 0u) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+
+    if (op->dst_dtype == FTQ_DTYPE_F16) {
+        const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
+            ? ptrdiff_t(size_t(out_cols) * sizeof(uint16_t))
+            : ptrdiff_t(op->dst_row_stride_bytes);
+        ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(uint16_t), out_cols, out_rows);
+        if (st != FTQ_OK) return st;
+        size_t dst_span = 0u;
+        if (!compute_2d_span(out_rows, out_cols, sizeof(uint16_t), eff_stride, &dst_span)) return FTQ_ERROR_BAD_SHAPE;
+        st = check_mtl_ftq_buf(op->dst, c->device, dst_span, 2u);
+        if (st != FTQ_OK) return st;
+        return encode_decode_f16_impl(
+            c, w, cmd,
+            (void *)(uintptr_t)op->dst.handle, (size_t)op->dst.offset, eff_stride, decode_flags);
+    }
+    if (op->dst_dtype == FTQ_DTYPE_F32) {
+        const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
+            ? ptrdiff_t(size_t(out_cols) * sizeof(float))
+            : ptrdiff_t(op->dst_row_stride_bytes);
+        ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(float), out_cols, out_rows);
+        if (st != FTQ_OK) return st;
+        size_t dst_span = 0u;
+        if (!compute_2d_span(out_rows, out_cols, sizeof(float), eff_stride, &dst_span)) return FTQ_ERROR_BAD_SHAPE;
+        st = check_mtl_ftq_buf(op->dst, c->device, dst_span, 4u);
+        if (st != FTQ_OK) return st;
+        return encode_decode_f32_impl(
+            c, w, cmd,
+            (void *)(uintptr_t)op->dst.handle, (size_t)op->dst.offset, eff_stride, decode_flags);
+    }
+    return FTQ_ERROR_UNSUPPORTED;
+}
+
+ftq_status metal_fwht128_exec(ftq_metal_ctx *c, Command cmd, const ftq_fwht128_op *op) {
+    if (!c || !cmd || !op) return FTQ_ERROR_INVALID_ARG;
+    if (op->dtype != FTQ_DTYPE_F32 && op->dtype != FTQ_DTYPE_F16) return FTQ_ERROR_UNSUPPORTED;
+    if (op->padded_width == 0u || (op->padded_width % FTQ_FWHT_BLOCK) != 0u) return FTQ_ERROR_INVALID_ARG;
+    if (op->batch == 0u) return FTQ_OK;
+    const size_t elem_bytes = (op->dtype == FTQ_DTYPE_F32) ? sizeof(float) : sizeof(uint16_t);
+    size_t n_elems = 0u, data_span = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(op->batch), size_t(op->padded_width), &n_elems) ||
+        !ftq_internal::safe_mul_size(n_elems, elem_bytes, &data_span)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    ftq_status st = check_mtl_ftq_buf(op->data, c->device, data_span, elem_bytes);
+    if (st != FTQ_OK) return st;
+    st = check_mtl_ftq_buf(op->signs, c->device, size_t(op->padded_width / 8u), 1u, true);
+    if (st != FTQ_OK) return st;
+    Pipeline pipe = (op->dtype == FTQ_DTYPE_F32) ? c->fwht : c->fwht16;
+    return encode_fwht128_batch_impl(
+        c, cmd,
+        (void *)(uintptr_t)op->data.handle, (size_t)op->data.offset,
+        op->batch, op->padded_width,
+        (void *)(uintptr_t)op->signs.handle, (size_t)op->signs.offset,
+        op->pre_sign, elem_bytes, pipe);
+}
+
+} // namespace ftq_metal_internal

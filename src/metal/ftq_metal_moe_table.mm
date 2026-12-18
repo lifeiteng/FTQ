@@ -74,13 +74,14 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
 }
 } // namespace
 
-ftq_status ftq_metal_moe_table_from_blob_buffer(
+static ftq_status build_static_moe_part(
     ftq_metal_ctx *c, uint32_t n_slots, const uint8_t *host_headers64,
-    void *mtl_buf, size_t base_byte_offset, uint64_t blob_stride_bytes,
-    ftq_metal_moe_table **out_table) {
+    void *mtl_buf, size_t base_byte_offset, uint64_t logical_bound_bytes,
+    uint64_t blob_stride_bytes, const ftq_moe_class_desc *expected_cls,
+    std::unique_ptr<ftq_metal_moe_part> *out_table) {
     if (!out_table) return FTQ_ERROR_INVALID_ARG;
     *out_table = nullptr;
-    if (!c || n_slots == 0u || !host_headers64 || !mtl_buf) return FTQ_ERROR_INVALID_ARG;
+    if (!c || n_slots == 0u || !mtl_buf) return FTQ_ERROR_INVALID_ARG;
     if ((base_byte_offset & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
     if (blob_stride_bytes != 0ull) {
         if (blob_stride_bytes < 64ull) return FTQ_ERROR_INVALID_ARG;
@@ -93,8 +94,9 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         const uint8_t *base_ptr = static_cast<const uint8_t *>(buf.contents);
         if (!base_ptr) return FTQ_ERROR_UNSUPPORTED;
         if (base_byte_offset > buf.length) return FTQ_ERROR_BUFFER_TOO_SMALL;
+        const uint64_t max_part_len = std::min<uint64_t>(uint64_t(buf.length - base_byte_offset), logical_bound_bytes);
 
-        std::unique_ptr<ftq_metal_moe_table> tbl(new (std::nothrow) ftq_metal_moe_table{});
+        std::unique_ptr<ftq_metal_moe_part> tbl(new (std::nothrow) ftq_metal_moe_part{});
         if (!tbl) return FTQ_ERROR_OUT_OF_MEMORY;
         tbl->owner = c;
         tbl->max_slots = n_slots;
@@ -137,10 +139,33 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         uint32_t u_lut_entries = 0u;
 
         for (uint32_t e = 0u; e < n_slots; ++e) {
+            uint64_t header_rel = 0ull;
+            if (blob_stride_bytes > 0ull) {
+                if (uint64_t(e) > UINT64_MAX / blob_stride_bytes) return FTQ_ERROR_BAD_SHAPE;
+                header_rel = uint64_t(e) * blob_stride_bytes;
+            } else {
+                header_rel = running_off;
+            }
+            if (header_rel > max_part_len || 64ull > max_part_len - header_rel) return FTQ_ERROR_BUFFER_TOO_SMALL;
+            const uint64_t h_off = base_byte_offset + header_rel;
+            const uint64_t rem_bytes = max_part_len - header_rel;
+            const uint64_t hdr_bound = (blob_stride_bytes > 0ull)
+                ? std::min<uint64_t>(blob_stride_bytes, rem_bytes)
+                : rem_bytes;
+            const uint8_t *hdr_ptr = (host_headers64 != nullptr)
+                ? (host_headers64 + size_t(e) * 64u)
+                : (base_ptr + size_t(h_off));
             ftq_blob_layout lay{};
-            ftq_status st = ftq_internal::parse_blob_header_bounded(
-                host_headers64 + size_t(e) * 64u, blob_stride_bytes, &lay);
+            ftq_status st = ftq_internal::parse_blob_header_bounded(hdr_ptr, hdr_bound, &lay);
             if (st != FTQ_OK) return st;
+            if (expected_cls && expected_cls->rows != 0u) {
+                if (lay.fmt.rows != expected_cls->rows || lay.fmt.cols != expected_cls->cols ||
+                    lay.fmt.flags != expected_cls->flags || lay.fmt.rate_q3 != expected_cls->rate_q3 ||
+                    lay.fmt.lut_kind != expected_cls->lut_kind || lay.fmt.scale_kind != expected_cls->scale_kind ||
+                    lay.fmt.lut_id != expected_cls->lut_id || lay.fmt.lut_version != expected_cls->lut_version) {
+                    return FTQ_ERROR_UNSUPPORTED;
+                }
+            }
 
             uint64_t rel_off = 0ull;
             if (blob_stride_bytes > 0ull) {
@@ -151,9 +176,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
                 if (lay.blob_bytes > UINT64_MAX - running_off) return FTQ_ERROR_BAD_SHAPE;
                 running_off += lay.blob_bytes;
             }
-            if (rel_off > UINT64_MAX - base_byte_offset) return FTQ_ERROR_BUFFER_TOO_SMALL;
-            const uint64_t end_base = base_byte_offset + rel_off;
-            if (end_base > buf.length || lay.blob_bytes > buf.length - end_base) {
+            if (rel_off > max_part_len || lay.blob_bytes > max_part_len - rel_off) {
                 return FTQ_ERROR_BUFFER_TOO_SMALL;
             }
             const size_t blob_off = size_t(base_byte_offset + rel_off);
@@ -432,14 +455,14 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         }
 #endif
 
-        *out_table = tbl.release();
+        *out_table = std::move(tbl);
         return FTQ_OK;
     }
 }
 
-ftq_status ftq_metal_moe_table_create_dynamic(
+static ftq_status build_dynamic_moe_part(
     ftq_metal_ctx *c, const ftq_moe_class_desc *weight_class,
-    uint32_t max_slots, void *mtl_buf, ftq_metal_moe_table **out_table) {
+    uint32_t max_slots, void *mtl_buf, std::unique_ptr<ftq_metal_moe_part> *out_table) {
     if (!out_table) return FTQ_ERROR_INVALID_ARG;
     *out_table = nullptr;
     if (!c || !weight_class || max_slots == 0u || !mtl_buf) return FTQ_ERROR_INVALID_ARG;
@@ -489,7 +512,7 @@ ftq_status ftq_metal_moe_table_create_dynamic(
         if (buf.device != c->device) return FTQ_ERROR_INVALID_ARG;
         if (buf.storageMode != MTLStorageModeShared || !buf.contents) return FTQ_ERROR_UNSUPPORTED;
 
-        std::unique_ptr<ftq_metal_moe_table> tbl(new (std::nothrow) ftq_metal_moe_table{});
+        std::unique_ptr<ftq_metal_moe_part> tbl(new (std::nothrow) ftq_metal_moe_part{});
         if (!tbl) return FTQ_ERROR_OUT_OF_MEMORY;
         tbl->owner = c;
         tbl->max_slots = max_slots;
@@ -599,33 +622,50 @@ ftq_status ftq_metal_moe_table_create_dynamic(
         }
         tbl->all_w8a8_eligible = tbl->all_w8a8_eligible && (tbl->lut_i8_pool != nil);
 
-        *out_table = tbl.release();
+        *out_table = std::move(tbl);
         return FTQ_OK;
     }
 }
 
-ftq_status ftq_metal_moe_table_update_slot(
-    ftq_metal_moe_table *tbl, uint32_t slot,
-    const uint8_t hdr64[64], size_t byte_offset, uint64_t max_blob_bytes) {
-    if (!tbl || !tbl->is_dynamic || slot >= tbl->max_slots) return FTQ_ERROR_INVALID_ARG;
-    auto *slots = static_cast<MetalMoeSlot *>(tbl->slots_buf.contents);
-    if (!slots) return FTQ_ERROR_BACKEND;
+namespace {
 
-    if (hdr64 == nullptr) {
-        slots[slot].valid = 0u;
-        return FTQ_OK;
+struct ValidatedPartSlot {
+    ftq_blob_layout lay{};
+    size_t byte_offset = 0u;
+    float resolved_delta = 0.0f;
+    std::vector<float> scales;
+};
+
+ftq_status validate_dynamic_part_slot(
+    ftq_metal_moe_part *part, uint32_t slot,
+    const ftq_buf &chunk, const ftq_slot_part_span &span,
+    ValidatedPartSlot *out_val) {
+    if (!part || !part->is_dynamic || slot >= part->max_slots) return FTQ_ERROR_INVALID_ARG;
+    const size_t base_off = size_t(chunk.offset);
+    if (span.byte_offset > uint64_t(SIZE_MAX) - base_off) return FTQ_ERROR_BAD_SHAPE;
+    const size_t byte_offset = base_off + size_t(span.byte_offset);
+    if ((byte_offset & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+
+    const size_t chunk_end = (chunk.size != 0u && chunk.size <= uint64_t(part->blob_buf.length - base_off))
+                                 ? (base_off + size_t(chunk.size))
+                                 : part->blob_buf.length;
+    if (byte_offset > chunk_end) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    const uint64_t avail = uint64_t(chunk_end - byte_offset);
+    const uint64_t bound = (span.max_blob_bytes == 0ull) ? avail : std::min<uint64_t>(avail, span.max_blob_bytes);
+
+    const auto *base_ptr = static_cast<const uint8_t *>(part->blob_buf.contents);
+    if (!base_ptr) return FTQ_ERROR_BACKEND;
+    const uint8_t *hdr_ptr = span.hdr64;
+    if (!hdr_ptr) {
+        if (bound < 64ull) return FTQ_ERROR_BUFFER_TOO_SMALL;
+        hdr_ptr = base_ptr + byte_offset;
     }
 
-    if ((byte_offset & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
-    if (byte_offset > tbl->blob_buf.length) return FTQ_ERROR_BUFFER_TOO_SMALL;
-    const uint64_t avail = uint64_t(tbl->blob_buf.length - byte_offset);
-    const uint64_t bound = (max_blob_bytes == 0ull) ? avail : std::min<uint64_t>(avail, max_blob_bytes);
-
     ftq_blob_layout lay{};
-    ftq_status st = ftq_blob_parse_header_bounded(hdr64, bound, &lay);
+    ftq_status st = ftq_internal::parse_blob_header_bounded(hdr_ptr, bound, &lay);
     if (st != FTQ_OK) return st;
 
-    const ftq_moe_class_desc &wc = tbl->weight_class;
+    const ftq_moe_class_desc &wc = part->weight_class;
     if (lay.fmt.rows != wc.rows || lay.fmt.cols != wc.cols || lay.fmt.flags != wc.flags ||
         lay.fmt.rate_q3 != wc.rate_q3 || lay.fmt.lut_kind != wc.lut_kind ||
         lay.fmt.scale_kind != wc.scale_kind || lay.fmt.lut_id != wc.lut_id ||
@@ -633,13 +673,11 @@ ftq_status ftq_metal_moe_table_update_slot(
         return FTQ_ERROR_UNSUPPORTED;
     }
 
-    const uint32_t pr = tbl->pr_max;
-    const uint32_t nr = tbl->n_row_rates_per_slot;
-    const float eff_delta = (lay.fmt.fine_delta > 0.0f) ? lay.fmt.fine_delta : 0.0f;
     ftq_rate_spec spec{};
     ftq_rate_info(wc.rate_q3, &spec);
+    const float eff_delta = (lay.fmt.fine_delta > 0.0f) ? lay.fmt.fine_delta : 0.0f;
     const float resolved_delta = (eff_delta > 0.0f) ? eff_delta : spec.default_delta;
-    if (tbl->all_fp16_mma_safe && spec.fine_bits > 0u && resolved_delta != spec.default_delta) {
+    if (part->all_fp16_mma_safe && spec.fine_bits > 0u && resolved_delta != spec.default_delta) {
         const void *raw_lut = ftq_builtin_lut_resolve(wc.lut_kind, wc.lut_id, wc.lut_version);
         ftq_internal::PairLutF32 lut{};
         ftq_internal::resolve_lut_f32_from_raw(wc.lut_kind, raw_lut, lut);
@@ -647,15 +685,15 @@ ftq_status ftq_metal_moe_table_update_slot(
         if (!check_fp16_mma_safe(lut, &chk, 1u)) return FTQ_ERROR_UNSUPPORTED;
     }
 
-    const auto *base_ptr = static_cast<const uint8_t *>(tbl->blob_buf.contents);
+    const uint32_t pr = part->pr_max;
     const uint8_t *scales_src = base_ptr + byte_offset + size_t(lay.scales_offset);
-
-    /* Validate all scales upfront so any corrupt error leaves existing slot state untouched. */
+    out_val->scales.resize(pr);
     if (wc.scale_kind == FTQ_SCALE_FP32) {
         for (uint32_t r = 0u; r < pr; ++r) {
             float sv = 0.0f;
             std::memcpy(&sv, scales_src + size_t(r) * sizeof(float), sizeof(float));
             if (!std::isfinite(sv) || sv < 0.0f) return FTQ_ERROR_CORRUPT;
+            out_val->scales[r] = sv;
         }
     } else {
         for (uint32_t r = 0u; r < pr; ++r) {
@@ -663,67 +701,231 @@ ftq_status ftq_metal_moe_table_update_slot(
             std::memcpy(&hv, scales_src + size_t(r) * sizeof(uint16_t), sizeof(uint16_t));
             float sv = ftq_internal::fp16_to_fp32(hv);
             if (!std::isfinite(sv) || sv < 0.0f) return FTQ_ERROR_CORRUPT;
+            out_val->scales[r] = sv;
         }
     }
+
+    out_val->lay = lay;
+    out_val->byte_offset = byte_offset;
+    out_val->resolved_delta = resolved_delta;
+    return FTQ_OK;
+}
+
+void commit_dynamic_part_slot(ftq_metal_moe_part *part, uint32_t slot, const ValidatedPartSlot &val) {
+    auto *slots = static_cast<MetalMoeSlot *>(part->slots_buf.contents);
+    const uint32_t pr = part->pr_max;
+    const uint32_t nr = part->n_row_rates_per_slot;
 
     slots[slot].valid = 0u;
 
-    float *scales_dst = static_cast<float *>(tbl->scales_pool.contents) + size_t(slot) * size_t(pr);
-    if (wc.scale_kind == FTQ_SCALE_FP32) {
-        for (uint32_t r = 0u; r < pr; ++r) {
-            float sv = 0.0f;
-            std::memcpy(&sv, scales_src + size_t(r) * sizeof(float), sizeof(float));
-            scales_dst[r] = sv;
+    float *scales_dst = static_cast<float *>(part->scales_pool.contents) + size_t(slot) * size_t(pr);
+    if (pr > 0u) {
+        std::memcpy(scales_dst, val.scales.data(), size_t(pr) * sizeof(float));
+    }
+
+    TileRowRate *rates_dst = static_cast<TileRowRate *>(part->row_rates_pool.contents) + size_t(slot) * size_t(nr);
+    if (rates_dst[0].fine_delta != val.resolved_delta) {
+        for (uint32_t i = 0u; i < nr; ++i) rates_dst[i].fine_delta = val.resolved_delta;
+    }
+
+    slots[slot].payload_off_words = uint64_t(val.byte_offset + size_t(val.lay.payload_offset)) / 4ull;
+    std::atomic_thread_fence(std::memory_order_release);
+    slots[slot].valid = 1u;
+}
+
+void fill_part_info(const ftq_metal_moe_table *b, uint32_t part_idx, ftq_moe_table_info *out_info) {
+    const ftq_metal_moe_part *p = b->parts[part_idx].get();
+    ftq_moe_table_info_init(out_info);
+    out_info->n_slots = b->max_slots;
+    out_info->n_parts = b->n_parts;
+    out_info->is_dynamic = b->is_dynamic ? 1u : 0u;
+    uint32_t caps = 0u;
+    if (p->all_w8a8_eligible) caps |= FTQ_MOE_CAP_W8A8_ELIGIBLE;
+    if (p->shared_rot_in)     caps |= FTQ_MOE_CAP_SHARED_ROT_IN;
+    if (p->shared_rot_out)    caps |= FTQ_MOE_CAP_SHARED_ROT_OUT;
+    if (!p->has_rot_out)      caps |= FTQ_MOE_CAP_WEIGHTED_REDUCE;
+    if (b->is_dynamic)        caps |= FTQ_MOE_CAP_DYNAMIC;
+    if (p->all_fp16_mma_safe && !p->has_rot_out && (p->rows & 1u) == 0u && p->rows >= 2u) {
+        caps |= FTQ_MOE_CAP_PACKED_GLU_PREFILL;
+    }
+    out_info->caps = caps;
+    out_info->rows = p->rows;
+    out_info->cols = p->cols;
+    out_info->generation = b->generation.load(std::memory_order_acquire);
+    if (p->shared_rot_in && p->blob_buf) {
+        out_info->shared_signs_in = ftq_buf_mtl((__bridge void *)p->blob_buf, p->shared_signs_in_off,
+                                                uint64_t(p->pc_max / 8u));
+    }
+    if (p->shared_rot_out && p->blob_buf) {
+        out_info->shared_signs_out = ftq_buf_mtl((__bridge void *)p->blob_buf, p->shared_signs_out_off,
+                                                 uint64_t(p->pr_max / 8u));
+    }
+}
+
+} // namespace
+
+namespace ftq_metal_internal {
+
+ftq_status metal_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc *desc,
+                                       void **out_tbl_impl, ftq_moe_table_info *out_info) {
+    auto *c = static_cast<ftq_metal_ctx *>(ctx_impl);
+    if (!c || !desc || !out_tbl_impl || !out_info) return FTQ_ERROR_INVALID_ARG;
+    *out_tbl_impl = nullptr;
+
+    std::unique_ptr<ftq_metal_moe_table> bundle(new (std::nothrow) ftq_metal_moe_table{});
+    if (!bundle) return FTQ_ERROR_OUT_OF_MEMORY;
+    bundle->owner = c;
+    bundle->max_slots = desc->n_slots;
+    bundle->n_parts = desc->n_parts;
+    bundle->is_dynamic = (desc->mode == FTQ_MOE_TABLE_DYNAMIC);
+    bundle->generation.store(desc->generation, std::memory_order_relaxed);
+    bundle->parts.resize(desc->n_parts);
+
+    if (bundle->is_dynamic) {
+        id<MTLBuffer> buf0 = (__bridge id<MTLBuffer>)(void *)(uintptr_t)desc->chunks[0].handle;
+        if (!buf0 || buf0.device != c->device) return FTQ_ERROR_INVALID_ARG;
+        if (buf0.storageMode != MTLStorageModeShared || !buf0.contents) return FTQ_ERROR_UNSUPPORTED;
+        bundle->dyn_chunks.assign(desc->chunks, desc->chunks + desc->n_chunks);
+        for (uint32_t k = 0u; k < desc->n_chunks; ++k) {
+            const ftq_buf &ck = bundle->dyn_chunks[k];
+            id<MTLBuffer> bk = (__bridge id<MTLBuffer>)(void *)(uintptr_t)ck.handle;
+            if (!bk || bk != buf0) return FTQ_ERROR_UNSUPPORTED;
+            if (ck.offset > buf0.length || ck.size > buf0.length - ck.offset) return FTQ_ERROR_BUFFER_TOO_SMALL;
+        }
+        bundle->slot_quarantined.reset(new (std::nothrow) std::atomic<uint8_t>[desc->n_slots]);
+        if (!bundle->slot_quarantined) return FTQ_ERROR_OUT_OF_MEMORY;
+        for (uint32_t s = 0u; s < desc->n_slots; ++s) {
+            bundle->slot_quarantined[s].store(0u, std::memory_order_relaxed);
+        }
+        for (uint32_t p = 0u; p < desc->n_parts; ++p) {
+            const ftq_moe_part_desc &pd = desc->parts[p];
+            if (pd.base.handle != 0u || pd.offset != 0u || pd.stride_bytes != 0u) return FTQ_ERROR_INVALID_ARG;
+            ftq_status st = build_dynamic_moe_part(c, &pd.cls, desc->n_slots, (__bridge void *)buf0,
+                                                   &bundle->parts[p]);
+            if (st != FTQ_OK) return st;
         }
     } else {
-        for (uint32_t r = 0u; r < pr; ++r) {
-            uint16_t hv = 0u;
-            std::memcpy(&hv, scales_src + size_t(r) * sizeof(uint16_t), sizeof(uint16_t));
-            scales_dst[r] = ftq_internal::fp16_to_fp32(hv);
+        for (uint32_t p = 0u; p < desc->n_parts; ++p) {
+            const ftq_moe_part_desc &pd = desc->parts[p];
+            if (pd.base.handle == 0u || pd.base.size == 0u) return FTQ_ERROR_INVALID_ARG;
+            id<MTLBuffer> bpart = (__bridge id<MTLBuffer>)(void *)(uintptr_t)pd.base.handle;
+            if (pd.base.size != FTQ_BUF_UNSIZED && pd.offset > pd.base.size) return FTQ_ERROR_BUFFER_TOO_SMALL;
+            const uint64_t logical_bound = (pd.base.size == FTQ_BUF_UNSIZED) ? UINT64_MAX : (pd.base.size - pd.offset);
+            if (pd.base.offset > UINT64_MAX - pd.offset) return FTQ_ERROR_BAD_SHAPE;
+            const uint64_t eff_off = pd.base.offset + pd.offset;
+            if (eff_off > SIZE_MAX) return FTQ_ERROR_BAD_SHAPE;
+            const uint8_t *hdrs = desc->host_headers64
+                                      ? (desc->host_headers64 + (size_t(p) * size_t(desc->n_slots)) * 64u)
+                                      : nullptr;
+            const ftq_moe_class_desc *exp_cls = (pd.cls.rows != 0u) ? &pd.cls : nullptr;
+            ftq_status st = build_static_moe_part(c, desc->n_slots, hdrs, (__bridge void *)bpart,
+                                                  size_t(eff_off), logical_bound, pd.stride_bytes, exp_cls,
+                                                  &bundle->parts[p]);
+            if (st != FTQ_OK) return st;
         }
     }
 
-    TileRowRate *rates_dst = static_cast<TileRowRate *>(tbl->row_rates_pool.contents) + size_t(slot) * size_t(nr);
-    if (rates_dst[0].fine_delta != resolved_delta) {
-        for (uint32_t i = 0u; i < nr; ++i) rates_dst[i].fine_delta = resolved_delta;
+    fill_part_info(bundle.get(), 0u, out_info);
+    *out_tbl_impl = bundle.release();
+    return FTQ_OK;
+}
+
+ftq_status metal_moe_table_update_slot_impl(void *ctx_impl, void *tbl_impl, uint32_t slot,
+                                            uint64_t generation, const ftq_slot_part_span *parts,
+                                            uint32_t n_parts, ftq_slot_update_report *out_report,
+                                            ftq_moe_table_info *inout_info) {
+    (void)inout_info;
+    @autoreleasepool {
+    auto *c = static_cast<ftq_metal_ctx *>(ctx_impl);
+    auto *b = static_cast<ftq_metal_moe_table *>(tbl_impl);
+    if (!c || !b || b->owner != c || !b->is_dynamic || slot >= b->max_slots || !parts || n_parts != b->n_parts) {
+        return FTQ_ERROR_INVALID_ARG;
     }
 
-    slots[slot].payload_off_words = uint64_t(byte_offset + size_t(lay.payload_offset)) / 4ull;
-    slots[slot].valid = 1u;
+    std::vector<ValidatedPartSlot> validated(n_parts);
+    ftq_status first_err = FTQ_OK;
+    uint32_t first_fail_part = UINT32_MAX;
+
+    for (uint32_t p = 0u; p < n_parts; ++p) {
+        ftq_status ps = FTQ_OK;
+        if (parts[p].chunk_index >= b->dyn_chunks.size()) {
+            ps = FTQ_ERROR_INVALID_ARG;
+        } else {
+            ps = validate_dynamic_part_slot(b->parts[p].get(), slot, b->dyn_chunks[parts[p].chunk_index],
+                                            parts[p], &validated[p]);
+        }
+        if (out_report) out_report->part_status[p] = ps;
+        if (ps != FTQ_OK && first_err == FTQ_OK) {
+            first_err = ps;
+            first_fail_part = p;
+        }
+    }
+
+    if (first_err != FTQ_OK) {
+        for (uint32_t p = 0u; p < n_parts; ++p) {
+            auto *slots = static_cast<MetalMoeSlot *>(b->parts[p]->slots_buf.contents);
+            if (slots) slots[slot].valid = 0u;
+        }
+        b->slot_quarantined[slot].store(1u, std::memory_order_release);
+        if (out_report) {
+            out_report->failed_part_index = first_fail_part;
+            out_report->slot_quarantined = 1u;
+        }
+        return first_err;
+    }
+
+    for (uint32_t p = 0u; p < n_parts; ++p) {
+        commit_dynamic_part_slot(b->parts[p].get(), slot, validated[p]);
+    }
+    b->slot_quarantined[slot].store(0u, std::memory_order_release);
+    b->generation.store(generation, std::memory_order_release);
+    if (out_report) {
+        out_report->failed_part_index = UINT32_MAX;
+        out_report->slot_quarantined = 0u;
+    }
+    return FTQ_OK;
+    }
+}
+
+ftq_status metal_moe_table_evict_slot_impl(void *ctx_impl, void *tbl_impl, uint32_t slot,
+                                           uint64_t generation, ftq_slot_update_report *out_report,
+                                           ftq_moe_table_info *inout_info) {
+    (void)inout_info;
+    @autoreleasepool {
+    auto *c = static_cast<ftq_metal_ctx *>(ctx_impl);
+    auto *b = static_cast<ftq_metal_moe_table *>(tbl_impl);
+    if (!c || !b || b->owner != c || !b->is_dynamic || slot >= b->max_slots) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    for (uint32_t p = 0u; p < b->n_parts; ++p) {
+        auto *slots = static_cast<MetalMoeSlot *>(b->parts[p]->slots_buf.contents);
+        if (slots) slots[slot].valid = 0u;
+        if (out_report) out_report->part_status[p] = FTQ_OK;
+    }
+    b->slot_quarantined[slot].store(0u, std::memory_order_release);
+    b->generation.store(generation, std::memory_order_release);
+    if (out_report) {
+        out_report->failed_part_index = UINT32_MAX;
+        out_report->slot_quarantined = 0u;
+    }
+    return FTQ_OK;
+    }
+}
+
+ftq_status metal_moe_table_get_info_impl(const void *ctx_impl, const void *tbl_impl,
+                                         uint32_t part, ftq_moe_table_info *out_info) {
+    const auto *c = static_cast<const ftq_metal_ctx *>(ctx_impl);
+    const auto *b = static_cast<const ftq_metal_moe_table *>(tbl_impl);
+    if (!c || !b || b->owner != c || !out_info || part >= b->n_parts) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    fill_part_info(b, part, out_info);
     return FTQ_OK;
 }
 
-void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl) { delete tbl; }
-int ftq_metal_moe_table_is_w8a8_eligible(const ftq_metal_moe_table *tbl) {
-    return (tbl && tbl->all_w8a8_eligible) ? 1 : 0;
+void metal_moe_table_destroy_impl(void *ctx_impl, void *tbl_impl) {
+    (void)ctx_impl;
+    delete static_cast<ftq_metal_moe_table *>(tbl_impl);
 }
 
-int ftq_metal_moe_table_has_shared_rot_in(const ftq_metal_moe_table *tbl) {
-    return (tbl && tbl->shared_rot_in) ? 1 : 0;
-}
-
-int ftq_metal_moe_table_has_shared_rot_out(const ftq_metal_moe_table *tbl) {
-    return (tbl && tbl->shared_rot_out) ? 1 : 0;
-}
-
-ftq_status ftq_metal_moe_table_shared_signs_in(const ftq_metal_moe_table *tbl,
-                                               void **out_mtl_buf, size_t *out_byte_offset) {
-    if (!tbl || !out_mtl_buf || !out_byte_offset) return FTQ_ERROR_INVALID_ARG;
-    *out_mtl_buf = nullptr;
-    *out_byte_offset = 0u;
-    if (!tbl->shared_rot_in || !tbl->blob_buf) return FTQ_ERROR_UNSUPPORTED;
-    *out_mtl_buf = (__bridge void *)tbl->blob_buf;
-    *out_byte_offset = size_t(tbl->shared_signs_in_off);
-    return FTQ_OK;
-}
-
-ftq_status ftq_metal_moe_table_shared_signs_out(const ftq_metal_moe_table *tbl,
-                                                void **out_mtl_buf, size_t *out_byte_offset) {
-    if (!tbl || !out_mtl_buf || !out_byte_offset) return FTQ_ERROR_INVALID_ARG;
-    *out_mtl_buf = nullptr;
-    *out_byte_offset = 0u;
-    if (!tbl->shared_rot_out || !tbl->blob_buf) return FTQ_ERROR_UNSUPPORTED;
-    *out_mtl_buf = (__bridge void *)tbl->blob_buf;
-    *out_byte_offset = size_t(tbl->shared_signs_out_off);
-    return FTQ_OK;
-}
+} // namespace ftq_metal_internal

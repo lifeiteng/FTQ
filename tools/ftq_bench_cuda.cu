@@ -53,27 +53,46 @@ __global__ void bench_gather_f16_to_f32_kernel(
 }
 
 struct CudaBenchEnv {
-    ftq_cuda_ctx *ctx = nullptr;
+    ftq_ctx *ctx = nullptr;
     cudaDeviceProp prop{};
     cudaStream_t stream = nullptr;
     cudaEvent_t ev_start = nullptr;
     cudaEvent_t ev_stop = nullptr;
     uint32_t *d_flush = nullptr;
     uint32_t flush_words = 0u;
+    void *d_scratch = nullptr;
+    size_t scratch_cap = 0u;
 
     ~CudaBenchEnv() {
+        if (d_scratch) cudaFree(d_scratch);
         if (d_flush) cudaFree(d_flush);
         if (ev_stop) cudaEventDestroy(ev_stop);
         if (ev_start) cudaEventDestroy(ev_start);
         if (stream) cudaStreamDestroy(stream);
-        if (ctx) ftq_cuda_destroy(ctx);
+        if (ctx) ftq_ctx_destroy(ctx);
+    }
+
+    bool ensure_scratch(size_t bytes) {
+        if (bytes <= scratch_cap) return true;
+        if (d_scratch) {
+            cudaFree(d_scratch);
+            d_scratch = nullptr;
+            scratch_cap = 0u;
+        }
+        if (cudaMalloc(&d_scratch, bytes) != cudaSuccess) return false;
+        scratch_cap = bytes;
+        return true;
+    }
+
+    ftq_buf scratch_buf() const {
+        return d_scratch ? ftq_buf_ptr(d_scratch, uint64_t(scratch_cap)) : ftq_buf_null();
     }
 };
 
 int init_cuda_env(const ftq_bench::BenchConfig &cfg, CudaBenchEnv &env) {
-    const ftq_status st = ftq_cuda_create(cfg.gpu, &env.ctx);
+    const ftq_status st = ftq_ctx_create_cuda(cfg.gpu, &env.ctx);
     if (st != FTQ_OK || !env.ctx) {
-        std::fprintf(stderr, "ftq_cuda_create(%d) failed: %s\n", cfg.gpu, ftq_strerror(st));
+        std::fprintf(stderr, "ftq_ctx_create_cuda(%d) failed: %s\n", cfg.gpu, ftq_strerror(st));
         return 1;
     }
     CUDA_CHECK(cudaSetDevice(cfg.gpu));
@@ -140,8 +159,9 @@ int run_cuda_row_tile(CudaBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
     { std::vector<uint16_t>().swap(h_fp16); }
 
     const uint32_t max_batch = *std::max_element(cfg.batches.begin(), cfg.batches.end());
+    const size_t dst_bytes = size_t(max_batch) * cfg.dim * sizeof(float);
     float *d_dst = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_dst, size_t(max_batch) * cfg.dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_dst, dst_bytes));
 
     std::vector<int32_t *> d_ids_vec;
     for (uint32_t b : cfg.batches) {
@@ -162,17 +182,23 @@ int run_cuda_row_tile(CudaBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
     for (uint16_t q3 : cfg.rates_q3) {
         auto h16 = ftq_bench::make_synth_ftq_tensor(cfg.vocab, cfg.dim, q3, 0u, 0x1000u + q3, 0u, 0u);
         auto hrt = ftq_bench::make_synth_ftq_tensor(cfg.vocab, cfg.dim, q3, FTQ_FLAG_ROW_TILE, 0x2000u + q3, 0u, 0u);
-        ftq_cuda_tensor *w16 = nullptr;
-        ftq_cuda_tensor *wrt = nullptr;
-        ftq_status st = ftq_cuda_tensor_create(env.ctx, &h16.view, &w16);
-        if (st != FTQ_OK) {
-            std::fprintf(stderr, "ftq_cuda_tensor_create(16x16) failed: %s\n", ftq_strerror(st));
-            return 1;
-        }
-        st = ftq_cuda_tensor_create(env.ctx, &hrt.view, &wrt);
-        if (st != FTQ_OK) {
-            std::fprintf(stderr, "ftq_cuda_tensor_create(row_tile) failed: %s\n", ftq_strerror(st));
-            ftq_cuda_tensor_destroy(w16);
+        ftq_weight *w16 = nullptr;
+        ftq_weight *wrt = nullptr;
+        auto bind_host = [&](const ftq_bench::SynthFtqTensor &ht, ftq_weight **out_w, const char *label) -> bool {
+            ftq_weight_bind_desc bd{};
+            ftq_weight_bind_desc_init(&bd);
+            bd.flags = FTQ_BIND_FROM_HOST_TENSOR;
+            bd.host_tensor = &ht.view;
+            const ftq_status b_st = ftq_weight_bind(env.ctx, &bd, out_w);
+            if (b_st != FTQ_OK) {
+                std::fprintf(stderr, "ftq_weight_bind(%s) failed: %s\n", label, ftq_strerror(b_st));
+                return false;
+            }
+            return true;
+        };
+        if (!bind_host(h16, &w16, "16x16")) return 1;
+        if (!bind_host(hrt, &wrt, "row_tile")) {
+            ftq_weight_destroy(w16);
             return 1;
         }
 
@@ -192,12 +218,33 @@ int run_cuda_row_tile(CudaBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
                     d_fp16, did, d_dst, cfg.vocab, cfg.dim);
                 return (cudaGetLastError() == cudaSuccess) ? FTQ_OK : FTQ_ERROR_BACKEND;
             });
-            const auto s_16 = bench_cuda_op(env, cfg.warmup, cfg.iters, [&]() -> ftq_status {
-                return ftq_cuda_get_rows_f32_device(env.ctx, w16, did, n_rows, d_dst, 0, env.stream);
-            });
-            const auto s_rt = bench_cuda_op(env, cfg.warmup, cfg.iters, [&]() -> ftq_status {
-                return ftq_cuda_get_rows_f32_device(env.ctx, wrt, did, n_rows, d_dst, 0, env.stream);
-            });
+            auto run_rows = [&](const ftq_weight *w) {
+                ftq_get_rows_op op{};
+                ftq_get_rows_op_init(&op);
+                op.n_rows = n_rows;
+                op.dst_dtype = FTQ_DTYPE_F32;
+                op.row_ids = ftq_buf_ptr(did, size_t(n_rows) * sizeof(int32_t));
+                op.dst = ftq_buf_ptr(d_dst, dst_bytes);
+                ftq_op_check_arg chk{};
+                ftq_op_check_arg_init(&chk, FTQ_OP_GET_ROWS);
+                chk.weight = w;
+                chk.op_desc = &op;
+                ftq_op_requirements req{};
+                ftq_op_requirements_init(&req);
+                if (ftq_op_check(env.ctx, &chk, &req) == FTQ_OK && req.scratch_bytes > 0u) {
+                    if (!env.ensure_scratch(size_t(req.scratch_bytes))) {
+                        std::fprintf(stderr, "CUDA scratch allocation failed (%llu bytes)\n",
+                                     (unsigned long long)req.scratch_bytes);
+                        std::exit(2);
+                    }
+                }
+                return bench_cuda_op(env, cfg.warmup, cfg.iters, [&]() -> ftq_status {
+                    ftq_cmd cmd = ftq_cmd_cuda(env.stream, env.scratch_buf(), FTQ_CMD_DEFAULT);
+                    return ftq_get_rows(env.ctx, &cmd, w, &op);
+                });
+            };
+            const auto s_16 = run_rows(w16);
+            const auto s_rt = run_rows(wrt);
             const uint64_t row_bytes = uint64_t(n_rows) * ((uint64_t(cfg.dim) * q3) / 8u + sizeof(uint16_t) + uint64_t(cfg.dim) * sizeof(float));
             std::printf("  %7u | %10.1f | %10.1f | %10.1f | %8.2fx | %8.2fx | %9.1f\n",
                         n_rows, s_fp16.min_us, s_16.min_us, s_rt.min_us,
@@ -206,8 +253,8 @@ int run_cuda_row_tile(CudaBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
                         ftq_bench::effective_gbps(row_bytes, s_rt.min_us));
         }
 
-        ftq_cuda_tensor_destroy(wrt);
-        ftq_cuda_tensor_destroy(w16);
+        ftq_weight_destroy(wrt);
+        ftq_weight_destroy(w16);
     }
 
     for (int32_t *p : d_ids_vec) cudaFree(p);
@@ -218,7 +265,7 @@ int run_cuda_row_tile(CudaBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
 
 int run_cuda_moe_rot(CudaBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
     const uint32_t max_tok = *std::max_element(cfg.tokens.begin(), cfg.tokens.end());
-    const uint32_t gemm_flags = ftq_bench::gemm_flags_for_mode(cfg.mode);
+    const uint32_t prec_flags = ftq_bench::prec_flags_for_mode(cfg.mode);
     const char *dev_order = std::getenv("CUDA_DEVICE_ORDER");
 
     auto run_subsuite = [&](const char *title, uint32_t rows, uint32_t cols, uint32_t n_x_slots, bool is_out_side) -> int {
@@ -255,36 +302,82 @@ int run_cuda_moe_rot(CudaBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
             auto pack_per   = ftq_bench::build_moe_blob_pack(cfg.experts, rows, cols, q3, rot_flag, false, 0x4000u + q3);
             auto pack_share = ftq_bench::build_moe_blob_pack(cfg.experts, rows, cols, q3, rot_flag, true,  0x5000u + q3);
 
-            auto create_tbl = [&](const ftq_bench::MoeBlobPack &pk, uint8_t **out_d_blobs, ftq_cuda_moe_table **out_tbl) -> int {
+            auto create_tbl = [&](const ftq_bench::MoeBlobPack &pk, uint8_t **out_d_blobs, ftq_moe_table **out_tbl) -> int {
                 CUDA_CHECK(cudaMalloc(out_d_blobs, pk.blobs.size()));
                 CUDA_CHECK(cudaMemcpy(*out_d_blobs, pk.blobs.data(), pk.blobs.size(), cudaMemcpyHostToDevice));
-                const ftq_status st = ftq_cuda_moe_table_from_device_blobs(
-                    env.ctx, cfg.experts, pk.headers64.data(), *out_d_blobs, 0, out_tbl);
+                ftq_moe_part_desc pd{};
+                ftq_moe_part_desc_init(&pd);
+                pd.base = ftq_buf_ptr(*out_d_blobs, uint64_t(pk.blobs.size()));
+                ftq_moe_table_desc td{};
+                ftq_moe_table_desc_init(&td);
+                td.mode = FTQ_MOE_TABLE_STATIC;
+                td.n_slots = cfg.experts;
+                td.n_parts = 1u;
+                td.parts = &pd;
+                td.host_headers64 = pk.headers64.data();
+                const ftq_status st = ftq_moe_table_create(env.ctx, &td, out_tbl);
                 if (st != FTQ_OK) {
-                    std::fprintf(stderr, "ftq_cuda_moe_table_from_device_blobs failed: %s\n", ftq_strerror(st));
+                    std::fprintf(stderr, "ftq_moe_table_create failed: %s\n", ftq_strerror(st));
                     return 1;
                 }
                 return 0;
             };
 
             uint8_t *d_unrot = nullptr, *d_per = nullptr, *d_share = nullptr;
-            ftq_cuda_moe_table *t_unrot = nullptr, *t_per = nullptr, *t_share = nullptr;
+            ftq_moe_table *t_unrot = nullptr, *t_per = nullptr, *t_share = nullptr;
             if (create_tbl(pack_unrot, &d_unrot, &t_unrot) != 0 ||
                 create_tbl(pack_per, &d_per, &t_per) != 0 ||
                 create_tbl(pack_share, &d_share, &t_share) != 0) {
+                if (t_share) ftq_moe_table_destroy(t_share);
+                if (t_per) ftq_moe_table_destroy(t_per);
+                if (t_unrot) ftq_moe_table_destroy(t_unrot);
+                if (d_share) cudaFree(d_share);
+                if (d_per) cudaFree(d_per);
+                if (d_unrot) cudaFree(d_unrot);
+                return 1;
+            }
+
+            auto get_caps = [&](const ftq_moe_table *tbl, uint32_t &out_caps) -> bool {
+                ftq_moe_table_info ti{};
+                ftq_moe_table_info_init(&ti);
+                if (ftq_moe_table_get_info(tbl, 0u, &ti) != FTQ_OK) return false;
+                out_caps = ti.caps;
+                return true;
+            };
+            uint32_t caps_per = 0u, caps_share = 0u;
+            if (!get_caps(t_per, caps_per) || !get_caps(t_share, caps_share)) {
+                std::fprintf(stderr, "ftq_moe_table_get_info failed\n");
+                ftq_moe_table_destroy(t_share);
+                ftq_moe_table_destroy(t_per);
+                ftq_moe_table_destroy(t_unrot);
+                cudaFree(d_share);
+                cudaFree(d_per);
+                cudaFree(d_unrot);
                 return 1;
             }
 
             if (is_out_side) {
-                if (ftq_cuda_moe_table_has_shared_rot_out(t_per) != 0 ||
-                    ftq_cuda_moe_table_has_shared_rot_out(t_share) != 1) {
+                if ((caps_per & FTQ_MOE_CAP_SHARED_ROT_OUT) != 0u ||
+                    (caps_share & FTQ_MOE_CAP_SHARED_ROT_OUT) == 0u) {
                     std::fprintf(stderr, "CUDA shared_rot_out introspection mismatch\n");
+                    ftq_moe_table_destroy(t_share);
+                    ftq_moe_table_destroy(t_per);
+                    ftq_moe_table_destroy(t_unrot);
+                    cudaFree(d_share);
+                    cudaFree(d_per);
+                    cudaFree(d_unrot);
                     return 1;
                 }
             } else {
-                if (ftq_cuda_moe_table_has_shared_rot_in(t_per) != 0 ||
-                    ftq_cuda_moe_table_has_shared_rot_in(t_share) != 1) {
+                if ((caps_per & FTQ_MOE_CAP_SHARED_ROT_IN) != 0u ||
+                    (caps_share & FTQ_MOE_CAP_SHARED_ROT_IN) == 0u) {
                     std::fprintf(stderr, "CUDA shared_rot_in introspection mismatch\n");
+                    ftq_moe_table_destroy(t_share);
+                    ftq_moe_table_destroy(t_per);
+                    ftq_moe_table_destroy(t_unrot);
+                    cudaFree(d_share);
+                    cudaFree(d_per);
+                    cudaFree(d_unrot);
                     return 1;
                 }
             }
@@ -299,19 +392,39 @@ int run_cuda_moe_rot(CudaBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
                 const uint32_t nt = cfg.tokens[ti];
                 const int32_t *did = d_ids_vec[ti];
 
-                auto run_tbl = [&](const ftq_cuda_moe_table *tbl, uint32_t extra_flags) {
-                    ftq_moe_gemm_desc d{};
-                    ftq_moe_gemm_desc_init(&d);
-                    d.flags = gemm_flags | extra_flags;
-                    d.n_tokens = nt;
-                    d.top_k = cfg.top_k;
-                    d.n_x_slots = n_x_slots;
+                auto run_tbl = [&](const ftq_moe_table *tbl, uint32_t extra_flags) {
+                    ftq_moe_routed_op op{};
+                    ftq_moe_routed_op_init(&op);
+                    op.n_tokens = nt;
+                    op.top_k = cfg.top_k;
+                    op.n_x_slots = n_x_slots;
+                    op.x_dtype = FTQ_DTYPE_F32;
+                    op.y_dtype = FTQ_DTYPE_F32;
+                    op.prec_flags = prec_flags;
+                    op.output_mode = FTQ_MOE_OUT_SLOTS;
+                    op.flags = extra_flags;
+                    op.ids = ftq_buf_ptr(did, size_t(nt) * cfg.top_k * sizeof(int32_t));
+                    op.x = ftq_buf_ptr(d_x, x_bytes);
+                    op.y = ftq_buf_ptr(d_y, y_bytes);
                     if ((extra_flags & FTQ_MOE_KEEP_ROT_OUT) != 0u) {
-                        d.y_slot_stride_bytes = uint64_t(pr_max) * sizeof(float);
+                        op.y_slot_stride_bytes = uint64_t(pr_max) * sizeof(float);
+                    }
+                    ftq_op_check_arg chk{};
+                    ftq_op_check_arg_init(&chk, FTQ_OP_MOE_ROUTED);
+                    chk.moe_proj = ftq_proj(tbl, 0u);
+                    chk.op_desc = &op;
+                    ftq_op_requirements req{};
+                    ftq_op_requirements_init(&req);
+                    if (ftq_op_check(env.ctx, &chk, &req) == FTQ_OK && req.scratch_bytes > 0u) {
+                        if (!env.ensure_scratch(size_t(req.scratch_bytes))) {
+                            std::fprintf(stderr, "CUDA scratch allocation failed (%llu bytes)\n",
+                                         (unsigned long long)req.scratch_bytes);
+                            std::exit(2);
+                        }
                     }
                     return bench_cuda_op(env, cfg.warmup, cfg.iters, [&]() -> ftq_status {
-                        return ftq_cuda_moe_gemm_f32_device(
-                            env.ctx, tbl, &d, did, nullptr, d_x, d_y, env.stream);
+                        ftq_cmd cmd = ftq_cmd_cuda(env.stream, env.scratch_buf(), FTQ_CMD_DEFAULT);
+                        return ftq_moe_routed(env.ctx, &cmd, ftq_proj(tbl, 0u), &op);
                     });
                 };
 
@@ -330,9 +443,9 @@ int run_cuda_moe_rot(CudaBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
                             vs_unrot_pct, saved_pct);
             }
 
-            ftq_cuda_moe_table_destroy(t_share);
-            ftq_cuda_moe_table_destroy(t_per);
-            ftq_cuda_moe_table_destroy(t_unrot);
+            ftq_moe_table_destroy(t_share);
+            ftq_moe_table_destroy(t_per);
+            ftq_moe_table_destroy(t_unrot);
             cudaFree(d_share);
             cudaFree(d_per);
             cudaFree(d_unrot);

@@ -112,15 +112,136 @@ struct OwnedTensor {
 
     std::vector<float> get_rows_f32(const int32_t *row_ids, uint32_t n_rows, ThreadPool *pool = nullptr) const {
         std::vector<float> out(static_cast<size_t>(n_rows) * static_cast<size_t>(fmt.cols));
-        ftq_exec ex{};
-        ex.pfor = pool ? ftq_pool_parallel_for : nullptr;
-        ex.pfor_ctx = pool ? pool->raw() : nullptr;
-        ex.n_workers = pool ? pool->threads() : 1u;
+        ftq_ctx *ctx = nullptr;
+        check(ftq_ctx_create_cpu(nullptr, &ctx));
+        struct CtxGuard { ftq_ctx *c; ~CtxGuard() { ftq_ctx_destroy(c); } } cg{ctx};
         ftq_tensor tv = view();
-        check(ftq_get_rows_f32(&tv, row_ids, n_rows, out.empty() ? nullptr : out.data(),
-                               static_cast<ptrdiff_t>(fmt.cols) * static_cast<ptrdiff_t>(sizeof(float)), &ex));
+        ftq_weight_bind_desc bdesc{};
+        ftq_weight_bind_desc_init(&bdesc);
+        bdesc.flags = FTQ_BIND_FROM_HOST_TENSOR;
+        bdesc.host_tensor = &tv;
+        ftq_weight *w = nullptr;
+        check(ftq_weight_bind(ctx, &bdesc, &w));
+        struct WGuard { ftq_weight *w; ~WGuard() { ftq_weight_destroy(w); } } wg{w};
+        ftq_get_rows_op op{};
+        ftq_get_rows_op_init(&op);
+        op.n_rows = n_rows;
+        op.dst_dtype = FTQ_DTYPE_F32;
+        op.flags = FTQ_GET_ROWS_STRICT_OOB;
+        op.row_ids = ftq_buf_ptr(row_ids, (uint64_t)n_rows * sizeof(int32_t));
+        op.dst = ftq_buf_ptr(out.data(), (uint64_t)out.size() * sizeof(float));
+        op.dst_row_stride_bytes = (uint64_t)fmt.cols * sizeof(float);
+        ftq_cmd cmd = ftq_cmd_cpu(pool ? ftq_pool_parallel_for : nullptr,
+                                  pool ? pool->raw() : nullptr,
+                                  pool ? pool->threads() : 1u,
+                                  ftq_buf_null());
+        check(ftq_get_rows(ctx, &cmd, w, &op));
         return out;
     }
+};
+
+class Context {
+public:
+    explicit Context(ftq_ctx *raw = nullptr) noexcept : ctx_(raw) {}
+    static Context create_cpu(uint32_t n_threads = 0u) {
+        ftq_cpu_cfg cfg{};
+        ftq_cpu_cfg_init(&cfg);
+        cfg.n_threads = n_threads;
+        ftq_ctx *c = nullptr;
+        check(ftq_ctx_create_cpu(&cfg, &c));
+        return Context(c);
+    }
+    ~Context() { reset(); }
+    Context(const Context &) = delete;
+    Context &operator=(const Context &) = delete;
+    Context(Context &&o) noexcept : ctx_(o.ctx_) { o.ctx_ = nullptr; }
+    Context &operator=(Context &&o) noexcept {
+        if (this != &o) { reset(); ctx_ = o.ctx_; o.ctx_ = nullptr; }
+        return *this;
+    }
+    void reset(ftq_ctx *c = nullptr) noexcept {
+        if (ctx_) ftq_ctx_destroy(ctx_);
+        ctx_ = c;
+    }
+    ftq_ctx *raw() const noexcept { return ctx_; }
+    ftq_ctx_info info() const {
+        ftq_ctx_info i{};
+        ftq_ctx_info_init(&i);
+        check(ftq_ctx_get_info(ctx_, &i));
+        return i;
+    }
+    void warmup() { check(ftq_ctx_warmup(ctx_)); }
+private:
+    ftq_ctx *ctx_;
+};
+
+class Weight {
+public:
+    explicit Weight(ftq_weight *raw = nullptr) noexcept : w_(raw) {}
+    static Weight bind(ftq_ctx *ctx, const ftq_weight_bind_desc &desc) {
+        ftq_weight *w = nullptr;
+        check(ftq_weight_bind(ctx, &desc, &w));
+        return Weight(w);
+    }
+    static Weight bind_blob(ftq_ctx *ctx, ftq_buf blob, const uint8_t *host_hdr64 = nullptr,
+                            uint64_t generation = 0u, uint32_t flags = FTQ_BIND_DEFAULT) {
+        ftq_weight *w = nullptr;
+        check(ftq_weight_bind_blob(ctx, blob, host_hdr64, generation, flags, &w));
+        return Weight(w);
+    }
+    ~Weight() { reset(); }
+    Weight(const Weight &) = delete;
+    Weight &operator=(const Weight &) = delete;
+    Weight(Weight &&o) noexcept : w_(o.w_) { o.w_ = nullptr; }
+    Weight &operator=(Weight &&o) noexcept {
+        if (this != &o) { reset(); w_ = o.w_; o.w_ = nullptr; }
+        return *this;
+    }
+    void reset(ftq_weight *w = nullptr) noexcept {
+        if (w_) ftq_weight_destroy(w_);
+        w_ = w;
+    }
+    ftq_weight *raw() const noexcept { return w_; }
+    ftq_weight_info info() const {
+        ftq_weight_info i{};
+        ftq_weight_info_init(&i);
+        check(ftq_weight_get_info(w_, &i));
+        return i;
+    }
+private:
+    ftq_weight *w_;
+};
+
+class MoeTable {
+public:
+    explicit MoeTable(ftq_moe_table *raw = nullptr) noexcept : t_(raw) {}
+    static MoeTable create(ftq_ctx *ctx, const ftq_moe_table_desc &desc) {
+        ftq_moe_table *t = nullptr;
+        check(ftq_moe_table_create(ctx, &desc, &t));
+        return MoeTable(t);
+    }
+    ~MoeTable() { reset(); }
+    MoeTable(const MoeTable &) = delete;
+    MoeTable &operator=(const MoeTable &) = delete;
+    MoeTable(MoeTable &&o) noexcept : t_(o.t_) { o.t_ = nullptr; }
+    MoeTable &operator=(MoeTable &&o) noexcept {
+        if (this != &o) { reset(); t_ = o.t_; o.t_ = nullptr; }
+        return *this;
+    }
+    void reset(ftq_moe_table *t = nullptr) noexcept {
+        if (t_) ftq_moe_table_destroy(t_);
+        t_ = t;
+    }
+    ftq_moe_table *raw() const noexcept { return t_; }
+    ftq_projection part(uint32_t p = 0u) const noexcept { return ftq_proj(t_, p); }
+    ftq_moe_table_info info(uint32_t p = 0u) const {
+        ftq_moe_table_info i{};
+        ftq_moe_table_info_init(&i);
+        check(ftq_moe_table_get_info(t_, p, &i));
+        return i;
+    }
+private:
+    ftq_moe_table *t_;
 };
 
 inline OwnedTensor encode_f32(

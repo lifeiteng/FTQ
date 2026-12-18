@@ -5,13 +5,13 @@
 
 using namespace ftq_vulkan_internal;
 
-namespace {
+namespace ftq_vulkan_internal {
 
-ftq_status encode_fwht_batch_impl(ftq_vulkan_encoder *enc,
-                                  ftq_vulkan_buffer data,
-                                  uint32_t batch, uint32_t padded_width,
-                                  ftq_vulkan_buffer signs, int pre_sign,
-                                  bool is_f16) {
+ftq_status encode_vk_fwht128_batch(ftq_vulkan_encoder *enc,
+                                   ftq_vulkan_buffer data,
+                                   uint32_t batch, uint32_t padded_width,
+                                   ftq_vulkan_buffer signs, int pre_sign,
+                                   bool is_f16) {
     if (!enc || !enc->recording) return FTQ_ERROR_INVALID_ARG;
     ftq_vulkan_ctx *ctx = enc->owner;
     if (is_f16 && (!ctx->info.active_features.storage_buffer_16bit ||
@@ -83,22 +83,89 @@ ftq_status encode_fwht_batch_impl(ftq_vulkan_encoder *enc,
         &spec, 1u, binds, 2u, &push, sizeof(push), gx, gy, 1u);
 }
 
-} // namespace
+ftq_status vulkan_fwht128_check_and_run(ftq_vulkan_ctx *ctx, ftq_vk_encoder *enc,
+                                        const ftq_fwht128_op *op, ftq_op_requirements *out_req,
+                                        bool execute) {
+    if (!ctx || !op) return FTQ_ERROR_INVALID_ARG;
+    FTQ_VK_RETURN_IF_ERR(ftq_internal::validate_ext_struct(
+        op, op->struct_size, static_cast<uint32_t>(sizeof(ftq_fwht128_op)), 4096u));
+    auto reject = [&](ftq_status err) -> ftq_status {
+        if (out_req) {
+            ftq_op_requirements_init(out_req);
+            out_req->supported = 0u;
+            out_req->reject_reason = err;
+        }
+        return execute ? err : FTQ_OK;
+    };
+    if (op->reserved != 0u) return reject(FTQ_ERROR_INVALID_ARG);
+    if (op->dtype != FTQ_DTYPE_F32 && op->dtype != FTQ_DTYPE_F16) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    const bool is_f16 = (op->dtype == FTQ_DTYPE_F16);
+    if (is_f16 && (!ctx->info.active_features.storage_buffer_16bit ||
+                   !ctx->info.active_features.shader_float16)) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    if (op->padded_width == 0u || (op->padded_width % FTQ_FWHT_BLOCK) != 0u) {
+        return reject(FTQ_ERROR_BAD_SHAPE);
+    }
+    if (op->signs.handle == 0u && (op->signs.offset != 0u || op->signs.size != 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
+    if (op->data.handle == 0u && (op->data.offset != 0u || op->data.size != 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
 
-extern "C" {
+    if (out_req) {
+        ftq_op_requirements_init(out_req);
+        out_req->supported = 1u;
+        out_req->reject_reason = FTQ_OK;
+        out_req->selected_path = FTQ_PATH_F32;
+        out_req->scratch_bytes = 0u;
+        out_req->scratch_align = static_cast<size_t>(
+            std::max<uint64_t>(ctx->info.min_storage_buffer_offset_alignment, 16u));
+    }
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_encode_fwht128_batch_f32(ftq_vulkan_encoder *enc,
-                                                              ftq_vulkan_buffer data,
-                                                              uint32_t batch, uint32_t padded_width,
-                                                              ftq_vulkan_buffer signs, int pre_sign) {
-    return encode_fwht_batch_impl(enc, data, batch, padded_width, signs, pre_sign, false);
+    if (!execute) {
+        if (op->batch > 0u && op->data.handle != 0u) {
+            const size_t elem_size = is_f16 ? sizeof(uint16_t) : sizeof(float);
+            uint64_t data_bytes = 0u;
+            ftq_vulkan_buffer data = vk_buf_from_ftq_buf(op->data);
+            ftq_status st = validate_2d_buffer_span(
+                ctx, data, op->batch, op->padded_width, elem_size, 0, elem_size, &data_bytes);
+            if (st != FTQ_OK) return reject(st);
+            SsboBinding b_data{};
+            st = make_ssbo_binding(ctx, data, data_bytes, elem_size, &b_data);
+            if (st != FTQ_OK) return reject(st);
+            if (op->signs.handle != 0u) {
+                uint64_t signs_bytes = op->padded_width / 8u;
+                ftq_vulkan_buffer signs = vk_buf_from_ftq_buf(op->signs);
+                if (data.buffer == signs.buffer &&
+                    ftq_internal::byte_ranges_overlap(data.offset, data_bytes, signs.offset, signs_bytes)) {
+                    return reject(FTQ_ERROR_INVALID_ARG);
+                }
+                SsboBinding b_signs{};
+                st = make_ssbo_binding(ctx, signs, signs_bytes, 1u, &b_signs);
+                if (st != FTQ_OK) return reject(st);
+            }
+        } else if (op->signs.handle != 0u) {
+            uint64_t signs_bytes = op->padded_width / 8u;
+            SsboBinding b_signs{};
+            ftq_status st = make_ssbo_binding(
+                ctx, vk_buf_from_ftq_buf(op->signs), signs_bytes, 1u, &b_signs);
+            if (st != FTQ_OK) return reject(st);
+        }
+        return FTQ_OK;
+    }
+
+    return encode_vk_fwht128_batch(
+        enc,
+        vk_buf_from_ftq_buf(op->data),
+        op->batch,
+        op->padded_width,
+        vk_buf_from_ftq_buf(op->signs),
+        op->pre_sign,
+        is_f16);
 }
 
-FTQ_VULKAN_API ftq_status ftq_vulkan_encode_fwht128_batch_f16(ftq_vulkan_encoder *enc,
-                                                              ftq_vulkan_buffer data,
-                                                              uint32_t batch, uint32_t padded_width,
-                                                              ftq_vulkan_buffer signs, int pre_sign) {
-    return encode_fwht_batch_impl(enc, data, batch, padded_width, signs, pre_sign, true);
-}
-
-} // extern "C"
+} // namespace ftq_vulkan_internal

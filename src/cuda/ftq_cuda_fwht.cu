@@ -849,34 +849,197 @@ ftq_status launch_fwht_f64_to_f32_post_batch(const double *out_f64, float *y_f32
 
 } // namespace ftq_cuda_internal
 
-extern "C" {
+namespace {
 
-ftq_status ftq_cuda_fwht128_batch_f32_device(float *data, uint32_t batch, uint32_t padded_width,
-                                             const uint8_t *signs, int pre, void *stream) {
-    if (!batch || !padded_width) return FTQ_OK;
-    if (!data || (padded_width % 128u) != 0u) return FTQ_ERROR_INVALID_ARG;
-    size_t sb = size_t(padded_width / 128u);
-    size_t total_blocks = 0;
-    if (!ftq_internal::safe_mul_size(size_t(batch), sb, &total_blocks) ||
-        total_blocks > SIZE_MAX / (128u * sizeof(float)))
-        return FTQ_ERROR_BAD_SHAPE;
-    (void)cudaGetLastError();
-    return transform(data, total_blocks, 1, sb, signs, pre != 0, static_cast<cudaStream_t>(stream));
+__global__ void convert_f16_to_f32_2d_kernel(
+    const uint16_t *src, ptrdiff_t ld_src, unsigned rows, unsigned cols,
+    float *dst, ptrdiff_t ld_dst) {
+    size_t total = size_t(rows) * size_t(cols);
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        unsigned r = unsigned(idx / cols);
+        unsigned c = unsigned(idx % cols);
+        dst[ptrdiff_t(r) * ld_dst + ptrdiff_t(c)] = read_value(src[ptrdiff_t(r) * ld_src + ptrdiff_t(c)]);
+    }
 }
 
-ftq_status ftq_cuda_fwht128_batch_f16_device(uint16_t *data, uint32_t batch, uint32_t padded_width,
-                                             const uint8_t *signs, int pre, void *stream) {
-    if (!batch || !padded_width) return FTQ_OK;
-    if (!data || (padded_width % 128u) != 0u) return FTQ_ERROR_INVALID_ARG;
-    size_t sb = size_t(padded_width / 128u);
-    size_t total_blocks = 0;
-    if (!ftq_internal::safe_mul_size(size_t(batch), sb, &total_blocks) ||
-        total_blocks > SIZE_MAX / (128u * sizeof(uint16_t)))
-        return FTQ_ERROR_BAD_SHAPE;
-    (void)cudaGetLastError();
-    fwht_f16_rows<<<grid((total_blocks + 3) / 4), threads, 0, static_cast<cudaStream_t>(stream)>>>(
-        data, total_blocks, sb, signs, pre != 0);
+__global__ void convert_f32_to_f16_2d_kernel(
+    const float *src, ptrdiff_t ld_src, unsigned rows, unsigned cols,
+    uint16_t *dst, ptrdiff_t ld_dst) {
+    size_t total = size_t(rows) * size_t(cols);
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        unsigned r = unsigned(idx / cols);
+        unsigned c = unsigned(idx % cols);
+        write_value(dst + ptrdiff_t(r) * ld_dst + ptrdiff_t(c), src[ptrdiff_t(r) * ld_src + ptrdiff_t(c)]);
+    }
+}
+
+__global__ void beta_add_f32_2d_kernel(
+    const float *src, ptrdiff_t ld_src, unsigned rows, unsigned cols,
+    float beta, float *dst, ptrdiff_t ld_dst) {
+    size_t total = size_t(rows) * size_t(cols);
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        unsigned r = unsigned(idx / cols);
+        unsigned c = unsigned(idx % cols);
+        float v = src[ptrdiff_t(r) * ld_src + ptrdiff_t(c)];
+        float *dp = dst + ptrdiff_t(r) * ld_dst + ptrdiff_t(c);
+        *dp = (beta != 0.0f) ? (v + beta * (*dp)) : v;
+    }
+}
+
+__global__ void beta_add_f16_2d_kernel(
+    const float *src, ptrdiff_t ld_src, unsigned rows, unsigned cols,
+    float beta, uint16_t *dst, ptrdiff_t ld_dst) {
+    size_t total = size_t(rows) * size_t(cols);
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        unsigned r = unsigned(idx / cols);
+        unsigned c = unsigned(idx % cols);
+        float v = src[ptrdiff_t(r) * ld_src + ptrdiff_t(c)];
+        uint16_t *dp = dst + ptrdiff_t(r) * ld_dst + ptrdiff_t(c);
+        float out_v = (beta != 0.0f) ? (v + beta * read_value(*dp)) : v;
+        write_value(dp, out_v);
+    }
+}
+
+__global__ void dequant_block_i8_to_f32_2d_kernel(
+    const uint8_t *src_bytes, size_t src_row_stride_bytes,
+    uint32_t block_elems, uint32_t block_bytes, uint32_t scale_offset, uint32_t data_offset,
+    unsigned batch, unsigned cols, float *dst, ptrdiff_t ld_dst) {
+    size_t total = size_t(batch) * size_t(cols);
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        unsigned b = unsigned(idx / cols);
+        unsigned c = unsigned(idx % cols);
+        unsigned blk_idx = c / block_elems;
+        unsigned blk_off = c % block_elems;
+        const uint8_t *blk = src_bytes + size_t(b) * src_row_stride_bytes + size_t(blk_idx) * size_t(block_bytes);
+        uint16_t sh = uint16_t(blk[scale_offset]) | (uint16_t(blk[scale_offset + 1u]) << 8);
+        float sc = read_value(sh);
+        int8_t q = reinterpret_cast<const int8_t *>(blk + data_offset)[blk_off];
+        dst[ptrdiff_t(b) * ld_dst + ptrdiff_t(c)] = sc * float(q);
+    }
+}
+
+} // namespace
+
+namespace ftq_cuda_internal {
+
+ftq_status launch_convert_f16_to_f32_2d(const uint16_t *src, ptrdiff_t ld_src, unsigned rows,
+                                        unsigned cols, float *dst, ptrdiff_t ld_dst,
+                                        cudaStream_t stream) {
+    size_t total = size_t(rows) * size_t(cols);
+    if (total == 0u) return FTQ_OK;
+    convert_f16_to_f32_2d_kernel<<<grid((total + threads - 1u) / threads), threads, 0, stream>>>(
+        src, ld_src, rows, cols, dst, ld_dst);
     return status(cudaGetLastError());
 }
 
-} // extern "C"
+ftq_status launch_convert_f32_to_f16_2d(const float *src, ptrdiff_t ld_src, unsigned rows,
+                                        unsigned cols, uint16_t *dst, ptrdiff_t ld_dst,
+                                        cudaStream_t stream) {
+    size_t total = size_t(rows) * size_t(cols);
+    if (total == 0u) return FTQ_OK;
+    convert_f32_to_f16_2d_kernel<<<grid((total + threads - 1u) / threads), threads, 0, stream>>>(
+        src, ld_src, rows, cols, dst, ld_dst);
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_beta_add_f32_2d(const float *src, ptrdiff_t ld_src, unsigned rows,
+                                  unsigned cols, float beta, float *dst, ptrdiff_t ld_dst,
+                                  cudaStream_t stream) {
+    size_t total = size_t(rows) * size_t(cols);
+    if (total == 0u) return FTQ_OK;
+    beta_add_f32_2d_kernel<<<grid((total + threads - 1u) / threads), threads, 0, stream>>>(
+        src, ld_src, rows, cols, beta, dst, ld_dst);
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_beta_add_f16_2d(const float *src, ptrdiff_t ld_src, unsigned rows,
+                                  unsigned cols, float beta, uint16_t *dst, ptrdiff_t ld_dst,
+                                  cudaStream_t stream) {
+    size_t total = size_t(rows) * size_t(cols);
+    if (total == 0u) return FTQ_OK;
+    beta_add_f16_2d_kernel<<<grid((total + threads - 1u) / threads), threads, 0, stream>>>(
+        src, ld_src, rows, cols, beta, dst, ld_dst);
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_dequant_block_i8_to_f32_2d(const uint8_t *src_bytes, size_t src_row_stride_bytes,
+                                             uint32_t block_elems, uint32_t block_bytes,
+                                             uint32_t scale_offset, uint32_t data_offset,
+                                             unsigned batch, unsigned cols,
+                                             float *dst, ptrdiff_t ld_dst, cudaStream_t stream) {
+    size_t total = size_t(batch) * size_t(cols);
+    if (total == 0u) return FTQ_OK;
+    dequant_block_i8_to_f32_2d_kernel<<<grid((total + threads - 1u) / threads), threads, 0, stream>>>(
+        src_bytes, src_row_stride_bytes, block_elems, block_bytes, scale_offset, data_offset,
+        batch, cols, dst, ld_dst);
+    return status(cudaGetLastError());
+}
+
+ftq_status cuda_fwht128_check(const ::ftq_cuda_ctx *ctx, const ftq_fwht128_op *op,
+                             ftq_op_requirements *out_req) {
+    if (!ctx || !op || !out_req) return FTQ_ERROR_INVALID_ARG;
+    ftq_op_requirements_init(out_req);
+    auto reject = [&](ftq_status err) -> ftq_status {
+        out_req->supported = 0u;
+        out_req->reject_reason = err;
+        return FTQ_OK;
+    };
+    if (op->dtype != FTQ_DTYPE_F32 && op->dtype != FTQ_DTYPE_F16) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (op->padded_width == 0u || (op->padded_width % FTQ_FWHT_BLOCK) != 0u) return reject(FTQ_ERROR_BAD_SHAPE);
+    const size_t elem_sz = (op->dtype == FTQ_DTYPE_F16) ? sizeof(uint16_t) : sizeof(float);
+    size_t tot_elems = 0u, tot_bytes = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(op->batch), size_t(op->padded_width), &tot_elems) ||
+        !ftq_internal::safe_mul_size(tot_elems, elem_sz, &tot_bytes)) {
+        return reject(FTQ_ERROR_BAD_SHAPE);
+    }
+    out_req->supported = 1u;
+    out_req->reject_reason = FTQ_OK;
+    out_req->selected_path = FTQ_PATH_F32;
+    out_req->capturable = 1u;
+    return FTQ_OK;
+}
+
+ftq_status cuda_fwht128_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, const ftq_fwht128_op *op) {
+    cudaStream_t stream = nullptr;
+    bool dbg_graph = false;
+    FTQ_RETURN_IF_ERROR(validate_cuda_cmd(ctx, cmd, &stream, &dbg_graph));
+    if (!op) return FTQ_ERROR_INVALID_ARG;
+    if (op->dtype != FTQ_DTYPE_F32 && op->dtype != FTQ_DTYPE_F16) return FTQ_ERROR_UNSUPPORTED;
+    if (op->padded_width == 0u || (op->padded_width % FTQ_FWHT_BLOCK) != 0u) return FTQ_ERROR_BAD_SHAPE;
+    if (op->batch == 0u) return FTQ_OK;
+
+    const size_t sb = size_t(op->padded_width / FTQ_FWHT_BLOCK);
+    size_t total_blocks = 0u, tot_elems = 0u, data_bytes = 0u;
+    const size_t elem_sz = (op->dtype == FTQ_DTYPE_F16) ? sizeof(uint16_t) : sizeof(float);
+    if (!ftq_internal::safe_mul_size(size_t(op->batch), sb, &total_blocks) ||
+        !ftq_internal::safe_mul_size(size_t(op->batch), size_t(op->padded_width), &tot_elems) ||
+        !ftq_internal::safe_mul_size(tot_elems, elem_sz, &data_bytes)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    FTQ_RETURN_IF_ERROR(check_buf_bytes(op->data, data_bytes, elem_sz));
+    const size_t signs_bytes = size_t(op->padded_width / 8u);
+    const uint8_t *signs = nullptr;
+    if (op->signs.handle != 0u) {
+        FTQ_RETURN_IF_ERROR(check_buf_bytes(op->signs, signs_bytes, 1u));
+        signs = cuda_buf_ptr<const uint8_t>(op->signs);
+    }
+
+    DeviceGuard guard;
+    FTQ_RETURN_IF_ERROR(guard.enter(ctx->device));
+    (void)cudaGetLastError();
+    if (op->dtype == FTQ_DTYPE_F32) {
+        float *data = cuda_buf_ptr<float>(op->data);
+        return transform(data, total_blocks, 1, sb, signs, op->pre_sign != 0, stream);
+    }
+    uint16_t *data = cuda_buf_ptr<uint16_t>(op->data);
+    fwht_f16_rows<<<grid((total_blocks + 3u) / 4u), threads, 0, stream>>>(
+        data, total_blocks, sb, signs, op->pre_sign != 0);
+    return status(cudaGetLastError());
+}
+
+} // namespace ftq_cuda_internal
