@@ -59,6 +59,14 @@ float f16_to_f32(uint16_t bits) {
     return static_cast<float>(h);
 }
 
+ftq_encode_opts fast_metal_encode_opts(uint32_t quality = FTQ_QUALITY_FAST) {
+    ftq_encode_opts eo{};
+    ftq_encode_opts_init(&eo);
+    eo.quality = quality;
+    eo.refine_iters = 1u;
+    return eo;
+}
+
 /* ---------- 15. Fused epilogue (ftq_metal_encode_gemm_f32_with_epilogue / ftq_metal_encode_moe_gemm_f32_with_epilogue) ---------- */
 
 struct EpTensors {
@@ -73,6 +81,7 @@ int ep_make_dense(ftq_metal_ctx *ctx, ftq::ThreadPool &pool, uint32_t rows, uint
         w[i] = 0.3f * std::sin((float)(i * 7 + seed * 131 + 1)) + 0.05f * std::cos((float)(i * 3 + seed));
     ftq_encode_opts eo{};
     ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
     eo.quality = FTQ_QUALITY_FAST;
     out.host.push_back(ftq::encode_f32(w.data(), rows, cols, q3, flags, FTQ_QUALITY_FAST, &pool, &eo, lut));
     auto tv = out.host.back().view();
@@ -199,6 +208,7 @@ int test_weighted_reduce_limits(id<MTLDevice> dev, ftq_metal_ctx *ctx, ReduceCas
         std::vector<float> weights(rows * cols, 0.125f);
         ftq_encode_opts opts;
         ftq_encode_opts_init(&opts);
+        opts.refine_iters = 1u;
         opts.quality = FTQ_QUALITY_FAST;
         const uint16_t rates[]{16u};
         if (test == ReduceCase::VariableRate) opts.row_rates_q3 = rates;
@@ -1187,6 +1197,7 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                     w[i] = 0.3f * std::sin((float)(i * 5 + s * 23 + seed * 101 + 1));
                 ftq_encode_opts eo{};
                 ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
                 eo.quality = FTQ_QUALITY_FAST;
                 uint16_t q3 = (uniform || s % 3u != 0u) ? 32u : 24u;
                 uint8_t lut = (uniform || s % 2u == 0u) ? FTQ_LUT_DEFAULT : FTQ_LUT_FP16_1024;
@@ -1719,6 +1730,7 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                     for (size_t i = 0; i < w.size(); ++i) w[i] = 0.25f * std::sin((float)(i * 7 + s * 19 + seed));
                     ftq_encode_opts eo{};
                     ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
                     eo.quality = FTQ_QUALITY_FAST;
                     dst.push_back(ftq::encode_f32(w.data(), rows, RMC, 32u, fl, FTQ_QUALITY_FAST, &pool, &eo));
                 }
@@ -1908,6 +1920,7 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                     for (size_t i = 0; i < w.size(); ++i) w[i] = 0.25f * std::sin((float)(i * 11 + s * 29 + 7));
                     ftq_encode_opts eo{};
                     ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
                     eo.quality = FTQ_QUALITY_FAST;
                     tm_pk.push_back(ftq::encode_f32(w.data(), TM_MR, TM_MC, 32u, 0u, FTQ_QUALITY_FAST, &pool, &eo));
                 }
@@ -2020,6 +2033,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                              ftq_metal_tensor **out_m) -> int {
             ftq_encode_opts eo{};
             ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
             eo.quality = FTQ_QUALITY_FAST;
             out_h = ftq::encode_f32(w.data(), R, K, q3, 0u, FTQ_QUALITY_FAST, &pool, &eo, lut);
             ftq_tensor tv = out_h.view();
@@ -2190,6 +2204,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             fill(wp, 420u + s, 0.3f);
             ftq_encode_opts eo{};
             ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
             eo.quality = FTQ_QUALITY_FAST;
             u_up[s] = ftq::encode_f32(w0.data(), R, K, 16u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo,
                                       FTQ_LUT_INT8_1024);
@@ -2303,6 +2318,8 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             ftq_encode_opts eo0{}, eo1{};
             ftq_encode_opts_init(&eo0);
             ftq_encode_opts_init(&eo1);
+            eo0.refine_iters = 1u;
+            eo1.refine_iters = 1u;
             eo0.quality = FTQ_QUALITY_FAST;
             eo1.quality = FTQ_QUALITY_FAST;
             eo0.sign_seed = 0x11110000ULL + s;
@@ -2396,6 +2413,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         fill(w, 900u, 0.3f);
         ftq_encode_opts eo{};
         ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
         eo.quality = FTQ_QUALITY_FAST;
         auto h_mix = ftq::encode_f32(w.data(), R, K, 32u, 0u, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_FP16_1024);
         auto tv = h_mix.view();
@@ -2441,6 +2459,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         fill(w, 950u, 0.3f);
         ftq_encode_opts eo{};
         ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
         eo.quality = FTQ_QUALITY_FAST;
         auto h_base = ftq::encode_f32(w.data(), R, K, 32u, 0u, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_FP16_1024);
 
@@ -2564,6 +2583,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             std::vector<float> w((size_t)R * K, 1.0f);
             ftq_encode_opts eo{};
             ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
             eo.quality = FTQ_QUALITY_FAST;
             auto h_base = ftq::encode_f32(w.data(), R, K, 24u, 0u, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_INT8_1024);
             ftq_tensor tv = h_base.view();
@@ -2620,6 +2640,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             fill(w, 1201u, 0.4f);
             ftq_encode_opts eo{};
             ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
             eo.quality = FTQ_QUALITY_FAST;
             for (uint32_t rot : {0u, (uint32_t)FTQ_FLAG_ROT_IN_128}) {
                 auto h_base = ftq::encode_f32(w.data(), R, K, 16u, rot, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_INT8_1024);
@@ -2745,6 +2766,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                     fill(w, 1300u + s, 0.4f);
                     ftq_encode_opts eo{};
                     ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
                     eo.quality = FTQ_QUALITY_FAST;
                     slots_a[s] = ftq::encode_f32(w.data(), R, K, 16u, rot, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_INT8_1024);
                     slots_tiny[s] = slots_a[s];
@@ -2904,6 +2926,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             std::vector<float> w((size_t)R * K, 1.0f);
             ftq_encode_opts eo{};
             ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
             eo.quality = FTQ_QUALITY_FAST;
             auto h_base = ftq::encode_f32(w.data(), R, K, 16u, 0u, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_FP16_1024);
             ftq_tensor tv = h_base.view();
@@ -2947,6 +2970,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             std::vector<float> w((size_t)R * K, 1.0f);
             ftq_encode_opts eo{};
             ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
             eo.quality = FTQ_QUALITY_FAST;
             auto h_base = ftq::encode_f32(w.data(), R, K, 24u, 0u, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_INT8_1024);
             ftq_tensor tv = h_base.view();
@@ -3020,6 +3044,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                 fill(w1, 1500u + s, 0.3f);
                 ftq_encode_opts eo{};
                 ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
                 eo.quality = FTQ_QUALITY_FAST;
                 h_up[s] = ftq::encode_f32(w0.data(), R, K, 16u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo,
                                           FTQ_LUT_INT8_1024);
@@ -3110,6 +3135,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             std::vector<float> w((size_t)R * K, 0.1f);
             ftq_encode_opts eo{};
             ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
             auto h_base = ftq::encode_f32(w.data(), R, K, 16u, 0u, FTQ_QUALITY_FAST, &pool, &eo, FTQ_LUT_INT8_1024);
             auto tv = h_base.view();
             ftq_metal_tensor *mt = nullptr;
@@ -3178,6 +3204,7 @@ int ftq_test_metal_interop(void) {
         ftq::ThreadPool pool(2);
         ftq_encode_opts eo{};
         ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
         eo.quality = FTQ_QUALITY_FAST;
         eo.fit_custom_lut = 1u;
         auto enc = ftq::encode_f32(W.data(), R, C, 32u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST,
@@ -3221,6 +3248,7 @@ int ftq_test_metal_interop(void) {
             uint16_t tile_row_rates_q3[2] = {16u, 32u};
             ftq_encode_opts vo{};
             ftq_encode_opts_init(&vo);
+            vo.refine_iters = 1u;
             vo.quality = FTQ_QUALITY_FAST;
             vo.row_rates_q3 = tile_row_rates_q3;
             auto enc_v = ftq::encode_f32(Wv.data(), 32u, 32u, 32u, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST,
@@ -3414,7 +3442,8 @@ int ftq_test_metal_interop(void) {
 
         /* Verify 6: Fractional nc=36/40/44 parity (encode_gemv_f16, gemv_f32, decode_f16, dequant_i8) */
         {
-            ftq::ThreadPool pool_f(8);
+            ftq::ThreadPool pool_f(4);
+            const ftq_encode_opts fast_eo = fast_metal_encode_opts();
             const uint16_t frac_rates[] = {18u, 20u, 22u, 26u, 28u, 36u, 44u};
             const uint32_t shapes[][2] = {{128u, 128u}, {33u, 51u}};
             for (const auto &sh : shapes) {
@@ -3437,7 +3466,7 @@ int ftq_test_metal_interop(void) {
 
                 for (uint16_t q3 : frac_rates) {
                     ftq::OwnedTensor enc = ftq::encode_f32(SW.data(), SR, SC, q3, 0u, FTQ_QUALITY_FAST,
-                                                           &pool_f, nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+                                                           &pool_f, &fast_eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
                     auto tv_f = enc.view();
                     ftq_metal_tensor *mt_f = nullptr;
                     MCHECK(ftq_metal_tensor_create(ctx, &tv_f, &mt_f) == FTQ_OK, "frac tensor_create");
@@ -3512,9 +3541,10 @@ int ftq_test_metal_interop(void) {
             }
 
             const uint32_t rot_cases[] = {FTQ_FLAG_ROT_IN_128, FTQ_FLAG_ROT_OUT_128, FTQ_FLAG_ROT_BOTH_128};
+            const ftq_encode_opts fast_eo = fast_metal_encode_opts();
             for (uint32_t rf : rot_cases) {
                 ftq::OwnedTensor enc = ftq::encode_f32(OW.data(), OR, OC, 32u, rf, FTQ_QUALITY_FAST,
-                                                       nullptr, nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
+                                                       nullptr, &fast_eo, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
                 auto tv_o = enc.view();
                 ftq_metal_tensor *mt_o = nullptr;
                 MCHECK(ftq_metal_tensor_create(ctx, &tv_o, &mt_o) == FTQ_OK, "odd rot tensor_create");
@@ -3584,15 +3614,16 @@ int ftq_test_metal_interop(void) {
             };
 
             /* 8a: FP16_1024 + ROT_BOTH_128 + non-multiple dims */
+            const ftq_encode_opts fast_eo = fast_metal_encode_opts();
             ftq::OwnedTensor enc_f16 = ftq::encode_f32(DW.data(), DR, DC, 32u, FTQ_FLAG_ROT_BOTH_128,
-                                                       FTQ_QUALITY_FAST, nullptr, nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
+                                                       FTQ_QUALITY_FAST, nullptr, &fast_eo, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
             if (check_dequant_parity(enc_f16, FTQ_DECODE_DEFAULT, "Metal dq_i8 FP16_1024 DEFAULT") != 0) return 1;
             if (check_dequant_parity(enc_f16, FTQ_DECODE_PADDED, "Metal dq_i8 FP16_1024 PADDED") != 0) return 1;
 
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
             /* 8b: INT8_1024 with fine_delta=4.0f causing grid overflow -> absmax fallback */
             ftq::OwnedTensor enc_ov = ftq::encode_f32(DW.data(), DR, DC, 24u, 0u,
-                                                      FTQ_QUALITY_FAST, nullptr, nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+                                                      FTQ_QUALITY_FAST, nullptr, &fast_eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             enc_ov.fmt.fine_delta = 4.0f;
             if (check_dequant_parity(enc_ov, FTQ_DECODE_DEFAULT, "Metal dq_i8 fine_delta=4 overflow") != 0) return 1;
 #endif
@@ -3600,6 +3631,7 @@ int ftq_test_metal_interop(void) {
             /* 8c: Mixed FTQ_FLAG_VAR_RATE tile rows (nc=32/40/32 + fb=0/1/4) */
             ftq_encode_opts vopts{};
             ftq_encode_opts_init(&vopts);
+            vopts.refine_iters = 1u;
             vopts.quality = FTQ_QUALITY_FAST;
             const uint16_t r_rates[8] = {16u, 20u, 28u, 48u, 16u, 20u, 28u, 48u}; /* DPR/16 = 8 tile rows */
             vopts.row_rates_q3 = r_rates;
@@ -3684,7 +3716,8 @@ int ftq_test_metal_interop(void) {
          * Covering decode_f16_rot_in, decode_f32_stored_T + fwht128_batch_cols_from_T_to_f16,
          * decode_f32_rot_in, and fwht128_cols_f32 on 145x147 and non-128-multiple ROT_OUT 129x131. */
         {
-            ftq::ThreadPool pool_r(8);
+            ftq::ThreadPool pool_r(4);
+            const ftq_encode_opts fast_eo = fast_metal_encode_opts();
             struct RotDecSpec { uint32_t R, C, flags; uint16_t q3; };
             const RotDecSpec rspecs[] = {
                 {145u, 147u, FTQ_FLAG_ROT_IN_128,   32u},
@@ -3697,7 +3730,7 @@ int ftq_test_metal_interop(void) {
                 std::vector<float> RW((size_t)rs.R * rs.C);
                 for (size_t i = 0; i < RW.size(); ++i) RW[i] = 0.5f * std::sin((float)(i * 19 + 5));
                 ftq::OwnedTensor enc = ftq::encode_f32(RW.data(), rs.R, rs.C, rs.q3, rs.flags, FTQ_QUALITY_FAST,
-                                                       &pool_r, nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
+                                                       &pool_r, &fast_eo, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
                 auto tv_r = enc.view();
                 ftq_metal_tensor *mt_r = nullptr;
                 MCHECK(ftq_metal_tensor_create(ctx, &tv_r, &mt_r) == FTQ_OK, "rot dec tensor_create");
@@ -3783,14 +3816,15 @@ int ftq_test_metal_interop(void) {
 
         /* Verify 10 (N1 + N2): Concurrent ScratchPool stress test & unrotated nc=32/36/40/44 x=10000 overflow test */
         {
-            ftq::ThreadPool pool_c(8);
+            ftq::ThreadPool pool_c(4);
+            const ftq_encode_opts fast_eo = fast_metal_encode_opts();
             /* N1: Concurrent threads sharing ScratchPool across rotated encode_gemv_f16 and ROT_BOTH decode_f16 */
             const uint32_t CR = 145u, CC = 147u;
             std::vector<float> CW((size_t)CR * CC), CX(CC);
             for (size_t i = 0; i < CW.size(); ++i) CW[i] = 0.3f * std::sin((float)(i * 29 + 1));
             for (uint32_t c = 0; c < CC; ++c) CX[c] = 0.4f * std::cos((float)(c * 13 + 7));
             ftq::OwnedTensor enc_s = ftq::encode_f32(CW.data(), CR, CC, 32u, FTQ_FLAG_ROT_BOTH_128,
-                                                     FTQ_QUALITY_FAST, &pool_c, nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+                                                     FTQ_QUALITY_FAST, &pool_c, &fast_eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             auto tv_s = enc_s.view();
             ftq_metal_tensor *mt_s = nullptr;
             MCHECK(ftq_metal_tensor_create(ctx, &tv_s, &mt_s) == FTQ_OK, "scratch pool concurrent tensor");
@@ -3872,7 +3906,7 @@ int ftq_test_metal_interop(void) {
             const uint16_t u_rates[] = {16u, 18u, 20u, 22u, 28u, 32u, 44u};
             for (uint16_t q3 : u_rates) {
                 ftq::OwnedTensor enc_u = ftq::encode_f32(UW.data(), UR, UC, q3, 0u, FTQ_QUALITY_FAST,
-                                                         &pool_c, nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
+                                                         &pool_c, &fast_eo, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
                 auto tv_u = enc_u.view();
                 ftq_metal_tensor *mt_u = nullptr;
                 MCHECK(ftq_metal_tensor_create(ctx, &tv_u, &mt_u) == FTQ_OK, "unrot 128x128 fast gemv create");
@@ -3918,6 +3952,7 @@ int ftq_test_metal_interop(void) {
             for (uint32_t rot : {0u, (uint32_t)FTQ_FLAG_ROT_BOTH_128}) {
                 ftq_encode_opts ge{};
                 ftq_encode_opts_init(&ge);
+                ge.refine_iters = 1u;
                 ge.quality = FTQ_QUALITY_FAST;
                 auto g_enc = ftq::encode_f32(GW.data(), GR, GC, 32u, rot, FTQ_QUALITY_FAST, &pool, &ge);
                 auto g_tv = g_enc.view();
@@ -4124,6 +4159,7 @@ int ftq_test_metal_interop(void) {
 
                 ftq_encode_opts se{};
                 ftq_encode_opts_init(&se);
+                se.refine_iters = 1u;
                 se.quality = FTQ_QUALITY_FAST;
                 uint8_t lut_kind = luts[s % 4u];
                 uint32_t flags = rots[(s / 4u) % 4u];
@@ -4185,6 +4221,7 @@ int ftq_test_metal_interop(void) {
                 std::vector<float> tiny_w((size_t)17u * 19u, 0.25f);
                 ftq_encode_opts te{};
                 ftq_encode_opts_init(&te);
+                te.refine_iters = 1u;
                 te.quality = FTQ_QUALITY_FAST;
                 auto tiny_enc = ftq::encode_f32(tiny_w.data(), 17u, 19u, 24u, 0u, FTQ_QUALITY_FAST, &moe_pool, &te);
                 auto tiny_tv = tiny_enc.view();
@@ -4459,6 +4496,7 @@ int ftq_test_metal_interop(void) {
                         EW[i] = 0.22f * std::sin((float)((e + 1) * 19 + i * 7)) - 0.1f * std::cos((float)(i * 11 + e));
                     ftq_encode_opts ee{};
                     ftq_encode_opts_init(&ee);
+                    ee.refine_iters = 1u;
                     ee.quality = FTQ_QUALITY_FAST;
                     auto t_enc = ftq::encode_f32(EW.data(), MR, MC, 24u, FTQ_FLAG_ROT_BOTH_128,
                                                  FTQ_QUALITY_FAST, &pool, &ee, FTQ_LUT_DEFAULT, FTQ_SCALE_FP16);
@@ -4976,6 +5014,7 @@ int ftq_test_metal_interop(void) {
                     w[i] = 0.25f * std::sin((float)(i * 11 + e * 37 + 1));
                 ftq_encode_opts eo{};
                 ftq_encode_opts_init(&eo);
+    eo.refine_iters = 1u;
                 eo.quality = FTQ_QUALITY_FAST;
                 eo.sign_seed = 0x123456789ABCDEF0ULL;
                 shared_slots.push_back(ftq::encode_f32(w.data(), Rm, Km, q3m, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo));
@@ -5079,6 +5118,7 @@ int ftq_test_metal_interop(void) {
         {
             id<MTLCommandQueue> q = [dev newCommandQueue];
             ftq::ThreadPool pool(4);
+            const ftq_encode_opts fast_eo = fast_metal_encode_opts();
             const uint32_t Rr = 7u, Cr = 200u;
             std::vector<float> W((size_t)Rr * Cr);
             for (size_t i = 0; i < W.size(); ++i) W[i] = 0.35f * std::sin((float)(i * 17 + 5));
@@ -5086,7 +5126,7 @@ int ftq_test_metal_interop(void) {
             for (uint32_t fl : {FTQ_FLAG_ROW_TILE, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128}) {
                 for (uint16_t q3 : {(uint16_t)9u, (uint16_t)16u, (uint16_t)24u, (uint16_t)32u,
                                     (uint16_t)40u, (uint16_t)48u, (uint16_t)56u, (uint16_t)64u}) {
-                    auto enc = ftq::encode_f32(W.data(), Rr, Cr, q3, fl, FTQ_QUALITY_EXACT, &pool);
+                    auto enc = ftq::encode_f32(W.data(), Rr, Cr, q3, fl, FTQ_QUALITY_FAST, &pool, &fast_eo);
                     auto tv = enc.view();
                     std::vector<float> cpu_dec((size_t)Rr * Cr);
                     MCHECK(ftq_decode_f32(&tv, 0, 0, cpu_dec.data(), (ptrdiff_t)(Cr * sizeof(float)), 0u, nullptr) == FTQ_OK,
@@ -5172,7 +5212,7 @@ int ftq_test_metal_interop(void) {
             /* 16x16 non-ROT_OUT_128 also works via ftq_metal_encode_get_rows_f32 */
             std::vector<float> W16(19u * 135u);
             for (size_t i = 0; i < W16.size(); ++i) W16[i] = 0.25f * std::cos((float)(i * 7 + 1));
-            auto enc16 = ftq::encode_f32(W16.data(), 19u, 135u, 24u, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool);
+            auto enc16 = ftq::encode_f32(W16.data(), 19u, 135u, 24u, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &fast_eo);
             auto tv16 = enc16.view();
             ftq_metal_tensor *mt16 = nullptr;
             MCHECK(ftq_metal_tensor_create(ctx, &tv16, &mt16) == FTQ_OK, "16x16 get_rows create");
@@ -5206,7 +5246,8 @@ int ftq_test_metal_interop(void) {
         /* 19. v2 Metal bounds & command-buffer contract regression checks */
         {
             std::vector<float> Wv(16u * 32u, 0.25f);
-            auto encv = ftq::encode_f32(Wv.data(), 16u, 32u, 16u, 0u, FTQ_QUALITY_FAST, &pool);
+            const ftq_encode_opts fast_eo = fast_metal_encode_opts();
+            auto encv = ftq::encode_f32(Wv.data(), 16u, 32u, 16u, 0u, FTQ_QUALITY_FAST, &pool, &fast_eo);
             auto tvv = encv.view();
             ftq_weight *wv = nullptr;
             ftq_weight_bind_desc bdv{};

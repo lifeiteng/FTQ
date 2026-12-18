@@ -37,9 +37,7 @@ int ftq_test_cuda_moe(void) {
     /* 9b. MoE ftq_moe_table_create & ftq_moe_routed */
     {
         ftq::ThreadPool pool(2);
-        ftq_encode_opts eo{};
-        ftq_encode_opts_init(&eo);
-        eo.quality = FTQ_QUALITY_FAST;
+        ftq_encode_opts eo = fast_test_encode_opts();
 
         /* Build 16 heterogeneous experts (R=64, C=128) covering all LUTs, rates, var-rate, custom, rotations, overflow, and large fine_delta */
         const uint32_t E = 16u, R = 64u, C = 128u;
@@ -869,9 +867,7 @@ int ftq_test_cuda_moe(void) {
         /* 7) Fused MoE epilogue: ftq_moe_routed with ftq_epilogue vs CPU per-pair ftq_test::cpu_gemm_f32_with_epilogue */
         {
             ftq::ThreadPool pool_ex(2);
-            ftq_encode_opts eo_ex{};
-            ftq_encode_opts_init(&eo_ex);
-            eo_ex.quality = FTQ_QUALITY_FAST;
+            ftq_encode_opts eo_ex = fast_test_encode_opts();
             std::mt19937 rng_ex(0x5A17C0DEu);
             std::normal_distribution<float> nd_ex(0.0f, 0.25f);
 
@@ -1898,9 +1894,7 @@ int ftq_test_cuda_moe(void) {
                 std::vector<float> w((size_t)Rm * Km);
                 for (size_t i = 0; i < w.size(); ++i)
                     w[i] = 0.25f * std::sin((float)(i * 11 + e * 37 + 1));
-                ftq_encode_opts eo{};
-                ftq_encode_opts_init(&eo);
-                eo.quality = FTQ_QUALITY_FAST;
+                ftq_encode_opts eo = fast_test_encode_opts();
                 eo.sign_seed = 0x123456789ABCDEF0ULL ^ ((share_seed || e + 1u < E) ? 0ULL : 1ULL);
                 host_slots.push_back(ftq::encode_f32(w.data(), Rm, Km, q3m, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo));
                 if (serialize_blob(host_slots.back().view(), blobs[e]) != 0) return 1;
@@ -2015,9 +2009,7 @@ int ftq_test_cuda_moe(void) {
     /* 9c: FTQ_MOE_OUT_WEIGHTED_REDUCE parity, SplitZ, missing experts, inplace residual, validation */
     {
         ftq::ThreadPool pool(2);
-        ftq_encode_opts eo{};
-        ftq_encode_opts_init(&eo);
-        eo.quality = FTQ_QUALITY_FAST;
+        ftq_encode_opts eo = fast_test_encode_opts();
 
         const uint32_t E_wr = 8u;
         const struct RateCase { uint16_t rate; uint32_t lut; uint32_t R; uint32_t C; uint32_t TK; uint32_t B; uint32_t nx; bool e2s; bool res; bool inplace; bool strided; const char *tag; } wr_cases[] = {
@@ -2375,6 +2367,7 @@ int ftq_test_cuda_moe(void) {
     /* 9d. v2 multi-part 3-part bundle [gate, up, down] (host_headers64==null), MISSING_IS_ERROR, F16/BLOCK_I8/beta/slice, op_check */
     {
         ftq::ThreadPool pool(2);
+        const ftq_encode_opts eo = fast_test_encode_opts();
         const uint32_t E = 3u, H = 48u, K = 96u, T = 3u, TOPK = 2u;
         const uint16_t rate = FTQ_BPW_3_000;
         std::mt19937 rng(2026u);
@@ -2389,9 +2382,9 @@ int ftq_test_cuda_moe(void) {
             for (float &v : Wg) v = nd(rng);
             for (float &v : Wu) v = nd(rng);
             for (float &v : Wd) v = nd(rng);
-            ot_g.push_back(ftq::encode_f32(Wg.data(), H, K, rate, 0u, FTQ_QUALITY_FAST, &pool));
-            ot_u.push_back(ftq::encode_f32(Wu.data(), H, K, rate, 0u, FTQ_QUALITY_FAST, &pool));
-            ot_d.push_back(ftq::encode_f32(Wd.data(), K, H, rate, 0u, FTQ_QUALITY_FAST, &pool));
+            ot_g.push_back(ftq::encode_f32(Wg.data(), H, K, rate, 0u, FTQ_QUALITY_FAST, &pool, &eo));
+            ot_u.push_back(ftq::encode_f32(Wu.data(), H, K, rate, 0u, FTQ_QUALITY_FAST, &pool, &eo));
+            ot_d.push_back(ftq::encode_f32(Wd.data(), K, H, rate, 0u, FTQ_QUALITY_FAST, &pool, &eo));
             tv_g[e] = ot_g.back().view();
             tv_u[e] = ot_u.back().view();
             tv_d[e] = ot_d.back().view();

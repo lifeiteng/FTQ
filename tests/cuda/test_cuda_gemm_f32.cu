@@ -46,9 +46,7 @@ int ftq_test_cuda_gemm_f32(void) {
     /* 9a. Dense ftq_cuda_gemm_f32_device: ABI/flag errors, >65504 pure-F32, 3-tier flags, strides */
     {
         ftq::ThreadPool pool(2);
-        ftq_encode_opts eo{};
-        ftq_encode_opts_init(&eo);
-        eo.quality = FTQ_QUALITY_FAST;
+        ftq_encode_opts eo = fast_test_encode_opts();
 
         auto run_dense_f32 = [&](const ftq_tensor &tv, uint32_t batch, ptrdiff_t x_stride_b,
                                  ptrdiff_t y_stride_b, uint32_t flags, float x_scale,
@@ -265,10 +263,8 @@ int ftq_test_cuda_gemm_f32(void) {
 
     /* 9b. Fused epilogue: ftq_gemm_f32_with_epilogue (CPU) & ftq_cuda_gemm_f32_device_with_epilogue parity + ABI checks */
     {
-        ftq::ThreadPool pool(8);
-        ftq_encode_opts eo{};
-        ftq_encode_opts_init(&eo);
-        eo.quality = FTQ_QUALITY_FAST;
+        ftq::ThreadPool pool(4);
+        ftq_encode_opts eo = fast_test_encode_opts();
 
         const uint32_t C = 1024u;
         const uint32_t R_small = 64u;   /* Hits SplitK for M=1 on multi-SM GPUs */
@@ -853,7 +849,7 @@ int ftq_test_cuda_gemm_f32(void) {
 
                 const uint32_t R16 = 16u, C1024 = 1024u;
                 std::vector<float> hw_ones(size_t(R16) * C1024, 1.0f);
-                auto enc_base = ftq::encode_f32(hw_ones.data(), R16, C1024, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool);
+                auto enc_base = ftq::encode_f32(hw_ones.data(), R16, C1024, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool, &eo);
                 const ftq_tensor tv_b = enc_base.view();
                 std::vector<uint8_t> can_payload(static_cast<const uint8_t *>(tv_b.payload),
                                                  static_cast<const uint8_t *>(tv_b.payload) + tv_b.payload_bytes);

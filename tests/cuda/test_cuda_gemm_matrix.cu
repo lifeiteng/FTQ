@@ -250,9 +250,7 @@ int ftq_test_cuda_gemm_matrix(void) {
     /* 6. Fused rotated FP16 GEMV parity (ROT_IN, ROT_OUT, ROT_BOTH, odd 17x19, and x==y overlap) */
     {
         ftq::ThreadPool pool(2);
-        ftq_encode_opts eo{};
-        ftq_encode_opts_init(&eo);
-        eo.quality = FTQ_QUALITY_FAST;
+        ftq_encode_opts eo = fast_test_encode_opts();
         struct RotCase { uint32_t R, C, flags; bool test_overlap; };
         const RotCase cases[] = {
             {256u, 256u, 0u,                true},
@@ -409,9 +407,7 @@ int ftq_test_cuda_gemm_matrix(void) {
 
         /* Rotations on aligned 256x256 and odd 17x19 */
         ftq::ThreadPool pool(2);
-        ftq_encode_opts eo{};
-        ftq_encode_opts_init(&eo);
-        eo.quality = FTQ_QUALITY_FAST;
+        ftq_encode_opts eo = fast_test_encode_opts();
         const uint32_t rot_flags[] = {FTQ_FLAG_ROT_IN_128, FTQ_FLAG_ROT_OUT_128, FTQ_FLAG_ROT_BOTH_128};
         for (uint32_t fl : rot_flags) {
             for (auto shp : std::vector<std::pair<uint32_t, uint32_t>>{{256u, 256u}, {17u, 19u}}) {
@@ -583,9 +579,7 @@ int ftq_test_cuda_gemm_matrix(void) {
         };
 
         ftq::ThreadPool pool(2);
-        ftq_encode_opts eo{};
-        ftq_encode_opts_init(&eo);
-        eo.quality = FTQ_QUALITY_FAST;
+        ftq_encode_opts eo = fast_test_encode_opts();
 
         /* Eligibility checks across INT8, FP16, off-grid, and mixed var-rate */
         {

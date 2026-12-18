@@ -30,6 +30,14 @@ inline float f16_to_f32(uint16_t bits) {
     return __half2float(h);
 }
 
+inline ftq_encode_opts fast_test_encode_opts(uint32_t quality = FTQ_QUALITY_FAST) {
+    ftq_encode_opts eo{};
+    ftq_encode_opts_init(&eo);
+    eo.quality = quality;
+    eo.refine_iters = 1u;
+    return eo;
+}
+
 inline int serialize_blob(const ftq_tensor &tv, std::vector<uint8_t> &out) {
     uint64_t bsz = 0;
     CCHECK(ftq_blob_size(&tv, &bsz) == FTQ_OK, "s2 blob_size");

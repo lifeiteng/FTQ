@@ -13,6 +13,7 @@ int ftq_test_cuda_moe_grouped(void) {
     cudaStream_t stream = nullptr;
     CCHECK(cudaStreamCreate(&stream) == cudaSuccess, "stream create");
     ftq::ThreadPool pool(2);
+    const ftq_encode_opts fast_eo = fast_test_encode_opts();
 
     /* Negative validation checks via ftq_op_check and ftq_moe_grouped */
     {
@@ -132,8 +133,8 @@ int ftq_test_cuda_moe_grouped(void) {
         std::vector<float> Wg((size_t)R * C), Wu((size_t)R * C);
         for (float &v : Wg) v = nd(rng);
         for (float &v : Wu) v = nd(rng);
-        hold_g.push_back(ftq::encode_f32(Wg.data(), R, C, rate, 0u, FTQ_QUALITY_FAST, &pool));
-        hold_u.push_back(ftq::encode_f32(Wu.data(), R, C, rate, 0u, FTQ_QUALITY_FAST, &pool));
+        hold_g.push_back(ftq::encode_f32(Wg.data(), R, C, rate, 0u, FTQ_QUALITY_FAST, &pool, &fast_eo));
+        hold_u.push_back(ftq::encode_f32(Wu.data(), R, C, rate, 0u, FTQ_QUALITY_FAST, &pool, &fast_eo));
         auto tvg = hold_g.back().view();
         auto tvu = hold_u.back().view();
         uint64_t sg = 0u, su = 0u;
@@ -397,7 +398,7 @@ int ftq_test_cuda_moe_grouped(void) {
 
         /* (g) Header/class mismatch, BAD_HEADER, and OOB_INDEX status flags + default zeroing */
         std::vector<float> Wbad((size_t)R * C, 0.2f);
-        auto ebad = ftq::encode_f32(Wbad.data(), R, C, FTQ_BPW_4_000, 0u, FTQ_QUALITY_FAST, &pool);
+        auto ebad = ftq::encode_f32(Wbad.data(), R, C, FTQ_BPW_4_000, 0u, FTQ_QUALITY_FAST, &pool, &fast_eo);
         auto tvb = ebad.view();
         uint64_t sbad = 0u;
         ftq_blob_size(&tvb, &sbad);
@@ -563,9 +564,9 @@ int ftq_test_cuda_moe_grouped(void) {
                 for (float &v : Wu) v = nd(rng);
                 for (float &v : Wg) v = nd(rng);
                 oh_u.push_back(ftq::encode_f32(Wu.data(), Rs, Cs, gc.rate_q3, 0u, FTQ_QUALITY_FAST, &pool,
-                                               nullptr, FTQ_LUT_DEFAULT, gc.scale_kind));
+                                               &fast_eo, FTQ_LUT_DEFAULT, gc.scale_kind));
                 oh_g.push_back(ftq::encode_f32(Wg.data(), Rs, Cs, gc.rate_q3, 0u, FTQ_QUALITY_FAST, &pool,
-                                               nullptr, FTQ_LUT_DEFAULT, gc.scale_kind));
+                                               &fast_eo, FTQ_LUT_DEFAULT, gc.scale_kind));
                 auto tu = oh_u.back().view();
                 auto tg = oh_g.back().view();
                 uint64_t su = 0u, sg = 0u;

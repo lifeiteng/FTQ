@@ -155,9 +155,7 @@ int ftq_test_cuda_gemm_i8(void) {
     };
 
     ftq::ThreadPool pool(2);
-    ftq_encode_opts eo{};
-    ftq_encode_opts_init(&eo);
-    eo.quality = FTQ_QUALITY_FAST;
+    ftq_encode_opts eo = fast_test_encode_opts();
 
     /* 1. Contract & ABI validation tests (including batch == 0 before early return & dirty tail) */
     {

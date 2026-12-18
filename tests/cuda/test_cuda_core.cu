@@ -124,9 +124,7 @@ static int run_cuda_basic_and_zero_copy() {
         W[i] = 0.35f * std::sin((float)(i * 7 + 3)) + 0.15f * std::cos((float)(i * 13 + 1));
 
     ftq::ThreadPool pool(2);
-    ftq_encode_opts eo{};
-    ftq_encode_opts_init(&eo);
-    eo.quality = FTQ_QUALITY_FAST;
+    ftq_encode_opts eo = fast_test_encode_opts();
     eo.fit_custom_lut = 1u;
     auto enc = ftq::encode_f32(W.data(), R, C, 32u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST,
                                &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
@@ -202,9 +200,7 @@ static int run_cuda_basic_and_zero_copy() {
         std::vector<float> Wv(32u * 32u);
         for (size_t i = 0; i < Wv.size(); ++i) Wv[i] = 0.25f * std::sin((float)(i * 5 + 2));
         uint16_t tile_row_rates_q3[2] = {16u, 32u};
-        ftq_encode_opts vo{};
-        ftq_encode_opts_init(&vo);
-        vo.quality = FTQ_QUALITY_FAST;
+        ftq_encode_opts vo = fast_test_encode_opts();
         vo.row_rates_q3 = tile_row_rates_q3;
         auto enc_v = ftq::encode_f32(Wv.data(), 32u, 32u, 32u, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST,
                                      &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
@@ -637,6 +633,7 @@ static int run_cuda_basic_and_zero_copy() {
 
 int ftq_test_cuda_core(void) {
     ftq::ThreadPool pool(4);
+    const ftq_encode_opts fast_eo = fast_test_encode_opts();
     const uint32_t R = 128, C = 256;
     std::vector<float> W, x;
     ftq_test::make_bench_data(R, C, W, x);
@@ -656,7 +653,7 @@ int ftq_test_cuda_core(void) {
             uint32_t flg = (q3 == 20u) ? FTQ_FLAG_ROT_IN_128 : (q3 == 24u ? FTQ_FLAG_ROT_OUT_128 : ((q3 == 8u || q3 == 16u || q3 == 32u) ? 0u : FTQ_FLAG_ROT_BOTH_128));
             uint32_t cR = (q3 == 8u) ? 50u : ((q3 == 16u || q3 == 32u) ? 17u : R);
             uint32_t cC = (q3 == 8u) ? 70u : ((q3 == 16u || q3 == 32u) ? 19u : C);
-            auto enc = ftq::encode_f32(W.data(), cR, cC, q3, flg, FTQ_QUALITY_FAST, &pool, nullptr, lk);
+            auto enc = ftq::encode_f32(W.data(), cR, cC, q3, flg, FTQ_QUALITY_FAST, &pool, &fast_eo, lk);
             auto tv = enc.view();
             ftq_weight *ct = nullptr;
             CHECK(bind_host_tensor(cctx, &tv, &ct) == FTQ_OK, "bind_host_tensor");
@@ -689,7 +686,7 @@ int ftq_test_cuda_core(void) {
         }
         /* Off-grid fine_delta=0.1f INT8 LUT fallback parity on CUDA */
         {
-            auto enc = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, nullptr, FTQ_LUT_INT8_1024);
+            auto enc = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, &fast_eo, FTQ_LUT_INT8_1024);
             enc.fmt.fine_delta = 0.1f;
             auto tv = enc.view();
             ftq_weight *ct = nullptr;
@@ -704,8 +701,8 @@ int ftq_test_cuda_core(void) {
         /* Mixed var-rate (tile-row 0 q3=16 eligible; tile-row 1 q3=32 off-grid via fine_delta=0.1f), fine_delta=4.0f grid overflow row absmax fallback, stale-error isolation & padded decode_f32 on CUDA */
         {
             uint16_t tile_row_rates_q3[2] = { 16u, 32u };
-            ftq_encode_opts vo{}; ftq_encode_opts_init(&vo);
-            vo.quality = FTQ_QUALITY_FAST; vo.row_rates_q3 = tile_row_rates_q3;
+            ftq_encode_opts vo = fast_test_encode_opts();
+            vo.row_rates_q3 = tile_row_rates_q3;
             auto enc = ftq::encode_f32(W.data(), 32, 32, 32, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST, &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             enc.row_meta[0].fine_delta = 0.0f; /* q3=16 exact INT8 grid */
             enc.row_meta[1].fine_delta = 0.1f; /* off-grid due to fine_delta=0.1f -> row absmax fallback on tile-row 1 */
@@ -722,7 +719,7 @@ int ftq_test_cuda_core(void) {
             ftq_weight_destroy(ct);
 
             /* fine_delta=4.0f exact-grid overflow row absmax fallback parity (CPU vs CUDA) */
-            auto enc_grid_overflow = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, nullptr, FTQ_LUT_INT8_1024);
+            auto enc_grid_overflow = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, &fast_eo, FTQ_LUT_INT8_1024);
             enc_grid_overflow.fmt.fine_delta = 4.0f;
             auto overflow_view = enc_grid_overflow.view();
             CHECK(bind_host_tensor(cctx, &overflow_view, &ct) == FTQ_OK, "cuda grid overflow tensor");
@@ -750,7 +747,7 @@ int ftq_test_cuda_core(void) {
                   "CUDA decode succeeds despite prior stale CUDA error on calling thread");
             ftq_weight_destroy(ct);
 
-            auto enc_p = ftq::encode_f32(W.data(), 17, 19, 32, 0, FTQ_QUALITY_FAST, &pool);
+            auto enc_p = ftq::encode_f32(W.data(), 17, 19, 32, 0, FTQ_QUALITY_FAST, &pool, &fast_eo);
             auto tvp = enc_p.view();
             CHECK(bind_host_tensor(cctx, &tvp, &ct) == FTQ_OK, "cuda padded dec tensor");
             std::vector<float> cpu_pad(32 * 32, std::numeric_limits<float>::quiet_NaN());
@@ -934,6 +931,7 @@ int ftq_test_cuda_core(void) {
     /* 7f. CUDA Row-Trellis (FTQ_FLAG_ROW_TILE) decode & ftq_get_rows */
     {
         ftq::ThreadPool pool(4);
+        const ftq_encode_opts fast_eo = fast_test_encode_opts();
         ftq_ctx *rctx = nullptr;
         CHECK(ftq_ctx_create_cuda(0, &rctx) == FTQ_OK, "row_tile cuda_create");
         cudaStream_t rstream = nullptr;
@@ -946,7 +944,7 @@ int ftq_test_cuda_core(void) {
         for (uint32_t fl : {FTQ_FLAG_ROW_TILE, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128}) {
             for (uint16_t q3 : {(uint16_t)8u, (uint16_t)9u, (uint16_t)16u, (uint16_t)24u,
                                 (uint16_t)32u, (uint16_t)40u, (uint16_t)48u, (uint16_t)56u, (uint16_t)64u}) {
-                auto enc = ftq::encode_f32(W.data(), Rr, Cr, q3, fl, FTQ_QUALITY_EXACT, &pool);
+                auto enc = ftq::encode_f32(W.data(), Rr, Cr, q3, fl, FTQ_QUALITY_FAST, &pool, &fast_eo);
                 auto tv = enc.view();
                 std::vector<float> cpu_dec((size_t)Rr * Cr);
                 std::vector<uint16_t> cpu_dec16((size_t)Rr * Cr);
