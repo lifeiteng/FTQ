@@ -27,6 +27,7 @@ import numpy as np
 
 from . import (
     FTQ_FLAG_CUSTOM_LUT,
+    FTQ_FLAG_PASSTHROUGH,
     FTQ_FLAG_ROT_IN_128,
     FTQ_FLAG_ROT_OUT_128,
     FTQ_FLAG_ROW_TILE,
@@ -36,6 +37,13 @@ from . import (
     FTQ_LUT_FP16_1024,
     FTQ_LUT_INT8_512,
     FTQ_LUT_INT8_1024,
+    FTQ_PT_E2M1_MXFP4,
+    FTQ_PT_E2M1_NVFP4_DIV,
+    FTQ_PT_E2M1_NVFP4_MUL,
+    FTQ_PT_E4M3_FP8,
+    FTQ_SCALE_E8M0,
+    FTQ_SCALE_FP8_E4M3,
+    FTQ_SCALE_FP16,
     FTQ_SCALE_FP32,
     FtqFormat,
     FtqRowMeta,
@@ -44,16 +52,28 @@ from . import (
     Tensor,
     _builtin_lut_snapshot,
     _check,
+    _is_passthrough,
     _lib,
+    _pt_effective_block_size,
+    _scale_elem_bytes,
     _tile_rows,
     rate_info,
 )
 
 FTQ_SAFETENSORS_SCHEMA_VERSION = "1"
 
+_MAX_ST_HEADER_BYTES = 100 * 1024 * 1024
+_ST_DTYPE_SIZES = {
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E5M2": 1, "F8_E4M3": 1, "F8_E8M0": 1,
+    "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+    "I32": 4, "U32": 4, "F32": 4,
+    "I64": 8, "U64": 8, "F64": 8,
+}
 _DTYPE_TO_NP = {
     "U8": np.dtype("<u1"),
     "I8": np.dtype("<i1"),
+    "F8_E4M3": np.dtype("<u1"),
+    "F8_E8M0": np.dtype("<u1"),
     "U16": np.dtype("<u2"),
     "I16": np.dtype("<i2"),
     "F16": np.dtype("<f2"),
@@ -172,11 +192,13 @@ class SafetensorsWriter:
             elif shared_signs_out in self._phys_keys:
                 raise ValueError(f"physical safetensors key collision: {shared_signs_out!r}")
 
-        local_suffixes = ["payload", "scales", "lut", "row_meta"]
-        if shared_signs_in is None:
-            local_suffixes.append("signs_in")
-        if shared_signs_out is None:
-            local_suffixes.append("signs_out")
+        is_pt = _is_passthrough(fmt)
+        local_suffixes = ["payload", "scales"] if is_pt else ["payload", "scales", "lut", "row_meta"]
+        if not is_pt:
+            if shared_signs_in is None:
+                local_suffixes.append("signs_in")
+            if shared_signs_out is None:
+                local_suffixes.append("signs_out")
         for suffix in local_suffixes:
             k = f"{name}.ftq.{suffix}"
             if k in self._phys_keys or k == shared_signs_in or k == shared_signs_out:
@@ -229,21 +251,17 @@ class SafetensorsWriter:
     def write(self, path: Union[str, os.PathLike], *, extra_metadata: Optional[Dict[str, str]] = None) -> int:
         header: Dict[str, object] = {}
         manifest: Dict[str, dict] = {}
-        chunks: List[bytes] = []
-        offset = 0
+        pending_chunks: List[Tuple[int, int, int, str, str, List[int], bytes]] = []
+        seq = 0
 
-        def emit_chunk(key: str, dtype_str: str, shape: List[int], raw_bytes: bytes) -> None:
-            nonlocal offset
-            # Safetensors requires strictly contiguous data_offsets (zero inter-tensor gaps).
-            start = offset
-            end = start + len(raw_bytes)
-            chunks.append(raw_bytes)
-            offset = end
-            header[key] = {
-                "dtype": dtype_str,
-                "shape": shape,
-                "data_offsets": [start, end],
-            }
+        def queue_chunk(key: str, dtype_str: str, shape: List[int], raw_bytes: bytes, req_align: int) -> None:
+            nonlocal seq
+            # Sort strictly by required alignment descending (8 -> 4 -> 2 -> 1), then
+            # prefer lengths divisible by req_align so subsequent items in the bucket stay aligned.
+            align_rank = {8: 0, 4: 1, 2: 2}.get(int(req_align), 3)
+            mod_rank = 0 if (req_align <= 1 or (len(raw_bytes) % req_align) == 0) else 1
+            pending_chunks.append((align_rank, mod_rank, seq, key, dtype_str, shape, raw_bytes))
+            seq += 1
 
         def raw_exact_bytes(arr: np.ndarray, nbytes: int) -> bytes:
             raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
@@ -258,86 +276,123 @@ class SafetensorsWriter:
             tv, _ = t._snapshot_and_validate()
             fmt = tv.fmt
             flags = int(fmt.flags)
-            is_row_tile = bool(flags & FTQ_FLAG_ROW_TILE)
-            rmult = 1 if is_row_tile else (128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16)
-            cmult = 128 if (is_row_tile or (flags & FTQ_FLAG_ROT_IN_128)) else 16
-            pr = ((int(fmt.rows) + rmult - 1) // rmult) * rmult
-            pc = ((int(fmt.cols) + cmult - 1) // cmult) * cmult
-            nr = pr if is_row_tile else (pr // 16)
-            tpr = pc // (128 if is_row_tile else 16)
-
-            if is_row_tile:
-                rm_raw = None
-                exact_pl_bytes = nr * tpr * 2 * int(fmt.rate_q3)
-            elif flags & FTQ_FLAG_VAR_RATE:
-                rm_raw = raw_exact_bytes(t.row_meta, nr * ctypes.sizeof(FtqRowMeta))
-                rm_arr = (FtqRowMeta * nr).from_buffer_copy(rm_raw)
-                exact_pl_bytes = 0
-                for ri in range(nr):
-                    exact_pl_bytes += tpr * int(rate_info(rate_q3=int(rm_arr[ri].rate_q3)).tile_bytes)
-            else:
-                rm_raw = None
-                exact_pl_bytes = nr * tpr * int(rate_info(rate_q3=int(fmt.rate_q3)).tile_bytes)
-
             comps: Dict[str, str] = {}
 
-            k_pl = f"{name}.ftq.payload"
-            pl_bytes = raw_exact_bytes(t.payload, exact_pl_bytes)
-            emit_chunk(k_pl, "U8", [exact_pl_bytes], pl_bytes)
-            comps["payload"] = k_pl
+            if _is_passthrough(fmt):
+                rows, cols = int(fmt.rows), int(fmt.cols)
+                pt_kind = int(fmt.lut_kind)
+                sk = int(fmt.scale_kind)
+                eff_br, eff_bc = _pt_effective_block_size(fmt)
+                sr = (rows + eff_br - 1) // eff_br
+                sc = (cols + eff_bc - 1) // eff_bc
 
-            k_sc = f"{name}.ftq.scales"
-            if int(fmt.scale_kind) == FTQ_SCALE_FP32:
-                sc_bytes = raw_exact_bytes(t.scales, pr * 4)
-                emit_chunk(k_sc, "F32", [pr], sc_bytes)
+                k_pl = f"{name}.ftq.payload"
+                if pt_kind == FTQ_PT_E4M3_FP8:
+                    pl_shape = [rows, cols]
+                    pl_dtype = "F8_E4M3"
+                    pl_nbytes = rows * cols
+                else:
+                    pl_shape = [rows, cols // 2]
+                    pl_dtype = "U8"
+                    pl_nbytes = rows * (cols // 2)
+                pl_bytes = raw_exact_bytes(t.payload, pl_nbytes)
+                queue_chunk(k_pl, pl_dtype, pl_shape, pl_bytes, req_align=1)
+                comps["payload"] = k_pl
+
+                k_sc = f"{name}.ftq.scales"
+                sc_elem = _scale_elem_bytes(sk)
+                if sc_elem == 0:
+                    raise ValueError(f"unsupported pass-through scale_kind={sk} for {name!r}")
+                sc_bytes = raw_exact_bytes(t.scales, sr * sc * sc_elem)
+                if sk == FTQ_SCALE_E8M0:
+                    sc_dtype = "U8"
+                elif sk == FTQ_SCALE_FP8_E4M3:
+                    sc_dtype = "F8_E4M3"
+                elif sk == FTQ_SCALE_FP32:
+                    sc_dtype = "F32"
+                else:
+                    sc_dtype = "F16"
+                queue_chunk(k_sc, sc_dtype, [sr, sc], sc_bytes, req_align=sc_elem)
+                comps["scales"] = k_sc
             else:
-                sc_bytes = raw_exact_bytes(t.scales, pr * 2)
-                emit_chunk(k_sc, "F16", [pr], sc_bytes)
-            comps["scales"] = k_sc
+                is_row_tile = bool(flags & FTQ_FLAG_ROW_TILE)
+                rmult = 1 if is_row_tile else (128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16)
+                cmult = 128 if (is_row_tile or (flags & FTQ_FLAG_ROT_IN_128)) else 16
+                pr = ((int(fmt.rows) + rmult - 1) // rmult) * rmult
+                pc = ((int(fmt.cols) + cmult - 1) // cmult) * cmult
+                nr = pr if is_row_tile else (pr // 16)
+                tpr = pc // (128 if is_row_tile else 16)
 
-            if flags & FTQ_FLAG_CUSTOM_LUT:
-                k_lut = f"{name}.ftq.lut"
-                lk = int(fmt.lut_kind)
-                M = 1024 if lk in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
-                if lk in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512):
-                    lut_bytes = raw_exact_bytes(t.lut, M * 2)
-                    emit_chunk(k_lut, "I8", [M, 2], lut_bytes)
+                if is_row_tile:
+                    rm_raw = None
+                    exact_pl_bytes = nr * tpr * 2 * int(fmt.rate_q3)
+                elif flags & FTQ_FLAG_VAR_RATE:
+                    rm_raw = raw_exact_bytes(t.row_meta, nr * ctypes.sizeof(FtqRowMeta))
+                    rm_arr = (FtqRowMeta * nr).from_buffer_copy(rm_raw)
+                    exact_pl_bytes = 0
+                    for ri in range(nr):
+                        exact_pl_bytes += tpr * int(rate_info(rate_q3=int(rm_arr[ri].rate_q3)).tile_bytes)
                 else:
-                    lut_bytes = raw_exact_bytes(t.lut, M * 4)
-                    emit_chunk(k_lut, "F16", [M, 2], lut_bytes)
-                comps["lut"] = k_lut
+                    rm_raw = None
+                    exact_pl_bytes = nr * tpr * int(rate_info(rate_q3=int(fmt.rate_q3)).tile_bytes)
 
-            if flags & FTQ_FLAG_ROT_IN_128:
-                k_sin = shared_sin if shared_sin is not None else f"{name}.ftq.signs_in"
-                sin_bytes = raw_exact_bytes(t.signs_in, pc // 8)
-                if shared_sin is None:
-                    emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
+                k_pl = f"{name}.ftq.payload"
+                pl_bytes = raw_exact_bytes(t.payload, exact_pl_bytes)
+                queue_chunk(k_pl, "U8", [exact_pl_bytes], pl_bytes, req_align=4)
+                comps["payload"] = k_pl
+
+                k_sc = f"{name}.ftq.scales"
+                if int(fmt.scale_kind) == FTQ_SCALE_FP32:
+                    sc_bytes = raw_exact_bytes(t.scales, pr * 4)
+                    queue_chunk(k_sc, "F32", [pr], sc_bytes, req_align=4)
                 else:
-                    if sin_bytes != self._shared_signs[shared_sin][1]:
-                        raise ValueError(f"shared_signs_in buffer for {name!r} mutated after add_tensor()")
-                    if shared_sin not in emitted_shared:
-                        emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
-                        emitted_shared.add(shared_sin)
-                comps["signs_in"] = k_sin
+                    sc_bytes = raw_exact_bytes(t.scales, pr * 2)
+                    queue_chunk(k_sc, "F16", [pr], sc_bytes, req_align=2)
+                comps["scales"] = k_sc
 
-            if flags & FTQ_FLAG_ROT_OUT_128:
-                k_sout = shared_sout if shared_sout is not None else f"{name}.ftq.signs_out"
-                sout_bytes = raw_exact_bytes(t.signs_out, pr // 8)
-                if shared_sout is None:
-                    emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
-                else:
-                    if sout_bytes != self._shared_signs[shared_sout][1]:
-                        raise ValueError(f"shared_signs_out buffer for {name!r} mutated after add_tensor()")
-                    if shared_sout not in emitted_shared:
-                        emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
-                        emitted_shared.add(shared_sout)
-                comps["signs_out"] = k_sout
+                if flags & FTQ_FLAG_CUSTOM_LUT:
+                    k_lut = f"{name}.ftq.lut"
+                    lk = int(fmt.lut_kind)
+                    M = 1024 if lk in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
+                    if lk in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512):
+                        lut_bytes = raw_exact_bytes(t.lut, M * 2)
+                        queue_chunk(k_lut, "I8", [M, 2], lut_bytes, req_align=1)
+                    else:
+                        lut_bytes = raw_exact_bytes(t.lut, M * 4)
+                        queue_chunk(k_lut, "F16", [M, 2], lut_bytes, req_align=2)
+                    comps["lut"] = k_lut
 
-            if flags & FTQ_FLAG_VAR_RATE:
-                k_rm = f"{name}.ftq.row_meta"
-                assert rm_raw is not None
-                emit_chunk(k_rm, "U8", [nr, ctypes.sizeof(FtqRowMeta)], rm_raw)
-                comps["row_meta"] = k_rm
+                if flags & FTQ_FLAG_ROT_IN_128:
+                    k_sin = shared_sin if shared_sin is not None else f"{name}.ftq.signs_in"
+                    sin_bytes = raw_exact_bytes(t.signs_in, pc // 8)
+                    if shared_sin is None:
+                        queue_chunk(k_sin, "U8", [pc // 8], sin_bytes, req_align=1)
+                    else:
+                        if sin_bytes != self._shared_signs[shared_sin][1]:
+                            raise ValueError(f"shared_signs_in buffer for {name!r} mutated after add_tensor()")
+                        if shared_sin not in emitted_shared:
+                            queue_chunk(k_sin, "U8", [pc // 8], sin_bytes, req_align=1)
+                            emitted_shared.add(shared_sin)
+                    comps["signs_in"] = k_sin
+
+                if flags & FTQ_FLAG_ROT_OUT_128:
+                    k_sout = shared_sout if shared_sout is not None else f"{name}.ftq.signs_out"
+                    sout_bytes = raw_exact_bytes(t.signs_out, pr // 8)
+                    if shared_sout is None:
+                        queue_chunk(k_sout, "U8", [pr // 8], sout_bytes, req_align=1)
+                    else:
+                        if sout_bytes != self._shared_signs[shared_sout][1]:
+                            raise ValueError(f"shared_signs_out buffer for {name!r} mutated after add_tensor()")
+                        if shared_sout not in emitted_shared:
+                            queue_chunk(k_sout, "U8", [pr // 8], sout_bytes, req_align=1)
+                            emitted_shared.add(shared_sout)
+                    comps["signs_out"] = k_sout
+
+                if flags & FTQ_FLAG_VAR_RATE:
+                    k_rm = f"{name}.ftq.row_meta"
+                    assert rm_raw is not None
+                    queue_chunk(k_rm, "U8", [nr, ctypes.sizeof(FtqRowMeta)], rm_raw, req_align=8)
+                    comps["row_meta"] = k_rm
 
             entry_meta: dict = {
                 "format_version": FTQ_FORMAT_VERSION,
@@ -362,7 +417,23 @@ class SafetensorsWriter:
             manifest[name] = entry_meta
 
         for raw_name, (st_dtype, raw_shape, raw_bytes) in self._raw_entries.items():
-            emit_chunk(raw_name, st_dtype, raw_shape, raw_bytes)
+            raw_align = _ST_DTYPE_SIZES[st_dtype]
+            queue_chunk(raw_name, st_dtype, raw_shape, raw_bytes, req_align=raw_align)
+
+        # Emit strictly contiguous data_offsets in alignment-descending order (8 -> 4 -> 2 -> 1).
+        pending_chunks.sort(key=lambda item: (item[0], item[1], item[2]))
+        chunks: List[bytes] = []
+        offset = 0
+        for _, _, _, key, dtype_str, shape, raw_bytes in pending_chunks:
+            start = offset
+            end = start + len(raw_bytes)
+            chunks.append(raw_bytes)
+            offset = end
+            header[key] = {
+                "dtype": dtype_str,
+                "shape": shape,
+                "data_offsets": [start, end],
+            }
 
         meta: Dict[str, str] = {}
         if extra_metadata:
@@ -437,13 +508,8 @@ class FtqReader:
             self.close()
             raise
 
-    _MAX_ST_HEADER_BYTES = 100 * 1024 * 1024
-    _ST_DTYPE_SIZES = {
-        "BOOL": 1, "U8": 1, "I8": 1, "F8_E5M2": 1, "F8_E4M3": 1,
-        "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
-        "I32": 4, "U32": 4, "F32": 4,
-        "I64": 8, "U64": 8, "F64": 8,
-    }
+    _MAX_ST_HEADER_BYTES = _MAX_ST_HEADER_BYTES
+    _ST_DTYPE_SIZES = _ST_DTYPE_SIZES
 
     @staticmethod
     def _json_loads_no_dups(text: str):
@@ -580,14 +646,25 @@ class FtqReader:
     def __iter__(self) -> Iterator[str]:
         return iter(self._names)
 
-    def _slice_st(self, key: object, expect_dtype: str, align: int, expect_shape: Optional[List[int]] = None) -> np.ndarray:
+    def _slice_st(
+        self,
+        key: object,
+        expect_dtype: Union[str, Tuple[str, ...]],
+        align: int,
+        expect_shape: Optional[List[int]] = None,
+        *,
+        zero_copy: bool = False,
+    ) -> np.ndarray:
         if self._view is None or self._owner is None:
             raise ValueError("FtqReader is closed")
         if not isinstance(key, str) or key == "__metadata__" or key not in self._st_header:
             raise ValueError(f"missing or invalid safetensors component {key!r}")
         info = self._st_header[key]
-        if info.get("dtype") != expect_dtype:
-            raise ValueError(f"component {key!r} has dtype {info.get('dtype')!r}, expected {expect_dtype!r}")
+        allowed = (expect_dtype,) if isinstance(expect_dtype, str) else tuple(expect_dtype)
+        if info.get("dtype") not in allowed:
+            raise ValueError(
+                f"component {key!r} has dtype {info.get('dtype')!r}, expected {expect_dtype!r}"
+            )
         if expect_shape is not None and info.get("shape") != expect_shape:
             raise ValueError(f"component {key!r} has shape {info.get('shape')!r}, expected {expect_shape!r}")
         lo, hi = info["data_offsets"]
@@ -597,6 +674,11 @@ class FtqReader:
             raise ValueError(f"component {key!r} offsets out of range")
         arr = self._view[abs_lo:abs_hi]
         if align > 1 and (arr.ctypes.data % align) != 0:
+            if zero_copy:
+                raise ValueError(
+                    f"component {key!r} is misaligned for zero_copy=True "
+                    f"(addr=0x{arr.ctypes.data:x}, required align={align})"
+                )
             arr = arr.copy()
         return arr
 
@@ -606,12 +688,16 @@ class FtqReader:
             raise ValueError(f"manifest field {name!r} out of range [{lo}, {hi}]: {val!r}")
         return int(val)
 
-    def get_tensor(self, name: Optional[str] = None) -> Tensor:
+    def get_tensor(self, name: Optional[str] = None, zero_copy: bool = False) -> Tensor:
         if self._view is None or self._owner is None:
             raise ValueError("FtqReader is closed")
         if self._kind == "ftq":
             if name is not None and name != self._names[0]:
                 raise KeyError(name)
+            if zero_copy and (self._view.ctypes.data & 7) != 0:
+                raise ValueError(
+                    f"ftq mmap buffer is misaligned for zero_copy=True (addr=0x{self._view.ctypes.data:x})"
+                )
             t = Tensor.from_buffer(self._view)
             t._owner_blob = (t._owner_blob, self._owner)
             return t
@@ -650,12 +736,7 @@ class FtqReader:
         fmt.lut_version = lut_version
         fmt.fine_delta = _u32_bits_to_f32(fine_delta_bits)
 
-        is_row_tile = bool(flags & FTQ_FLAG_ROW_TILE)
-        rmult = 1 if is_row_tile else (128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16)
-        cmult = 128 if (is_row_tile or (flags & FTQ_FLAG_ROT_IN_128)) else 16
-        pr = ((rows + rmult - 1) // rmult) * rmult
-        pc = ((cols + cmult - 1) // cmult) * cmult
-
+        is_pt = _is_passthrough(fmt)
         comps = ent.get("components")
         if not isinstance(comps, dict):
             raise ValueError(f"invalid components dict for {name!r}")
@@ -678,28 +759,78 @@ class FtqReader:
                     return cand
             raise ValueError(f"missing or invalid component {field!r} for {name!r}")
 
-        pl_key = _req_comp("payload")
-        payload = self._slice_st(pl_key, "U8", 4)
-        if len(self._st_header[pl_key]["shape"]) != 1:
-            raise ValueError(f"component {pl_key!r} must be 1D U8")
-        sc_dtype = "F32" if fmt.scale_kind == FTQ_SCALE_FP32 else "F16"
-        sc_align = 4 if fmt.scale_kind == FTQ_SCALE_FP32 else 2
-        scales = self._slice_st(_req_comp("scales"), sc_dtype, sc_align, expect_shape=[pr])
+        if is_pt:
+            if flags != FTQ_FLAG_PASSTHROUGH:
+                raise ValueError(f"pass-through tensor {name!r} cannot combine trellis flags (flags=0x{flags:x})")
+            pl_key = _req_comp("payload")
+            if lut_kind == FTQ_PT_E4M3_FP8:
+                payload = self._slice_st(pl_key, "F8_E4M3", 1, expect_shape=[rows, cols], zero_copy=zero_copy)
+            elif lut_kind == FTQ_PT_E2M1_MXFP4:
+                if (cols & 1) != 0:
+                    raise ValueError(f"MXFP4 tensor {name!r} requires even cols, got {cols}")
+                payload = self._slice_st(pl_key, ("U8", "I8"), 1, expect_shape=[rows, cols // 2], zero_copy=zero_copy)
+            elif lut_kind in (FTQ_PT_E2M1_NVFP4_MUL, FTQ_PT_E2M1_NVFP4_DIV):
+                if (cols & 1) != 0:
+                    raise ValueError(f"NVFP4 tensor {name!r} requires even cols, got {cols}")
+                payload = self._slice_st(pl_key, "U8", 1, expect_shape=[rows, cols // 2], zero_copy=zero_copy)
+            else:
+                raise ValueError(f"unsupported pass-through lut_kind=0x{lut_kind:x} for {name!r}")
 
-        lut = None
-        if fmt.flags & FTQ_FLAG_CUSTOM_LUT:
-            lut_dtype = "I8" if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else "F16"
-            lut_align = 1 if lut_dtype == "I8" else 2
-            M = 1024 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
-            lut = self._slice_st(_req_comp("lut"), lut_dtype, lut_align, expect_shape=[M, 2])
+            eff_br, eff_bc = _pt_effective_block_size(fmt)
+            if eff_br <= 0 or eff_bc <= 0:
+                raise ValueError(f"invalid pass-through block size ({eff_br}, {eff_bc}) for {name!r}")
+            sr = (rows + eff_br - 1) // eff_br
+            sc = (cols + eff_bc - 1) // eff_bc
+            sc_key = _req_comp("scales")
+            if scale_kind == FTQ_SCALE_E8M0:
+                scales = self._slice_st(sc_key, ("U8", "F8_E8M0"), 1, expect_shape=[sr, sc], zero_copy=zero_copy)
+            elif scale_kind == FTQ_SCALE_FP8_E4M3:
+                scales = self._slice_st(sc_key, "F8_E4M3", 1, expect_shape=[sr, sc], zero_copy=zero_copy)
+            elif scale_kind == FTQ_SCALE_FP32:
+                scales = self._slice_st(sc_key, "F32", 4, expect_shape=[sr, sc], zero_copy=zero_copy)
+            elif scale_kind == FTQ_SCALE_FP16:
+                scales = self._slice_st(sc_key, "F16", 2, expect_shape=[sr, sc], zero_copy=zero_copy)
+            else:
+                raise ValueError(f"unsupported pass-through scale_kind={scale_kind} for {name!r}")
+            lut = None
+            signs_in = None
+            signs_out = None
+            row_meta = None
+        else:
+            is_row_tile = bool(flags & FTQ_FLAG_ROW_TILE)
+            rmult = 1 if is_row_tile else (128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16)
+            cmult = 128 if (is_row_tile or (flags & FTQ_FLAG_ROT_IN_128)) else 16
+            pr = ((rows + rmult - 1) // rmult) * rmult
+            pc = ((cols + cmult - 1) // cmult) * cmult
 
-        signs_in = self._slice_st(_req_sign_comp("signs_in", "signs_in_key"), "U8", 1, expect_shape=[pc // 8]) if (fmt.flags & FTQ_FLAG_ROT_IN_128) else None
-        signs_out = self._slice_st(_req_sign_comp("signs_out", "signs_out_key"), "U8", 1, expect_shape=[pr // 8]) if (fmt.flags & FTQ_FLAG_ROT_OUT_128) else None
-        row_meta = (
-            self._slice_st(_req_comp("row_meta"), "U8", 8, expect_shape=[pr // 16, ctypes.sizeof(FtqRowMeta)])
-            if (fmt.flags & FTQ_FLAG_VAR_RATE)
-            else None
-        )
+            pl_key = _req_comp("payload")
+            payload = self._slice_st(pl_key, "U8", 4, zero_copy=zero_copy)
+            if len(self._st_header[pl_key]["shape"]) != 1:
+                raise ValueError(f"component {pl_key!r} must be 1D U8")
+            sc_dtype = "F32" if fmt.scale_kind == FTQ_SCALE_FP32 else "F16"
+            sc_align = 4 if fmt.scale_kind == FTQ_SCALE_FP32 else 2
+            scales = self._slice_st(_req_comp("scales"), sc_dtype, sc_align, expect_shape=[pr], zero_copy=zero_copy)
+
+            lut = None
+            if fmt.flags & FTQ_FLAG_CUSTOM_LUT:
+                lut_dtype = "I8" if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else "F16"
+                lut_align = 1 if lut_dtype == "I8" else 2
+                M = 1024 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
+                lut = self._slice_st(_req_comp("lut"), lut_dtype, lut_align, expect_shape=[M, 2], zero_copy=zero_copy)
+
+            signs_in = self._slice_st(
+                _req_sign_comp("signs_in", "signs_in_key"), "U8", 1, expect_shape=[pc // 8], zero_copy=zero_copy
+            ) if (fmt.flags & FTQ_FLAG_ROT_IN_128) else None
+            signs_out = self._slice_st(
+                _req_sign_comp("signs_out", "signs_out_key"), "U8", 1, expect_shape=[pr // 8], zero_copy=zero_copy
+            ) if (fmt.flags & FTQ_FLAG_ROT_OUT_128) else None
+            row_meta = (
+                self._slice_st(
+                    _req_comp("row_meta"), "U8", 8, expect_shape=[pr // 16, ctypes.sizeof(FtqRowMeta)], zero_copy=zero_copy
+                )
+                if (fmt.flags & FTQ_FLAG_VAR_RATE)
+                else None
+            )
 
         # Validate every section's exact length, alignment & provenance via C ftq_tensor_from_sections!
         spans = FtqSectionSpans(
@@ -716,7 +847,7 @@ class FtqReader:
         tv = FtqTensorC()
         _check(_lib().ftq_tensor_from_sections(ctypes.byref(fmt), ctypes.byref(spans), ctypes.byref(tv)))
 
-        if lut is None:
+        if not is_pt and lut is None:
             lut = _builtin_lut_snapshot(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
 
         return Tensor(
@@ -759,6 +890,159 @@ class FtqReader:
         self.close()
 
 
+class RawSafetensorsReader:
+    """Zero-copy mmap reader for raw upstream Safetensors v1 shards (no ftq.manifest required)."""
+
+    def __init__(self, path: Union[str, os.PathLike]) -> None:
+        self.path = Path(path)
+        self._owner: Optional[_MmapOwner] = _MmapOwner(self.path)
+        self._view: Optional[np.ndarray] = np.frombuffer(self._owner._mm, dtype=np.uint8)
+        self._st_header: Dict[str, dict] = {}
+        self._metadata: Dict[str, object] = {}
+        self._data_base: int = 0
+        self._names: List[str] = []
+
+        try:
+            raw = self._view
+            assert raw is not None
+            self._parse_raw_safetensors(raw)
+        except Exception:
+            self.close()
+            raise
+
+    def _parse_raw_safetensors(self, raw: np.ndarray) -> None:
+        if raw.nbytes < 8:
+            raise ValueError(f"file too small to be a safetensors shard: {self.path}")
+        hdr_len = int(struct.unpack("<Q", bytes(raw[:8]))[0])
+        if hdr_len == 0 or hdr_len > _MAX_ST_HEADER_BYTES or 8 + hdr_len > raw.nbytes:
+            raise ValueError(f"invalid safetensors header length {hdr_len} in {self.path}")
+        try:
+            hdr = FtqReader._json_loads_no_dups(bytes(raw[8 : 8 + hdr_len]).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError(f"invalid safetensors JSON header in {self.path}: {exc}") from exc
+        if not isinstance(hdr, dict):
+            raise ValueError(f"invalid safetensors header object in {self.path}")
+
+        meta = hdr.get("__metadata__")
+        if meta is not None:
+            if not isinstance(meta, dict):
+                raise ValueError(f"invalid __metadata__ in safetensors file: {self.path}")
+            self._metadata = dict(meta)
+
+        data_len = raw.nbytes - (8 + hdr_len)
+        spans: List[Tuple[int, int, str]] = []
+        for key, info in hdr.items():
+            if key == "__metadata__":
+                continue
+            if not isinstance(info, dict):
+                raise ValueError(f"invalid tensor header entry for {key!r}")
+            dtype_str = info.get("dtype")
+            if dtype_str not in _ST_DTYPE_SIZES:
+                raise ValueError(f"unsupported safetensors dtype {dtype_str!r} for {key!r}")
+            shape = info.get("shape")
+            if not isinstance(shape, list) or not all(
+                isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape
+            ):
+                raise ValueError(f"invalid shape {shape!r} for {key!r}")
+            offsets = info.get("data_offsets")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not all(isinstance(x, int) and not isinstance(x, bool) for x in offsets)
+            ):
+                raise ValueError(f"invalid data_offsets {offsets!r} for {key!r}")
+            lo, hi = offsets[0], offsets[1]
+            expected_bytes = _ST_DTYPE_SIZES[dtype_str]
+            for d in shape:
+                expected_bytes *= d
+            if lo < 0 or hi < lo or hi > data_len or (hi - lo) != expected_bytes:
+                raise ValueError(f"invalid byte range [{lo}, {hi}) for {key!r} (expected {expected_bytes} B)")
+            spans.append((lo, hi, key))
+        spans.sort(key=lambda s: (s[0], s[1]))
+        cursor = 0
+        for lo, hi, key in spans:
+            if lo != cursor:
+                raise ValueError(
+                    f"non-contiguous or overlapping safetensors offset for {key!r}: got {lo}, expected {cursor}"
+                )
+            cursor = hi
+        if cursor != data_len:
+            raise ValueError(
+                f"safetensors data size mismatch: tensor spans end at {cursor}, file data is {data_len}"
+            )
+
+        self._st_header = hdr
+        self._data_base = 8 + hdr_len
+        self._names = [k for k in hdr.keys() if k != "__metadata__"]
+
+    @property
+    def metadata(self) -> Dict[str, object]:
+        return dict(self._metadata)
+
+    def keys(self) -> List[str]:
+        return list(self._names)
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._names
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._names)
+
+    def get_dtype(self, name: str) -> str:
+        if name not in self._names:
+            raise KeyError(name)
+        return str(self._st_header[name]["dtype"])
+
+    def get_shape(self, name: str) -> List[int]:
+        if name not in self._names:
+            raise KeyError(name)
+        return list(self._st_header[name]["shape"])
+
+    def get_tensor(self, name: str, *, zero_copy: bool = True) -> np.ndarray:
+        """Return a read-only numpy view over the mmap shard (zero-copy by default)."""
+        if self._view is None or self._owner is None:
+            raise ValueError("RawSafetensorsReader is closed")
+        if name not in self._names:
+            raise KeyError(name)
+        info = self._st_header[name]
+        dtype_str = info["dtype"]
+        if dtype_str not in _DTYPE_TO_NP:
+            raise ValueError(f"unsupported safetensors dtype {dtype_str!r} for {name!r}")
+        np_dt = _DTYPE_TO_NP[dtype_str]
+        shape = list(info["shape"])
+        lo, hi = info["data_offsets"]
+        raw = self._view[self._data_base + int(lo) : self._data_base + int(hi)]
+        align = int(np_dt.alignment)
+        if align > 1 and (raw.ctypes.data % align) != 0:
+            if zero_copy:
+                raise ValueError(
+                    f"tensor {name!r} is misaligned for zero_copy=True "
+                    f"(addr=0x{raw.ctypes.data:x}, required align={align})"
+                )
+            return np.array(raw, copy=True).view(np_dt).reshape(shape)
+        return raw.view(np_dt).reshape(shape)
+
+    def close(self) -> None:
+        self._view = None
+        if self._owner is not None:
+            self._owner.try_close()
+            self._owner = None
+
+    def __enter__(self) -> "RawSafetensorsReader":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
 def open_reader(path: Union[str, os.PathLike]) -> FtqReader:
     """Open a `.ftq` single-tensor file or FTQ `.safetensors` archive with the unified reader."""
     return FtqReader(path)
+
+
+def open_safetensors_raw(path: Union[str, os.PathLike]) -> RawSafetensorsReader:
+    """Open a raw upstream `.safetensors` shard (no `ftq.manifest`) for zero-copy `wrap_*` ingestion."""
+    return RawSafetensorsReader(path)

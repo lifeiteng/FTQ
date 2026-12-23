@@ -83,6 +83,7 @@ set(FTQ_CORE_SOURCES
     src/core/ftq_pool.cpp
     src/core/ftq_dispatch.cpp
     src/core/ftq_cpu_backend.cpp
+    src/core/ftq_passthrough.cpp
 )
 
 add_library(ftq_core OBJECT ${FTQ_CORE_SOURCES})
@@ -303,16 +304,19 @@ if(FTQ_BUILD_TESTS)
     ftq_add_test_suite_obj(ftq_test_cpu_codec_obj tests/cpu/test_cpu_codec.cpp)
     ftq_add_test_suite_obj(ftq_test_cpu_security_obj tests/cpu/test_cpu_security_ldlq.cpp)
     ftq_add_test_suite_obj(ftq_test_cpu_wire_obj tests/cpu/test_wire_format.cpp)
+    ftq_add_test_suite_obj(ftq_test_cpu_passthrough_obj tests/cpu/test_passthrough.cpp)
     target_include_directories(ftq_test_cpu_wire_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal)
     target_compile_definitions(ftq_test_cpu_wire_obj PRIVATE FTQ_BUILD_ID_U64=${FTQ_BUILD_ID_U64})
     ftq_add_ctest_suite(test_ftq_cpu_codec ftq_test_cpu_codec ftq_test_cpu_codec_obj)
     ftq_add_ctest_suite(test_ftq_cpu_security ftq_test_cpu_security_ldlq ftq_test_cpu_security_obj)
     ftq_add_ctest_suite(test_ftq_cpu_wire ftq_test_cpu_wire ftq_test_cpu_wire_obj)
+    ftq_add_ctest_suite(test_ftq_cpu_passthrough ftq_test_cpu_passthrough ftq_test_cpu_passthrough_obj)
 
     set(FTQ_TEST_OBJECTS
         $<TARGET_OBJECTS:ftq_test_cpu_codec_obj>
         $<TARGET_OBJECTS:ftq_test_cpu_security_obj>
         $<TARGET_OBJECTS:ftq_test_cpu_wire_obj>
+        $<TARGET_OBJECTS:ftq_test_cpu_passthrough_obj>
     )
 
     add_executable(test_ftq tests/test_ftq.cpp)
@@ -320,8 +324,8 @@ if(FTQ_BUILD_TESTS)
     target_link_libraries(test_ftq PRIVATE ${FTQ_LINK_TARGET} Threads::Threads)
 
     if(TARGET ftq_metal)
-        ftq_add_test_suite_obj(ftq_test_metal_obj tests/metal/test_metal_runner.cpp tests/test_metal_interop.mm tests/metal/test_metal_moe_dynamic.mm)
-        set_source_files_properties(tests/test_metal_interop.mm tests/metal/test_metal_moe_dynamic.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        ftq_add_test_suite_obj(ftq_test_metal_obj tests/metal/test_metal_runner.cpp tests/test_metal_interop.mm tests/metal/test_metal_moe_dynamic.mm tests/metal/test_metal_passthrough.mm)
+        set_source_files_properties(tests/test_metal_interop.mm tests/metal/test_metal_moe_dynamic.mm tests/metal/test_metal_passthrough.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         ftq_add_ctest_suite(test_ftq_metal ftq_test_metal_suite ftq_test_metal_obj ftq_metal "-framework Foundation" "-framework Metal")
         list(APPEND FTQ_TEST_OBJECTS $<TARGET_OBJECTS:ftq_test_metal_obj>)
         target_compile_definitions(test_ftq PRIVATE FTQ_WITH_METAL=1)
@@ -402,6 +406,7 @@ if(FTQ_BUILD_TESTS)
     set_tests_properties(test_ftq_cpu_codec PROPERTIES LABELS "cpu;smoke;full")
     set_tests_properties(test_ftq_cpu_security PROPERTIES LABELS "cpu;full")
     set_tests_properties(test_ftq_cpu_wire PROPERTIES LABELS "cpu;smoke;full")
+    set_tests_properties(test_ftq_cpu_passthrough PROPERTIES LABELS "cpu;smoke;full")
 
     if(TARGET ftq_cuda)
         set_tests_properties(test_ftq_cuda_core PROPERTIES
@@ -448,7 +453,7 @@ if(FTQ_BUILD_TESTS)
         )
     endif()
 
-    add_custom_target(ftq_smoke DEPENDS test_ftq_cpu_codec test_ftq_cpu_wire)
+    add_custom_target(ftq_smoke DEPENDS test_ftq_cpu_codec test_ftq_cpu_wire test_ftq_cpu_passthrough)
     if(TARGET test_ftq_cuda_core)
         add_dependencies(ftq_smoke test_ftq_cuda_core)
     endif()

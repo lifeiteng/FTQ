@@ -53,6 +53,50 @@ struct MetalMoeSlot {
     ushort pad0;
     uint  pad1;
 };
+struct MetalMoePtSlot {
+    ulong payload_off_bytes;
+    ulong scales_off_bytes;
+    ulong sidecar_off_bytes;
+    ulong sidecar_row_scales_off_elems;
+    float global_scale;
+    uint  rows;
+    uint  cols;
+    uint  scale_rows;
+    uint  scale_cols;
+    uint  pt_kind;
+    uint  scale_kind;
+    uint  block_rows;
+    uint  block_cols;
+    uint  valid;
+    uint  w8a8_eligible;
+    uint  pad0;
+};
+static_assert(sizeof(MetalMoePtSlot) == 80, "MetalMoePtSlot size must be 80");
+static_assert(alignof(MetalMoePtSlot) == 8, "MetalMoePtSlot align must be 8");
+static_assert(__builtin_offsetof(MetalMoePtSlot, payload_off_bytes) == 0, "payload_off_bytes");
+static_assert(__builtin_offsetof(MetalMoePtSlot, scales_off_bytes) == 8, "scales_off_bytes");
+static_assert(__builtin_offsetof(MetalMoePtSlot, sidecar_off_bytes) == 16, "sidecar_off_bytes");
+static_assert(__builtin_offsetof(MetalMoePtSlot, sidecar_row_scales_off_elems) == 24, "sidecar_row_scales_off_elems");
+static_assert(__builtin_offsetof(MetalMoePtSlot, global_scale) == 32, "global_scale");
+static_assert(__builtin_offsetof(MetalMoePtSlot, valid) == 68, "valid");
+static_assert(__builtin_offsetof(MetalMoePtSlot, w8a8_eligible) == 72, "w8a8_eligible");
+static_assert(__builtin_offsetof(MetalMoePtSlot, pad0) == 76, "pad0");
+
+struct PtDenseCfg {
+    uint  rows;
+    uint  cols;
+    uint  pad_k;
+    uint  batch;
+    uint  pt_kind;
+    uint  scale_kind;
+    uint  eff_br;
+    uint  eff_bc;
+    uint  scale_rows;
+    uint  scale_cols;
+    float global_scale;
+    uint  aux;
+};
+static_assert(sizeof(PtDenseCfg) == 48, "PtDenseCfg size must be 48");
 struct MetalMoeTile {
     uint slot;
     uint pos_start;
@@ -179,6 +223,181 @@ inline float quant_i8_exact_ratio(float x, float m) {
         if ((qi & 1L) != 0L) return q_int + (frac > 0.0f ? 1.0f : -1.0f);
     }
     return q_int;
+}
+
+// ---------- Native FP4/FP8 Pass-Through Tables & Bit-Exact Decoders ----------
+// 512-byte constant FP8 E4M3FN -> binary16 bit table (0-ULP exact for all 254 finite values; 0x7F/0xFF -> +0.0h).
+constant ushort kE4M3ToHalfBits[256] = {
+    0x0000u, 0x1800u, 0x1C00u, 0x1E00u, 0x2000u, 0x2100u, 0x2200u, 0x2300u, 0x2400u, 0x2480u, 0x2500u, 0x2580u, 0x2600u, 0x2680u, 0x2700u, 0x2780u,
+    0x2800u, 0x2880u, 0x2900u, 0x2980u, 0x2A00u, 0x2A80u, 0x2B00u, 0x2B80u, 0x2C00u, 0x2C80u, 0x2D00u, 0x2D80u, 0x2E00u, 0x2E80u, 0x2F00u, 0x2F80u,
+    0x3000u, 0x3080u, 0x3100u, 0x3180u, 0x3200u, 0x3280u, 0x3300u, 0x3380u, 0x3400u, 0x3480u, 0x3500u, 0x3580u, 0x3600u, 0x3680u, 0x3700u, 0x3780u,
+    0x3800u, 0x3880u, 0x3900u, 0x3980u, 0x3A00u, 0x3A80u, 0x3B00u, 0x3B80u, 0x3C00u, 0x3C80u, 0x3D00u, 0x3D80u, 0x3E00u, 0x3E80u, 0x3F00u, 0x3F80u,
+    0x4000u, 0x4080u, 0x4100u, 0x4180u, 0x4200u, 0x4280u, 0x4300u, 0x4380u, 0x4400u, 0x4480u, 0x4500u, 0x4580u, 0x4600u, 0x4680u, 0x4700u, 0x4780u,
+    0x4800u, 0x4880u, 0x4900u, 0x4980u, 0x4A00u, 0x4A80u, 0x4B00u, 0x4B80u, 0x4C00u, 0x4C80u, 0x4D00u, 0x4D80u, 0x4E00u, 0x4E80u, 0x4F00u, 0x4F80u,
+    0x5000u, 0x5080u, 0x5100u, 0x5180u, 0x5200u, 0x5280u, 0x5300u, 0x5380u, 0x5400u, 0x5480u, 0x5500u, 0x5580u, 0x5600u, 0x5680u, 0x5700u, 0x5780u,
+    0x5800u, 0x5880u, 0x5900u, 0x5980u, 0x5A00u, 0x5A80u, 0x5B00u, 0x5B80u, 0x5C00u, 0x5C80u, 0x5D00u, 0x5D80u, 0x5E00u, 0x5E80u, 0x5F00u, 0x0000u,
+    0x8000u, 0x9800u, 0x9C00u, 0x9E00u, 0xA000u, 0xA100u, 0xA200u, 0xA300u, 0xA400u, 0xA480u, 0xA500u, 0xA580u, 0xA600u, 0xA680u, 0xA700u, 0xA780u,
+    0xA800u, 0xA880u, 0xA900u, 0xA980u, 0xAA00u, 0xAA80u, 0xAB00u, 0xAB80u, 0xAC00u, 0xAC80u, 0xAD00u, 0xAD80u, 0xAE00u, 0xAE80u, 0xAF00u, 0xAF80u,
+    0xB000u, 0xB080u, 0xB100u, 0xB180u, 0xB200u, 0xB280u, 0xB300u, 0xB380u, 0xB400u, 0xB480u, 0xB500u, 0xB580u, 0xB600u, 0xB680u, 0xB700u, 0xB780u,
+    0xB800u, 0xB880u, 0xB900u, 0xB980u, 0xBA00u, 0xBA80u, 0xBB00u, 0xBB80u, 0xBC00u, 0xBC80u, 0xBD00u, 0xBD80u, 0xBE00u, 0xBE80u, 0xBF00u, 0xBF80u,
+    0xC000u, 0xC080u, 0xC100u, 0xC180u, 0xC200u, 0xC280u, 0xC300u, 0xC380u, 0xC400u, 0xC480u, 0xC500u, 0xC580u, 0xC600u, 0xC680u, 0xC700u, 0xC780u,
+    0xC800u, 0xC880u, 0xC900u, 0xC980u, 0xCA00u, 0xCA80u, 0xCB00u, 0xCB80u, 0xCC00u, 0xCC80u, 0xCD00u, 0xCD80u, 0xCE00u, 0xCE80u, 0xCF00u, 0xCF80u,
+    0xD000u, 0xD080u, 0xD100u, 0xD180u, 0xD200u, 0xD280u, 0xD300u, 0xD380u, 0xD400u, 0xD480u, 0xD500u, 0xD580u, 0xD600u, 0xD680u, 0xD700u, 0xD780u,
+    0xD800u, 0xD880u, 0xD900u, 0xD980u, 0xDA00u, 0xDA80u, 0xDB00u, 0xDB80u, 0xDC00u, 0xDC80u, 0xDD00u, 0xDD80u, 0xDE00u, 0xDE80u, 0xDF00u, 0x0000u,
+};
+
+constant half  kPtE2M1Half[16]  = { 0.0h, 0.5h, 1.0h, 1.5h, 2.0h, 3.0h, 4.0h, 6.0h,
+                                   -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h };
+constant float kPtE2M1F32[16]   = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                   -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
+constant uchar kPtE2M1MagX2[8]  = { 0u, 1u, 2u, 3u, 4u, 6u, 8u, 12u };
+
+inline half pt_e4m3_to_half(uchar b) {
+    return as_type<half>(kE4M3ToHalfBits[b]);
+}
+
+inline float pt_e4m3_to_f32(uchar b) {
+    return float(as_type<half>(kE4M3ToHalfBits[b]));
+}
+
+inline uint pt_decode_e8m0_bits(uchar e) {
+    if (e == 0u) return 0x00400000u;
+    if (e == 0xFFu) return 0u;
+    return uint(e) << 23u;
+}
+
+inline float pt_decode_e8m0_f32(uchar e) {
+    return as_type<float>(pt_decode_e8m0_bits(e));
+}
+
+inline uint pt_load_scale_f32_bits(device const uchar *scales, ulong idx, uint scale_kind) {
+    if (scale_kind == 2u) { /* FTQ_SCALE_E8M0 */
+        return pt_decode_e8m0_bits(scales[idx]);
+    } else if (scale_kind == 3u) { /* FTQ_SCALE_FP8_E4M3 */
+        return as_type<uint>(pt_e4m3_to_f32(scales[idx]));
+    } else if (scale_kind == 0u) { /* FTQ_SCALE_FP16 */
+        device const ushort *sp16 = (device const ushort *)scales;
+        return as_type<uint>(float(as_type<half>(sp16[idx])));
+    } else { /* FTQ_SCALE_FP32 */
+        device const uint *sp32 = (device const uint *)scales;
+        return sp32[idx];
+    }
+}
+
+inline float pt_load_scale_f32(device const uchar *scales, ulong idx, uint scale_kind) {
+    return as_type<float>(pt_load_scale_f32_bits(scales, idx, scale_kind));
+}
+
+// FTZ-safe IEEE F32 multiply/divide preserving subnormal inputs and exact RNE subnormal outputs.
+inline uint pt_f32_mul_ieee_bits(uint ab, uint bb) {
+    uint au = ab & 0x7FFFFFFFu;
+    uint bu = bb & 0x7FFFFFFFu;
+    uint sgn = (ab ^ bb) & 0x80000000u;
+    if (au >= 0x7F800000u || bu >= 0x7F800000u) return as_type<uint>(as_type<float>(ab) * as_type<float>(bb));
+    if (au == 0u || bu == 0u) return sgn;
+    uint ea = au >> 23u, eb = bu >> 23u;
+    if (ea >= 32u && eb >= 32u && (ea + eb) >= 159u && (ea + eb) <= 350u) {
+        return as_type<uint>(as_type<float>(ab) * as_type<float>(bb));
+    }
+    int da = binary_exponent_f32(au);
+    int db = binary_exponent_f32(bu);
+    float ma = ldexp_pow2_f32(as_type<float>(au), -da);
+    float mb = ldexp_pow2_f32(as_type<float>(bu), -db);
+    float res = ldexp_pow2_f32(ma * mb, da + db);
+    return sgn | (as_type<uint>(res) & 0x7FFFFFFFu);
+}
+
+inline uint pt_f32_div_ieee_bits(uint ab, uint bb) {
+    uint au = ab & 0x7FFFFFFFu;
+    uint bu = bb & 0x7FFFFFFFu;
+    uint sgn = (ab ^ bb) & 0x80000000u;
+    if (au >= 0x7F800000u || bu >= 0x7F800000u || bu == 0u) return as_type<uint>(as_type<float>(ab) / as_type<float>(bb));
+    if (au == 0u) return sgn;
+    uint ea = au >> 23u, eb = bu >> 23u;
+    if (ea >= 32u && eb >= 32u && (int(ea) - int(eb)) >= -95 && (int(ea) - int(eb)) <= 95) {
+        return as_type<uint>(as_type<float>(ab) / as_type<float>(bb));
+    }
+    int da = binary_exponent_f32(au);
+    int db = binary_exponent_f32(bu);
+    float ma = ldexp_pow2_f32(as_type<float>(au), -da);
+    float mb = ldexp_pow2_f32(as_type<float>(bu), -db);
+    float res = ldexp_pow2_f32(ma / mb, da - db);
+    return sgn | (as_type<uint>(res) & 0x7FFFFFFFu);
+}
+
+inline float pt_fold_nvfp4_scale_f32(uchar s_e4m3, float global_scale, bool is_div) {
+    uint sb = as_type<uint>(pt_e4m3_to_f32(s_e4m3));
+    uint gb = as_type<uint>(global_scale);
+    uint rb = is_div ? pt_f32_div_ieee_bits(sb, gb) : pt_f32_mul_ieee_bits(sb, gb);
+    return as_type<float>(rb);
+}
+
+// Normative Layer-2 F32 decode returning exact IEEE F32 bits (FTZ-safe for subnormals & strict left-to-right NVFP4).
+inline uint pt_decode_elem_f32_bits(device const uchar *payload, device const uchar *scales,
+                                    uint r, uint c, uint cols, uint pt_kind, uint scale_kind,
+                                    uint eff_br, uint eff_bc, uint scale_cols, float global_scale) {
+    if (pt_kind == 0x20u) { /* FTQ_PT_E4M3_FP8 */
+        uchar pb = payload[ulong(r) * cols + c];
+        uint wb = as_type<uint>(pt_e4m3_to_f32(pb));
+        ulong sidx = ulong(r / eff_br) * scale_cols + (c / eff_bc);
+        uint sb = pt_load_scale_f32_bits(scales, sidx, scale_kind);
+        return pt_f32_mul_ieee_bits(wb, sb);
+    }
+    uint row_bytes = cols >> 1u;
+    uchar byte = payload[ulong(r) * row_bytes + (c >> 1u)];
+    uchar code = (c & 1u) ? (byte >> 4u) : (byte & 0x0Fu);
+    uint wb = as_type<uint>(kPtE2M1F32[code]);
+    if (pt_kind == 0x10u) { /* FTQ_PT_E2M1_MXFP4 */
+        uint sb = pt_decode_e8m0_bits(scales[ulong(r) * scale_cols + (c >> 5u)]);
+        return pt_f32_mul_ieee_bits(wb, sb);
+    }
+    /* FTQ_PT_E2M1_NVFP4_MUL (0x11) / FTQ_PT_E2M1_NVFP4_DIV (0x12) */
+    uint sb = as_type<uint>(pt_e4m3_to_f32(scales[ulong(r) * scale_cols + (c >> 4u)]));
+    uint scaled = pt_f32_mul_ieee_bits(wb, sb);
+    uint gb = as_type<uint>(global_scale);
+    return (pt_kind == 0x12u) ? pt_f32_div_ieee_bits(scaled, gb) : pt_f32_mul_ieee_bits(scaled, gb);
+}
+
+inline float pt_decode_elem_f32(device const uchar *payload, device const uchar *scales,
+                                uint r, uint c, uint cols, uint pt_kind, uint scale_kind,
+                                uint eff_br, uint eff_bc, uint scale_cols, float global_scale) {
+    return as_type<float>(pt_decode_elem_f32_bits(payload, scales, r, c, cols, pt_kind, scale_kind,
+                                                  eff_br, eff_bc, scale_cols, global_scale));
+}
+
+// Exact IEEE RNE float32 bits -> binary16 bits (matching CPU fp32_to_fp16 on subnormals and overflow).
+inline ushort pt_f32_bits_to_f16_bits(uint u) {
+    uint sign = (u >> 16u) & 0x8000u;
+    uint exp = (u >> 23u) & 0xFFu;
+    uint mant = u & 0x007FFFFFu;
+    if (exp == 255u) {
+        if (mant == 0u) return ushort(sign | 0x7C00u);
+        return ushort(sign | 0x7E00u | (mant >> 13u));
+    }
+    int h_exp = int(exp) - 112;
+    if (h_exp >= 31) return ushort(sign | 0x7C00u);
+    if (h_exp <= 0) {
+        if (h_exp < -10) return ushort(sign);
+        uint m = mant | 0x00800000u;
+        uint shift = uint(14 - h_exp);
+        uint rem_mask = (1u << shift) - 1u;
+        uint half_bit = 1u << (shift - 1u);
+        uint rounded = m >> shift;
+        uint rem = m & rem_mask;
+        if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+        return ushort(sign | rounded);
+    }
+    uint rounded = mant >> 13u;
+    uint rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (rounded & 1u) != 0u)) {
+        ++rounded;
+        if (rounded == 0x400u) {
+            rounded = 0u;
+            ++h_exp;
+            if (h_exp >= 31) return ushort(sign | 0x7C00u);
+        }
+    }
+    return ushort(sign | (uint(h_exp) << 10u) | rounded);
 }
 
 

@@ -21,6 +21,11 @@ int ftq_test_metal_suite(void) {
             CHECK(ftq_test_metal_moe_dynamic() == 0, "Metal dynamic MoE table");
             return 0;
         }
+        if (std::strcmp(sec, "passthrough") == 0) {
+            extern int ftq_test_metal_passthrough(void);
+            CHECK(ftq_test_metal_passthrough() == 0, "Metal native FP4/FP8 pass-through");
+            return 0;
+        }
     }
 
     ftq::ThreadPool pool(4);
@@ -202,6 +207,8 @@ int ftq_test_metal_suite(void) {
         CHECK(ftq_test_metal_interop() == 0, "Metal zero-copy & async MTLCommandBuffer interop");
         extern int ftq_test_metal_moe_dynamic(void);
         CHECK(ftq_test_metal_moe_dynamic() == 0, "Metal dynamic MoE table");
+        extern int ftq_test_metal_passthrough(void);
+        CHECK(ftq_test_metal_passthrough() == 0, "Metal native FP4/FP8 pass-through");
     }
 
     return 0;

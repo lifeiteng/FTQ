@@ -1852,7 +1852,7 @@ const ftq_backend_vtable g_vulkan_vtable = {
     FTQ_INTERNAL_VTABLE_ABI,
     FTQ_BUILD_ID_U64,
     FTQ_BACKEND_VULKAN,
-    0u,
+    0u, /* supports_passthrough */
     vulkan_ctx_destroy,
     vulkan_ctx_get_info_cb,
     vulkan_ctx_warmup_cb,

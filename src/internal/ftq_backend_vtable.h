@@ -58,7 +58,7 @@ struct ftq_backend_vtable {
     uint32_t internal_abi;
     uint64_t build_id;
     uint32_t backend;
-    uint32_t reserved;
+    uint32_t supports_passthrough; /* 1u = backend supports FTQ_FLAG_PASSTHROUGH, 0u = unsupported */
 
     void       (*ctx_destroy)    (void *impl);
     ftq_status (*ctx_get_info)   (const void *impl, ftq_ctx_info *out_info);

@@ -101,9 +101,11 @@ struct OwnedTensor {
         t.payload_bytes = payload.size();
         t.scales = scales.empty() ? nullptr : scales.data();
         t.scales_bytes = scales.size();
-        t.lut = custom_lut.empty()
-                    ? ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
-                    : custom_lut.data();
+        t.lut = ftq_format_is_passthrough(&fmt)
+                    ? nullptr
+                    : (custom_lut.empty()
+                           ? ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
+                           : custom_lut.data());
         t.signs_in = signs_in.empty() ? nullptr : signs_in.data();
         t.signs_out = signs_out.empty() ? nullptr : signs_out.data();
         t.row_meta = row_meta.empty() ? nullptr : row_meta.data();

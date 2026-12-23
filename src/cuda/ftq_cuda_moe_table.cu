@@ -953,6 +953,7 @@ static ftq_status build_moe_table_part(
                 : avail_bytes;
             FTQ_RETURN_IF_ERROR(ftq_internal::parse_blob_header_bounded(
                 hdr_ptr, hdr_bound, &lay));
+            if ((lay.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
             if ((lay.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
             if (max_base_bytes != size_t(-1) && lay.blob_bytes > (max_base_bytes - blob_off_u64)) {
                 return FTQ_ERROR_INVALID_ARG;
@@ -1318,6 +1319,7 @@ ftq_status cuda_moe_table_create(::ftq_cuda_ctx *ctx, const ftq_moe_table_desc *
         const uint8_t *hdrs = desc->host_headers64
             ? (desc->host_headers64 + (size_t(p) * size_t(desc->n_slots)) * FTQ1_WIRE_HEADER_SIZE)
             : nullptr;
+        if ((pd.cls.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
         const ftq_moe_class_desc *exp_cls = (pd.cls.rows != 0u) ? &pd.cls : nullptr;
         if (exp_cls) {
             if (exp_cls->struct_size != sizeof(ftq_moe_class_desc)) return FTQ_ERROR_ABI_MISMATCH;

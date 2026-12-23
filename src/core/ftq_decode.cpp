@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_internal.hpp"
+#include "ftq_passthrough.hpp"
 #include "ftq_backend_vtable.h"
 #include <atomic>
 #include <cmath>
@@ -677,6 +678,29 @@ FTQ_API ftq_status ftq_workspace_size(uint32_t op, const ftq_format *fmt,
     uint32_t pr = ftq_internal::padded_rows_for(*fmt);
     uint32_t pc = ftq_internal::padded_cols_for(*fmt);
     *out_align = 64u;
+
+    if (ftq_format_is_passthrough(fmt)) {
+        if (op == FTQ_OP_ENCODE) return FTQ_ERROR_UNSUPPORTED;
+        if (op == FTQ_OP_DECODE) {
+            size_t need = 0u;
+            if (!ftq_internal::safe_mul_size((size_t)fmt->cols, sizeof(float), &need)) {
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+            *out_bytes = need;
+            return FTQ_OK;
+        }
+        if (op == FTQ_OP_LINEAR) {
+            size_t rc = 0u, bytes = 0u, need = 0u;
+            if (!ftq_internal::safe_add_size((size_t)fmt->cols, (size_t)fmt->rows, &rc) ||
+                !ftq_internal::safe_mul_size(rc, sizeof(float), &bytes) ||
+                !ftq_internal::safe_add_size(bytes, 128u, &need)) {
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+            *out_bytes = need;
+            return FTQ_OK;
+        }
+        return FTQ_ERROR_INVALID_ARG;
+    }
 
     if (op == FTQ_OP_DECODE) {
         /* Fused ROT_OUT uses n_workers * 128*128; decode_f16 direct uses n_workers * 16*pc;
@@ -1901,11 +1925,20 @@ static ftq_status validate_linear_params(
     st = ftq_internal::validate_ext_struct(op, op->struct_size, (uint32_t)sizeof(ftq_linear_op), 4096u);
     if (st != FTQ_OK) return st;
 
-    const uint32_t known_prec = FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
-    if ((op->prec_flags & ~known_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-        if ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) return FTQ_ERROR_INVALID_ARG;
-        return FTQ_ERROR_UNSUPPORTED;
+    const bool w_is_pt = ftq_format_is_passthrough(&w->fmt) != 0;
+    const bool wg_is_pt = (w_gate != nullptr) && (ftq_format_is_passthrough(&w_gate->fmt) != 0);
+    if (w_is_pt || wg_is_pt) {
+        ftq_internal::PtExecPath path = ftq_internal::PtExecPath::F32;
+        st = ftq_internal::pt_resolve_prec(op->prec_flags, /*is_cpu=*/true,
+                                           /*fp16_safe=*/true, /*exact_i8=*/false, &path);
+        if (st != FTQ_OK) return st;
+    } else {
+        const uint32_t known_prec = FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
+        if ((op->prec_flags & ~known_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
+        if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
+            if ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) return FTQ_ERROR_INVALID_ARG;
+            return FTQ_ERROR_UNSUPPORTED;
+        }
     }
     if (op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16 &&
         op->x_dtype != FTQ_DTYPE_I8 && op->x_dtype != FTQ_DTYPE_BLOCK_I8) {
@@ -2017,6 +2050,10 @@ static ftq_status validate_linear_params(
             return FTQ_ERROR_INVALID_ARG;
         }
         out->x_domain = (op->act_i8->domain != FTQ_DOMAIN_LOGICAL) ? op->act_i8->domain : op->x_domain;
+        if (out->x_domain == FTQ_DOMAIN_STORED && w_gate != nullptr &&
+            (((w->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u) != ((w_gate->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u))) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
         out->x_stored_i8 = (out->x_domain == FTQ_DOMAIN_STORED) && ((w->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u);
         if (out->x_stored_i8 && w_gate != nullptr) {
             if (((w_gate->fmt.flags & FTQ_FLAG_ROT_IN_128) == 0u) ||
@@ -2266,14 +2303,18 @@ ftq_status cpu_linear_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
     st = exec_from_cmd(cmd, &exec);
     if (st != FTQ_OK) return st;
 
+    const bool w_is_pt = ftq_format_is_passthrough(&w->fmt) != 0;
+    const bool wg_is_pt = (w_gate != nullptr) && (ftq_format_is_passthrough(&w_gate->fmt) != 0);
+
     PairLutF32 local_w_lut{};
-    if (!w_lut) {
+    if (!w_is_pt && !w_lut) {
         resolve_lut_f32(w, local_w_lut);
         w_lut = &local_w_lut;
     }
 
-    /* Direct fast path: contiguous F32 in/out, beta==0, full matrix, no scattered ptrs */
-    if (op->is_scattered == 0u && op->x_dtype == FTQ_DTYPE_F32 && op->y_dtype == FTQ_DTYPE_F32 &&
+    /* Direct fast path: contiguous F32 in/out, beta==0, full matrix, no scattered ptrs, trellis only */
+    if (!w_is_pt && !wg_is_pt &&
+        op->is_scattered == 0u && op->x_dtype == FTQ_DTYPE_F32 && op->y_dtype == FTQ_DTYPE_F32 &&
         op->beta == 0.0f && res.row_begin == 0u && res.row_end == res.out_rows) {
         const void *xp = nullptr;
         void *yp = nullptr;
@@ -2319,7 +2360,7 @@ ftq_status cpu_linear_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
     }
 
     PairLutF32 local_gate_lut{};
-    if (w_gate != nullptr && !w_gate_lut) {
+    if (w_gate != nullptr && !wg_is_pt && !w_gate_lut) {
         resolve_lut_f32(w_gate, local_gate_lut);
         w_gate_lut = &local_gate_lut;
     }
@@ -2379,24 +2420,36 @@ ftq_status cpu_linear_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
         }
         float *wu_b = wu_all + (size_t)b * u_elems;
         if (!need_glu || res.external_up) {
-            st = gemv_f32_range_validated(w, *w_lut, xb, wu_b, res.row_begin, res.row_end, res.x_stored_i8, &sub_exec);
+            st = w_is_pt
+                ? pt_gemv_f32_range(w, xb, wu_b, res.row_begin, res.row_end, &sub_exec)
+                : gemv_f32_range_validated(w, *w_lut, xb, wu_b, res.row_begin, res.row_end, res.x_stored_i8, &sub_exec);
             if (st != FTQ_OK) { if (own_mem) std::free(tmp_mem); return st; }
         } else if (packed_full_fast) {
-            st = gemv_f32_range_validated(w, *w_lut, xb, wu_b, 0u, w->fmt.rows, res.x_stored_i8, &sub_exec);
+            st = w_is_pt
+                ? pt_gemv_f32_range(w, xb, wu_b, 0u, w->fmt.rows, &sub_exec)
+                : gemv_f32_range_validated(w, *w_lut, xb, wu_b, 0u, w->fmt.rows, res.x_stored_i8, &sub_exec);
             if (st != FTQ_OK) { if (own_mem) std::free(tmp_mem); return st; }
         } else if (res.is_packed) {
             const uint32_t g_b = res.is_swapped ? (res.out_rows + res.row_begin) : res.row_begin;
             const uint32_t u_b = res.is_swapped ? res.row_begin : (res.out_rows + res.row_begin);
             float *wg_b = wg_all + (size_t)b * g_elems;
-            st = gemv_f32_range_validated(w, *w_lut, xb, wu_b, u_b, u_b + res.n_slice, res.x_stored_i8, &sub_exec);
+            st = w_is_pt
+                ? pt_gemv_f32_range(w, xb, wu_b, u_b, u_b + res.n_slice, &sub_exec)
+                : gemv_f32_range_validated(w, *w_lut, xb, wu_b, u_b, u_b + res.n_slice, res.x_stored_i8, &sub_exec);
             if (st != FTQ_OK) { if (own_mem) std::free(tmp_mem); return st; }
-            st = gemv_f32_range_validated(w, *w_lut, xb, wg_b, g_b, g_b + res.n_slice, res.x_stored_i8, &sub_exec);
+            st = w_is_pt
+                ? pt_gemv_f32_range(w, xb, wg_b, g_b, g_b + res.n_slice, &sub_exec)
+                : gemv_f32_range_validated(w, *w_lut, xb, wg_b, g_b, g_b + res.n_slice, res.x_stored_i8, &sub_exec);
             if (st != FTQ_OK) { if (own_mem) std::free(tmp_mem); return st; }
         } else {
             float *wg_b = wg_all + (size_t)b * g_elems;
-            st = gemv_f32_range_validated(w, *w_lut, xb, wu_b, res.row_begin, res.row_end, res.x_stored_i8, &sub_exec);
+            st = w_is_pt
+                ? pt_gemv_f32_range(w, xb, wu_b, res.row_begin, res.row_end, &sub_exec)
+                : gemv_f32_range_validated(w, *w_lut, xb, wu_b, res.row_begin, res.row_end, res.x_stored_i8, &sub_exec);
             if (st != FTQ_OK) { if (own_mem) std::free(tmp_mem); return st; }
-            st = gemv_f32_range_validated(w_gate, *w_gate_lut, xb, wg_b, res.row_begin, res.row_end, res.x_stored_i8, &sub_exec);
+            st = wg_is_pt
+                ? pt_gemv_f32_range(w_gate, xb, wg_b, res.row_begin, res.row_end, &sub_exec)
+                : gemv_f32_range_validated(w_gate, *w_gate_lut, xb, wg_b, res.row_begin, res.row_end, res.x_stored_i8, &sub_exec);
             if (st != FTQ_OK) { if (own_mem) std::free(tmp_mem); return st; }
         }
     }
@@ -2449,6 +2502,9 @@ ftq_status cpu_get_rows_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
     ftq_exec exec{};
     st = exec_from_cmd(cmd, &exec);
     if (st != FTQ_OK) return st;
+    if (ftq_format_is_passthrough(&w->fmt)) {
+        return pt_get_rows_cpu(w, op, &exec, validate_tensor);
+    }
     if (op->n_rows == 0u) {
         return validate_tensor ? ftq_tensor_validate(w) : FTQ_OK;
     }
@@ -2487,6 +2543,9 @@ ftq_status cpu_decode_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
     ftq_exec exec{};
     st = exec_from_cmd(cmd, &exec);
     if (st != FTQ_OK) return st;
+    if (ftq_format_is_passthrough(&w->fmt)) {
+        return pt_decode_cpu(w, op, &exec, validate_tensor);
+    }
 
     uint32_t dflags = op->flags;
     if (op->domain == FTQ_DOMAIN_STORED) {
@@ -2726,9 +2785,13 @@ ftq_status cpu_op_check_impl(const ftq_op_check_arg *arg, ftq_op_requirements *o
             LinearResolved res{};
             st = validate_linear_params(&wd->tensor, wg, op, false, false, &res);
             if (st != FTQ_OK) return reject(st);
+            const bool any_pt = ftq_format_is_passthrough(&wd->tensor.fmt) ||
+                                (wg != nullptr && ftq_format_is_passthrough(&wg->fmt));
             out_req->supported = 1u;
             out_req->reject_reason = FTQ_OK;
-            out_req->selected_path = (res.has_epi && res.is_packed) ? FTQ_PATH_PACKED_GLU : FTQ_PATH_F32;
+            out_req->selected_path = (res.has_epi && res.is_packed)
+                ? FTQ_PATH_PACKED_GLU
+                : (any_pt ? FTQ_PATH_PASSTHROUGH_F32 : FTQ_PATH_F32);
             size_t ws_b = 0u, ws_a = 64u;
             if (ftq_workspace_size(FTQ_OP_LINEAR, &wd->tensor.fmt, nullptr, 1u, &ws_b, &ws_a) == FTQ_OK) {
                 out_req->scratch_bytes = (uint64_t)ws_b;
@@ -2747,12 +2810,16 @@ ftq_status cpu_op_check_impl(const ftq_op_check_arg *arg, ftq_op_requirements *o
             if (st != FTQ_OK) return reject(st);
             if ((op->flags & ~FTQ_GET_ROWS_STRICT_OOB) != 0u) return reject(FTQ_ERROR_UNSUPPORTED);
             if (op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16) return reject(FTQ_ERROR_UNSUPPORTED);
+            const bool is_pt = ftq_format_is_passthrough(&wd->tensor.fmt) != 0;
             out_req->supported = 1u;
             out_req->reject_reason = FTQ_OK;
-            out_req->selected_path = (wd->tensor.fmt.flags & FTQ_FLAG_ROW_TILE) ? FTQ_PATH_ROW_TILE : FTQ_PATH_F32;
-            out_req->scratch_bytes = (uint64_t)wd->padded_cols * sizeof(float) +
-                                     ((wd->tensor.fmt.flags & FTQ_FLAG_ROT_OUT_128) ? (128ull * 128ull * sizeof(float))
-                                                                                    : (15ull * wd->padded_cols * sizeof(float)));
+            out_req->selected_path = is_pt
+                ? FTQ_PATH_PASSTHROUGH_F32
+                : ((wd->tensor.fmt.flags & FTQ_FLAG_ROW_TILE) ? FTQ_PATH_ROW_TILE : FTQ_PATH_F32);
+            out_req->scratch_bytes = is_pt ? 0ull
+                : ((uint64_t)wd->padded_cols * sizeof(float) +
+                   ((wd->tensor.fmt.flags & FTQ_FLAG_ROT_OUT_128) ? (128ull * 128ull * sizeof(float))
+                                                                  : (15ull * wd->padded_cols * sizeof(float))));
             return FTQ_OK;
         }
         case FTQ_OP_DECODE: {
@@ -2768,6 +2835,19 @@ ftq_status cpu_op_check_impl(const ftq_op_check_arg *arg, ftq_op_requirements *o
                 return reject(FTQ_ERROR_UNSUPPORTED);
             }
             if (op->domain > FTQ_DOMAIN_STORED) return reject(FTQ_ERROR_UNSUPPORTED);
+            if (ftq_format_is_passthrough(&wd->tensor.fmt)) {
+                if (op->flags != 0u) return reject(FTQ_ERROR_UNSUPPORTED);
+                if (op->dst_dtype == FTQ_DTYPE_I8 &&
+                    (op->domain != FTQ_DOMAIN_STORED || !pt_decode_i8_safe(&wd->tensor))) {
+                    return reject(FTQ_ERROR_UNSUPPORTED);
+                }
+                out_req->supported = 1u;
+                out_req->reject_reason = FTQ_OK;
+                out_req->selected_path = FTQ_PATH_PASSTHROUGH_F32;
+                out_req->scratch_bytes = (uint64_t)wd->tensor.fmt.cols * sizeof(float);
+                out_req->scratch_align = 64u;
+                return FTQ_OK;
+            }
             if (op->dst_dtype == FTQ_DTYPE_I8 &&
                 (op->domain != FTQ_DOMAIN_STORED || (wd->tensor.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u)) {
                 return reject(FTQ_ERROR_UNSUPPORTED);

@@ -516,6 +516,7 @@ ftq_status cuda_tensor_create(::ftq_cuda_ctx *ctx, const ftq_tensor *t, ::ftq_cu
     if (!out) return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
     if (!ctx || !t) return FTQ_ERROR_INVALID_ARG;
+    if ((t->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
     FTQ_RETURN_IF_ERROR(ftq_tensor_validate(t));
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(guard.enter(ctx->device));
@@ -666,6 +667,7 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
     *out = nullptr;
     if (!ctx || !sp || !sp->payload || !sp->scales) return FTQ_ERROR_INVALID_ARG;
     const ftq_format *fmt = &fmt_val;
+    if ((fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
     FTQ_RETURN_IF_ERROR(ftq_format_validate(fmt));
     if ((reinterpret_cast<uintptr_t>(sp->payload) & 3u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
     const uintptr_t sc_align = (fmt->scale_kind == FTQ_SCALE_FP32) ? 3u : 1u;
@@ -930,6 +932,7 @@ ftq_status cuda_tensor_from_device_blob(::ftq_cuda_ctx *ctx, const void *d_blob,
     ftq_blob_layout lay{};
     FTQ_RETURN_IF_ERROR(ftq_blob_parse_header_bounded(
         hdr, unsized ? UINT64_MAX : uint64_t(blob_bytes), &lay));
+    if ((lay.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
 
     if (verify_crc) {
         if (lay.blob_bytes < FTQ1_WIRE_HEADER_SIZE || lay.blob_bytes > SIZE_MAX) return FTQ_ERROR_CORRUPT;
@@ -1271,7 +1274,7 @@ const ftq_backend_vtable g_cuda_vtable = {
     FTQ_INTERNAL_VTABLE_ABI,
     FTQ_BUILD_ID_U64,
     FTQ_BACKEND_CUDA,
-    0u,
+    0u, /* supports_passthrough */
     cuda_ctx_destroy_cb,
     cuda_ctx_get_info_cb,
     cuda_ctx_warmup_cb,

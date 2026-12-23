@@ -37,7 +37,7 @@ __attribute__((visibility("hidden")))
     id<MTLLibrary> libFast;
     id<MTLLibrary> libTensor;
     id<MTLComputePipelineState> applyDense, applyMoe, applyFwhtDense, applyFwhtMoeSorted, applyFwhtMoePairs,
-        moeIntersectDualSlots;
+        moeIntersectDualSlots, moeIntersectDualValid;
     std::unordered_map<uint64_t, FTQEpPipes> pipeMap; /* rate key -> specialised fused pipelines */
 }
 @end
@@ -182,6 +182,36 @@ struct MoeSlotMirror {
     uint32_t pad1;
 };
 static_assert(sizeof(MoeSlotMirror) == 96, "MoeSlotMirror must match MetalMoeSlot");
+
+/* Third mirror of 80-byte MetalMoePtSlot (v3 Section 4.3.A). */
+struct MoePtSlotMirror {
+    uint64_t payload_off_bytes;
+    uint64_t scales_off_bytes;
+    uint64_t sidecar_off_bytes;
+    uint64_t sidecar_row_scales_off_elems;
+    float    global_scale;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t scale_rows;
+    uint32_t scale_cols;
+    uint32_t pt_kind;
+    uint32_t scale_kind;
+    uint32_t block_rows;
+    uint32_t block_cols;
+    uint32_t valid;
+    uint32_t w8a8_eligible;
+    uint32_t pad0;
+};
+static_assert(sizeof(MoePtSlotMirror) == 80, "MoePtSlotMirror must match MetalMoePtSlot");
+static_assert(alignof(MoePtSlotMirror) == 8, "MoePtSlotMirror align must be 8");
+static_assert(offsetof(MoePtSlotMirror, payload_off_bytes) == 0, "payload_off_bytes");
+static_assert(offsetof(MoePtSlotMirror, scales_off_bytes) == 8, "scales_off_bytes");
+static_assert(offsetof(MoePtSlotMirror, sidecar_off_bytes) == 16, "sidecar_off_bytes");
+static_assert(offsetof(MoePtSlotMirror, sidecar_row_scales_off_elems) == 24, "sidecar_row_scales_off_elems");
+static_assert(offsetof(MoePtSlotMirror, global_scale) == 32, "global_scale");
+static_assert(offsetof(MoePtSlotMirror, valid) == 68, "valid");
+static_assert(offsetof(MoePtSlotMirror, w8a8_eligible) == 72, "w8a8_eligible");
+static_assert(offsetof(MoePtSlotMirror, pad0) == 76, "pad0");
 
 /* Mirrors MetalMoeArgs in ftq_metal_internal.hpp / kShaderCommon (consumed by the shared routing kernels). */
 struct MoeArgsMirror {
@@ -1746,12 +1776,13 @@ kernel void ep_apply_dense(device const float *src_u [[buffer(0)]], device const
     y[ulong(m) * aa.ld_y + r] = val;
 }
 
-// General-path MoE epilogue over routed pairs (missing pairs: zero, or untouched with SKIP_MISSING).
+// General-path MoE epilogue over routed pairs (layout-agnostic uint8_t slot_valid[n_slots]:
+// works identically for trellis-trellis, PT-PT, and mixed trellis+PT dual-GLU).
 kernel void ep_apply_moe(device const float *src_u [[buffer(0)]], device const float *src_g [[buffer(1)]],
                          device const float *bias [[buffer(2)]], device const float *gbias [[buffer(3)]],
                          device float *y [[buffer(4)]], constant EpApplyArgs &aa [[buffer(5)]],
                          device const int *ids [[buffer(6)]], device const int *e2s [[buffer(7)]],
-                         device const MetalMoeSlot *slots [[buffer(8)]], constant MetalMoeArgs &ma [[buffer(9)]],
+                         device const uchar *slot_valid [[buffer(8)]], constant MetalMoeArgs &ma [[buffer(9)]],
                          uint2 gid [[thread_position_in_grid]]) {
     uint r = gid.x;
     uint p = gid.y;
@@ -1759,7 +1790,12 @@ kernel void ep_apply_moe(device const float *src_u [[buffer(0)]], device const f
     uint t = p / ma.top_k;
     uint s = p % ma.top_k;
     int raw_id = ep_load_raw_id(ids, ma, t, s);
-    int slot = ep_resolve_slot(raw_id, e2s, ma, slots, slots, false);
+    int slot = raw_id;
+    if (ma.n_logical_experts != 0u) {
+        if (raw_id < 0 || uint(raw_id) >= ma.n_logical_experts) slot = -1;
+        else slot = e2s[raw_id];
+    }
+    if (slot < 0 || uint(slot) >= ma.n_slots || slot_valid[slot] == 0u) slot = -1;
     device float *y_dst = ep_moe_y_row(y, ma, t, s);
     if (slot < 0) {
         if (aa.skip_missing == 0u) y_dst[r] = 0.0f;
@@ -1903,6 +1939,16 @@ kernel void ep_moe_intersect_dual_slots(device const MetalMoeSlot *slots_a [[buf
     MetalMoeSlot sl = slots_a[gid];
     if (slots_b[gid].valid == 0u) sl.valid = 0u;
     slots_out[gid] = sl;
+}
+
+// Layout-agnostic dual-slot validity intersection (works for trellis-trellis, PT-PT, and mixed trellis+PT).
+kernel void ep_moe_intersect_dual_valid(device const uchar *valid_a [[buffer(0)]],
+                                        device const uchar *valid_b [[buffer(1)]],
+                                        device uchar *valid_out [[buffer(2)]],
+                                        constant uint &n_slots [[buffer(3)]],
+                                        uint gid [[thread_position_in_grid]]) {
+    if (gid >= n_slots) return;
+    valid_out[gid] = (valid_a[gid] != 0u && valid_b[gid] != 0u) ? 1u : 0u;
 }
 
 kernel void ep_fwht_post_apply_moe_sorted(device const float *y_rot_u [[buffer(0)]],
@@ -2667,8 +2713,10 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
     st->applyFwhtMoeSorted = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_sorted", 256u);
     st->applyFwhtMoePairs = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_pairs", 256u);
     st->moeIntersectDualSlots = make_pipeline(dev, st->libFast, @"ep_moe_intersect_dual_slots", 128u);
+    st->moeIntersectDualValid = make_pipeline(dev, st->libFast, @"ep_moe_intersect_dual_valid", 128u);
     if (!st->applyDense || !st->applyMoe || !st->applyFwhtDense ||
-        !st->applyFwhtMoeSorted || !st->applyFwhtMoePairs || !st->moeIntersectDualSlots) {
+        !st->applyFwhtMoeSorted || !st->applyFwhtMoePairs ||
+        !st->moeIntersectDualSlots || !st->moeIntersectDualValid) {
         return nil;
     }
     st->mmaTgMemOk = dev.maxThreadgroupMemoryLength >= 16384u;
@@ -3059,6 +3107,7 @@ ftq_status encode_dense_apply(const ftq_metal_ctx *c, FTQEpilogueState *st, Comm
     bool owned = true, conc = false;
     Encoder e = br::acquire_encoder(c, cmd, &owned, &conc);
     if (!e) return FTQ_ERROR_BACKEND;
+    if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     stage_barrier(e, conc, src_u, src_g, by);
     [e setComputePipelineState:st->applyDense];
     [e setBuffer:src_u offset:off_u atIndex:0];
@@ -3100,7 +3149,9 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
     br::TensorView wa{}, wg{};
     if (!ctx || !mtl_cmd_buf || !br::tensor_view(ctx, w, &wa)) return FTQ_ERROR_INVALID_ARG;
     if ((wa.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if ((gemm_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const uint32_t allowed_prec = wa.is_pt ? (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8)
+                                           : (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
+    if ((gemm_flags & ~allowed_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
     ftq_status vs = validate_epilogue_header(epilogue, false);
     if (vs != FTQ_OK) return vs;
 
@@ -3194,17 +3245,18 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
         FTQEpilogueState *st = epilogue_state(ctx);
         if (!st) return FTQ_ERROR_BACKEND;
 
+        const bool any_pt = wa.is_pt || (dual && wg.is_pt);
         const bool xy_overlap = (bx == by) && ftq_internal::byte_ranges_overlap(off_x, span_x, off_y, span_y);
         const bool rot_out = (wa.out_signs != nil) || (dual && wg.out_signs != nil);
         const bool packed_ok = !is_packed || (out_rows % 16u) == 0u;
         const bool pc_ok = !dual || (wa.pc == wg.pc);
-        const bool fusable = !xy_overlap && !rot_out && packed_ok && pc_ok;
+        const bool fusable = !any_pt && !xy_overlap && !rot_out && packed_ok && pc_ok;
         const bool fp16_safe = wa.fp16_mma_safe && (!dual || wg.fp16_mma_safe);
         const bool w8_cand = ((gemm_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && (batch >= 16u) &&
                              br::ctx_has_tensor_ops(ctx) && wa.w8a8_eligible && (!dual || wg.w8a8_eligible) &&
                              (wa.pc <= br::kMaxW8A8K);
-        const bool same_rot = !dual || same_in_rotation(wa, wg);
-        const SpecKey dkey = dense_spec_key(wa, dual ? &wg : nullptr);
+        const bool same_rot = !any_pt && (!dual || same_in_rotation(wa, wg));
+        const SpecKey dkey = any_pt ? SpecKey{} : dense_spec_key(wa, dual ? &wg : nullptr);
         const EpPipes *pp = nullptr;
         if (fusable && !get_pipes(st, dev, dkey, &pp)) return FTQ_ERROR_BACKEND;
         const bool use_w8a8 =
@@ -3239,7 +3291,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
             ((wa.fmt.flags & FTQ_FLAG_CUSTOM_LUT) == 0u) && ((wb.fmt.flags & FTQ_FLAG_CUSTOM_LUT) == 0u) &&
             wa.fmt.lut_kind == wb.fmt.lut_kind && wa.fmt.lut_id == wb.fmt.lut_id &&
             wa.fmt.lut_version == wb.fmt.lut_version;
-        ea.b_lut_same = (wb.lut_entries == wa.lut_entries &&
+        ea.b_lut_same = (!any_pt && wb.lut_entries == wa.lut_entries &&
                          (builtin_same ||
                           (use_w8a8
                                ? same_lut_contents(wa.lut_i8, 0u, wb.lut_i8, 0u, size_t(wa.lut_entries) * sizeof(uint16_t))
@@ -3386,7 +3438,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
         }
 
         /* Fused post-FWHT + epilogue path for rot_out dense ops (skips intermediate fwht128 crop + apply). */
-        if (rot_out && packed_ok && pc_ok && (!is_packed || (out_rows % 128u) == 0u)) {
+        if (!any_pt && rot_out && packed_ok && pc_ok && (!is_packed || (out_rows % 128u) == 0u)) {
             const uint32_t ld_ru = wa.out_signs ? wa.pr : wa.fmt.rows;
             const uint32_t ld_rg = dual ? (wg.out_signs ? wg.pr : out_rows) : wa.pr;
             size_t ue = 0u, ub = 0u, ge = 0u, gb = 0u;
@@ -3555,12 +3607,13 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
     }
     const uint32_t flags = desc->flags;
     const uint32_t prec_flags = desc->prec_flags;
-    if ((flags & ~FTQ_MOE_SKIP_MISSING) != 0u ||
-        (prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u) {
-        return FTQ_ERROR_UNSUPPORTED;
-    }
     br::MoeTableView ta{}, tg{};
     if (!ctx || !cmd_obj || !br::moe_table_view(ctx, tbl, &ta)) return FTQ_ERROR_INVALID_ARG;
+    const uint32_t allowed_prec = ta.is_pt ? (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8)
+                                           : (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
+    if ((flags & ~FTQ_MOE_SKIP_MISSING) != 0u || (prec_flags & ~allowed_prec) != 0u) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
     ftq_status vs = validate_epilogue_header(epilogue, true);
     if (vs != FTQ_OK) return vs;
 
@@ -3733,25 +3786,26 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
         const size_t e2s_off = be2s ? off_expert_to_slot : off_ids;
         const bool skip_missing = (flags & FTQ_MOE_SKIP_MISSING) != 0u;
 
+        const bool any_pt = ta.is_pt || (dual && tg.is_pt);
         const bool overlap = (bx == by) && ftq_internal::byte_ranges_overlap(off_x, span_x_b, off_y, span_y_b);
         const bool any_rot_in = ta.has_rot_in || (dual && tg.has_rot_in);
         const bool any_rot_out = ta.has_rot_out || (dual && tg.has_rot_out);
-        const bool same_moe_rot = !dual || same_moe_in_rotation(ta, tg);
+        const bool same_moe_rot = !any_pt && (!dual || same_moe_in_rotation(ta, tg));
         const bool packed_ok = !is_packed || (out_rows % 16u) == 0u;
         const bool pc_ok = !dual || (tg.pc_max == ta.pc_max);
         const bool allow_grouped_count = (n_pairs > ta.max_slots || n_tokens >= 16u);
-        const bool can_w8a8 = ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && allow_grouped_count &&
+        const bool can_w8a8 = !any_pt && ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && allow_grouped_count &&
                               br::ctx_has_tensor_ops(ctx) && ta.all_w8a8_eligible && (!dual || tg.all_w8a8_eligible) &&
                               (ta.pc_max <= br::kMaxW8A8K);
-        const bool can_fp16 = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && allow_grouped_count &&
+        const bool can_fp16 = !any_pt && ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && allow_grouped_count &&
                               ta.all_fp16_mma_safe && (!dual || tg.all_fp16_mma_safe);
-        const bool gemv_fusable = !overlap && !any_rot_in && !any_rot_out && packed_ok && pc_ok;
+        const bool gemv_fusable = !any_pt && !overlap && !any_rot_in && !any_rot_out && packed_ok && pc_ok;
         /* Grouped MoE prefill prep (moe_prep_sorted_f16 / _i8) handles input rotation directly. */
-        const bool grouped_fusable = !overlap && !any_rot_out && same_moe_rot && packed_ok && pc_ok;
-        const SpecKey mkey = moe_spec_key(ta, dual ? &tg : nullptr);
+        const bool grouped_fusable = !any_pt && !overlap && !any_rot_out && same_moe_rot && packed_ok && pc_ok;
+        const SpecKey mkey = any_pt ? SpecKey{} : moe_spec_key(ta, dual ? &tg : nullptr);
         const EpPipes *pp = nullptr;
         const bool try_grouped = can_w8a8 || can_fp16;
-        if ((try_grouped ? grouped_fusable : gemv_fusable) && !get_pipes(st, dev, mkey, &pp)) return FTQ_ERROR_BACKEND;
+        if (!any_pt && (try_grouped ? grouped_fusable : gemv_fusable) && !get_pipes(st, dev, mkey, &pp)) return FTQ_ERROR_BACKEND;
         const bool use_w8a8_grouped = can_w8a8 && pp && (pp->moeGroupedW8A8Tensor != nil) &&
                                       (br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_i8) != nil);
         const bool use_fp16_grouped = (!use_w8a8_grouped) && can_fp16;
@@ -4041,7 +4095,7 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
         }
 
         /* Fused post-FWHT + epilogue for rot_out MoE ops (eliminates moeFwhtPost* + src_u/src_g + ep_apply_moe). */
-        if (any_rot_out && packed_ok && pc_ok && (!is_packed || (out_rows % 128u) == 0u)) {
+        if (!any_pt && any_rot_out && packed_ok && pc_ok && (!is_packed || (out_rows % 128u) == 0u)) {
             size_t ue = 0u, ub = 0u, ge = 0u, gb = 0u;
             if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(ta.pr_max), &ue) ||
                 !ftq_internal::safe_mul_size(ue, sizeof(float), &ub) ||
@@ -4246,22 +4300,24 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
         bool owned = true, conc = false;
         Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
         if (!e) return FTQ_ERROR_BACKEND;
-        Buffer slots_apply = ta.slots;
+        Buffer valid_apply = ta.slot_valid;
         if (dual) {
-            slots_apply = br::checkout_scratch(ctx, cmd, size_t(ta.max_slots) * sizeof(MoeSlotMirror));
-            if (!slots_apply) {
+            valid_apply = br::checkout_scratch(ctx, cmd, size_t(ta.max_slots));
+            if (!valid_apply) {
                 if (owned) [e endEncoding];
                 return FTQ_ERROR_OUT_OF_MEMORY;
             }
-            [e setComputePipelineState:st->moeIntersectDualSlots];
-            [e setBuffer:ta.slots offset:0 atIndex:0];
-            [e setBuffer:tg.slots offset:0 atIndex:1];
-            [e setBuffer:slots_apply offset:0 atIndex:2];
+            [e setComputePipelineState:st->moeIntersectDualValid];
+            [e setBuffer:ta.slot_valid offset:0 atIndex:0];
+            [e setBuffer:tg.slot_valid offset:0 atIndex:1];
+            [e setBuffer:valid_apply offset:0 atIndex:2];
             [e setBytes:&ma.n_slots length:sizeof(ma.n_slots) atIndex:3];
             [e dispatchThreadgroups:MTLSizeMake((ta.max_slots + 127u) / 128u, 1u, 1u)
               threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            stage_barrier(e, conc, slots_apply);
+            stage_barrier(e, conc, valid_apply);
         }
+        /* Explicit concurrent-encoder buffer barrier before layout-agnostic ep_apply_moe (v3 Section 4.3.E). */
+        if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         stage_barrier(e, conc, src_u, (src_g != src_u) ? src_g : nil, by);
         [e setComputePipelineState:st->applyMoe];
         [e setBuffer:(src_u ? src_u : by) offset:(src_u ? 0u : off_y) atIndex:0];
@@ -4272,7 +4328,7 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
         [e setBytes:&aa length:sizeof(aa) atIndex:5];
         [e setBuffer:bids offset:off_ids atIndex:6];
         [e setBuffer:e2s_bind offset:e2s_off atIndex:7];
-        [e setBuffer:slots_apply offset:0 atIndex:8];
+        [e setBuffer:valid_apply offset:0 atIndex:8];
         [e setBytes:&ma length:sizeof(ma) atIndex:9];
         [e dispatchThreadgroups:MTLSizeMake(size_t((uint64_t(out_rows) + 63u) / 64u), size_t((uint64_t(n_pairs) + 3u) / 4u), 1u)
           threadsPerThreadgroup:MTLSizeMake(64u, 4u, 1u)];
@@ -4337,9 +4393,9 @@ ftq_status metal_encode_moe_gemm_f32_weighted_reduce(
         if (!mtl_buf_ids || !mtl_buf_x || !mtl_buf_probs || !mtl_buf_y) return FTQ_ERROR_INVALID_ARG;
         if (ta.has_rot_in || ta.has_rot_out) return FTQ_ERROR_UNSUPPORTED;
 
-        const SpecKey mkey = moe_spec_key(ta, nullptr);
-        const bool clut = !mkey.generic && (mkey.nc < 32u || mkey.fine_bits <= 1u || mkey.fine_bits == 4u);
-        if (!clut && (mkey.generic || !ta.single_builtin_lut)) return FTQ_ERROR_UNSUPPORTED;
+        const SpecKey mkey = ta.is_pt ? SpecKey{} : moe_spec_key(ta, nullptr);
+        const bool clut = !ta.is_pt && !mkey.generic && (mkey.nc < 32u || mkey.fine_bits <= 1u || mkey.fine_bits == 4u);
+        if (!ta.is_pt && !clut && (mkey.generic || !ta.single_builtin_lut)) return FTQ_ERROR_UNSUPPORTED;
 
         const uint64_t ids_slot_b = desc->ids_slot_stride_bytes ? desc->ids_slot_stride_bytes : uint64_t(sizeof(int32_t));
         if (uint64_t(top_k) > UINT64_MAX / ids_slot_b) return FTQ_ERROR_BAD_SHAPE;
@@ -4429,6 +4485,13 @@ ftq_status metal_encode_moe_gemm_f32_weighted_reduce(
             if (!(off_y == off_residual && (n_tokens <= 1u || y_row_b == res_row_b))) {
                 return FTQ_ERROR_INVALID_ARG;
             }
+        }
+
+        if (ta.is_pt) {
+            return br::encode_pt_moe_weighted_reduce(
+                ctx, tbl, cmd, desc, bids, off_ids, be2s, off_expert_to_slot,
+                bx, off_x, bp, off_probs, probs_slot_stride_bytes, probs_token_stride_bytes,
+                bres, off_residual, residual_row_stride_bytes, by, off_y, y_row_stride_bytes);
         }
 
         FTQEpilogueState *st = epilogue_state(ctx);

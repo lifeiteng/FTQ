@@ -70,7 +70,9 @@ pub const FTQ_FLAG_ROT_BOTH_128: u32 = FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_12
 pub const FTQ_FLAG_VAR_RATE: u32 = 1 << 2;
 pub const FTQ_FLAG_CUSTOM_LUT: u32 = 1 << 3;
 pub const FTQ_FLAG_ROW_TILE: u32 = 1 << 4;
+pub const FTQ_FLAG_PASSTHROUGH: u32 = 1 << 5;
 pub const FTQ_HAS_ROW_TILE: u32 = 1;
+pub const FTQ_HAS_PASSTHROUGH: u32 = 1;
 
 pub const FTQ_LUT_INT8_1024: u8 = 0;
 pub const FTQ_LUT_INT8_512: u8 = 1;
@@ -96,6 +98,13 @@ pub const FTQ_LUT_VER_V1: u16 = 1;
 
 pub const FTQ_SCALE_FP16: u8 = 0;
 pub const FTQ_SCALE_FP32: u8 = 1;
+pub const FTQ_SCALE_E8M0: u8 = 2;
+pub const FTQ_SCALE_FP8_E4M3: u8 = 3;
+
+pub const FTQ_PT_E2M1_MXFP4: u8 = 0x10;
+pub const FTQ_PT_E2M1_NVFP4_MUL: u8 = 0x11;
+pub const FTQ_PT_E2M1_NVFP4_DIV: u8 = 0x12;
+pub const FTQ_PT_E4M3_FP8: u8 = 0x20;
 
 pub const FTQ_QUALITY_EXACT: u32 = 0;
 pub const FTQ_QUALITY_BALANCED: u32 = 1;
@@ -180,9 +189,14 @@ pub const FTQ_BIND_FROM_HOST_TENSOR: u32 = 1 << 3;
 pub const FTQ_WEIGHT_CAP_W8A8_ELIGIBLE: u32 = 1 << 0;
 pub const FTQ_WEIGHT_CAP_FP16_SAFE: u32 = 1 << 1;
 pub const FTQ_WEIGHT_CAP_ROW_TILE: u32 = 1 << 2;
+pub const FTQ_WEIGHT_CAP_PASSTHROUGH: u32 = 1 << 3;
+pub const FTQ_WEIGHT_CAP_PT_EXACT_I8: u32 = 1 << 4;
+pub const FTQ_WEIGHT_CAP_PT_APPROX_W8A8: u32 = 1 << 5;
 
 pub const FTQ_MOE_TABLE_STATIC: u32 = 0;
 pub const FTQ_MOE_TABLE_DYNAMIC: u32 = 1;
+
+pub const FTQ_MOE_TABLE_OPT_PT_W8A8: u32 = 1 << 0;
 
 pub const FTQ_MOE_CAP_W8A8_ELIGIBLE: u32 = 1 << 0;
 pub const FTQ_MOE_CAP_PACKED_GLU_PREFILL: u32 = 1 << 1;
@@ -248,6 +262,10 @@ pub const FTQ_PATH_PACKED_GLU: u32 = 4;
 pub const FTQ_PATH_WEIGHTED_REDUCE: u32 = 5;
 pub const FTQ_PATH_GROUPED_CSR: u32 = 6;
 pub const FTQ_PATH_ROW_TILE: u32 = 7;
+pub const FTQ_PATH_PASSTHROUGH_F32: u32 = 8;
+pub const FTQ_PATH_PASSTHROUGH_FP16_MMA: u32 = 9;
+pub const FTQ_PATH_PASSTHROUGH_W8A8_MMA: u32 = 10;
+pub const FTQ_PATH_PASSTHROUGH_NATIVE: u32 = 11;
 
 /* ========================================================================= */
 /* Opaque Handles                                                            */
@@ -1446,6 +1464,147 @@ pub unsafe fn ftq_encode_opts_init(opts: *mut ftq_encode_opts) {
     };
 }
 
+#[inline]
+pub fn ftq_format_is_passthrough(fmt: &ftq_format) -> bool {
+    (fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0
+}
+
+#[inline]
+pub fn ftq_format_pt_kind(fmt: &ftq_format) -> u8 {
+    if ftq_format_is_passthrough(fmt) { fmt.lut_kind } else { 0 }
+}
+
+#[inline]
+pub fn ftq_format_pt_block_rows(fmt: &ftq_format) -> u16 {
+    if ftq_format_is_passthrough(fmt) { fmt.lut_id } else { 0 }
+}
+
+#[inline]
+pub fn ftq_format_pt_block_cols(fmt: &ftq_format) -> u16 {
+    if ftq_format_is_passthrough(fmt) { fmt.lut_version } else { 0 }
+}
+
+#[inline]
+pub fn ftq_format_pt_global_scale(fmt: &ftq_format) -> f32 {
+    if ftq_format_is_passthrough(fmt) { fmt.fine_delta } else { 0.0 }
+}
+
+#[inline]
+pub fn ftq_format_init_mxfp4(fmt: &mut ftq_format, rows: u32, cols: u32) {
+    *fmt = ftq_format {
+        struct_size: FTQ1_WIRE_FORMAT_SIZE,
+        abi_version: FTQ_ABI_VERSION,
+        rows,
+        cols,
+        flags: FTQ_FLAG_PASSTHROUGH,
+        rate_q3: 32,
+        lut_kind: FTQ_PT_E2M1_MXFP4,
+        scale_kind: FTQ_SCALE_E8M0,
+        fine_delta: 0.0,
+        lut_id: 1,
+        lut_version: 32,
+    };
+}
+
+#[inline]
+pub fn ftq_format_init_nvfp4_mul(fmt: &mut ftq_format, rows: u32, cols: u32, global_mul: f32) {
+    *fmt = ftq_format {
+        struct_size: FTQ1_WIRE_FORMAT_SIZE,
+        abi_version: FTQ_ABI_VERSION,
+        rows,
+        cols,
+        flags: FTQ_FLAG_PASSTHROUGH,
+        rate_q3: 32,
+        lut_kind: FTQ_PT_E2M1_NVFP4_MUL,
+        scale_kind: FTQ_SCALE_FP8_E4M3,
+        fine_delta: global_mul,
+        lut_id: 1,
+        lut_version: 16,
+    };
+}
+
+#[inline]
+pub fn ftq_format_init_nvfp4_div(fmt: &mut ftq_format, rows: u32, cols: u32, global_div: f32) {
+    *fmt = ftq_format {
+        struct_size: FTQ1_WIRE_FORMAT_SIZE,
+        abi_version: FTQ_ABI_VERSION,
+        rows,
+        cols,
+        flags: FTQ_FLAG_PASSTHROUGH,
+        rate_q3: 32,
+        lut_kind: FTQ_PT_E2M1_NVFP4_DIV,
+        scale_kind: FTQ_SCALE_FP8_E4M3,
+        fine_delta: global_div,
+        lut_id: 1,
+        lut_version: 16,
+    };
+}
+
+#[inline]
+pub fn ftq_format_init_mxfp8(fmt: &mut ftq_format, rows: u32, cols: u32) {
+    *fmt = ftq_format {
+        struct_size: FTQ1_WIRE_FORMAT_SIZE,
+        abi_version: FTQ_ABI_VERSION,
+        rows,
+        cols,
+        flags: FTQ_FLAG_PASSTHROUGH,
+        rate_q3: 64,
+        lut_kind: FTQ_PT_E4M3_FP8,
+        scale_kind: FTQ_SCALE_E8M0,
+        fine_delta: 0.0,
+        lut_id: 1,
+        lut_version: 32,
+    };
+}
+
+#[inline]
+pub fn ftq_format_init_fp8(
+    fmt: &mut ftq_format,
+    rows: u32,
+    cols: u32,
+    scale_kind: u8,
+    block_rows: u16,
+    block_cols: u16,
+) {
+    *fmt = ftq_format {
+        struct_size: FTQ1_WIRE_FORMAT_SIZE,
+        abi_version: FTQ_ABI_VERSION,
+        rows,
+        cols,
+        flags: FTQ_FLAG_PASSTHROUGH,
+        rate_q3: 64,
+        lut_kind: FTQ_PT_E4M3_FP8,
+        scale_kind,
+        fine_delta: 0.0,
+        lut_id: block_rows,
+        lut_version: block_cols,
+    };
+}
+
+#[inline]
+pub fn ftq_moe_class_desc_init_passthrough(
+    desc: &mut ftq_moe_class_desc,
+    rows: u32,
+    cols: u32,
+    pt_kind: u8,
+    scale_kind: u8,
+    block_rows: u16,
+    block_cols: u16,
+) {
+    *desc = ftq_moe_class_desc {
+        struct_size: core::mem::size_of::<ftq_moe_class_desc>() as u32,
+        rows,
+        cols,
+        flags: FTQ_FLAG_PASSTHROUGH,
+        rate_q3: if pt_kind == FTQ_PT_E4M3_FP8 { 64 } else { 32 },
+        lut_kind: pt_kind,
+        scale_kind,
+        lut_id: block_rows,
+        lut_version: block_cols,
+        reserved: [0; 2],
+    };
+}
+
 extern "C" {
     pub fn ftq_abi_version() -> u32;
     pub fn ftq_version_string() -> *const c_char;
@@ -1454,6 +1613,16 @@ extern "C" {
 
     pub fn ftq_format_init(fmt: *mut ftq_format, rows: u32, cols: u32, rate_q3: u16);
     pub fn ftq_rate_info(rate_q3: u16, out_spec: *mut ftq_rate_spec) -> ftq_status;
+    pub fn ftq_pt_class_validate(
+        rows: u32,
+        cols: u32,
+        flags: u32,
+        rate_q3: u16,
+        pt_kind: u8,
+        scale_kind: u8,
+        block_rows: u16,
+        block_cols: u16,
+    ) -> ftq_status;
     pub fn ftq_format_validate(fmt: *const ftq_format) -> ftq_status;
     pub fn ftq_encode_sizes(
         fmt: *const ftq_format,

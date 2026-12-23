@@ -620,6 +620,109 @@ static ftq_status encode_get_rows_f32_impl(ftq_metal_ctx *c, const ftq_metal_ten
 
 namespace ftq_metal_internal {
 
+static PtDenseCfg make_pt_dense_cfg(const ftq_metal_tensor *w, uint32_t batch, uint32_t pad_k, uint32_t aux) {
+    PtDenseCfg cfg{};
+    cfg.rows = w->fmt.rows;
+    cfg.cols = w->fmt.cols;
+    cfg.pad_k = pad_k;
+    cfg.batch = batch;
+    cfg.pt_kind = w->pt.pt_kind;
+    cfg.scale_kind = w->pt.scale_kind;
+    cfg.eff_br = w->pt.eff_br;
+    cfg.eff_bc = w->pt.eff_bc;
+    cfg.scale_rows = w->pt.scale_rows;
+    cfg.scale_cols = w->pt.scale_cols;
+    cfg.global_scale = w->pt.global_scale;
+    cfg.aux = aux;
+    return cfg;
+}
+
+static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
+                                        const ftq_decode_op *op) {
+    if (op->domain != FTQ_DOMAIN_LOGICAL && op->domain != FTQ_DOMAIN_STORED) return FTQ_ERROR_INVALID_ARG;
+    if (op->flags != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (op->tile_row_end != 0u && op->tile_row_begin > op->tile_row_end) return FTQ_ERROR_INVALID_ARG;
+    if (op->tile_row_begin != 0u || (op->tile_row_end != 0u && op->tile_row_end != w->fmt.rows)) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+    if (op->dst_row_stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX)) return FTQ_ERROR_BAD_SHAPE;
+    const uint32_t out_rows = w->fmt.rows;
+    const uint32_t out_cols = w->fmt.cols;
+
+    @autoreleasepool {
+        if (op->dst_dtype == FTQ_DTYPE_I8) {
+            if (op->domain != FTQ_DOMAIN_STORED || !w->pt.pt_decode_i8_safe) return FTQ_ERROR_UNSUPPORTED;
+            const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
+                ? ptrdiff_t(size_t(out_cols) * sizeof(int8_t))
+                : ptrdiff_t(op->dst_row_stride_bytes);
+            ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(int8_t), out_cols, out_rows);
+            if (st != FTQ_OK) return st;
+            if ((uint64_t)eff_stride > UINT32_MAX) return FTQ_ERROR_BAD_SHAPE;
+            size_t dst_span = 0u, sc_span = 0u;
+            if (!compute_2d_span(out_rows, out_cols, sizeof(int8_t), eff_stride, &dst_span) ||
+                !ftq_internal::safe_mul_size(size_t(out_rows), sizeof(float), &sc_span)) {
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+            st = check_mtl_ftq_buf(op->dst, c->device, dst_span, 1u);
+            if (st != FTQ_OK) return st;
+            st = check_mtl_ftq_buf(op->dst_scales, c->device, sc_span, 4u);
+            if (st != FTQ_OK) return st;
+            Buffer bq = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->dst.handle;
+            Buffer bs = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->dst_scales.handle;
+            if (bq == bs && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, op->dst_scales.offset, sc_span)) {
+                return FTQ_ERROR_INVALID_ARG;
+            }
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+            if (!e) return FTQ_ERROR_BACKEND;
+            PtDenseCfg cfg = make_pt_dense_cfg(w, 0u, out_cols, uint32_t(eff_stride));
+            [e setComputePipelineState:c->ptDecodeI8];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->pt.raw_scales offset:w->pt.scales_offset_bytes atIndex:1];
+            [e setBuffer:bq offset:size_t(op->dst.offset) atIndex:2];
+            [e setBuffer:bs offset:size_t(op->dst_scales.offset) atIndex:3];
+            [e setBytes:&cfg length:sizeof(cfg) atIndex:4];
+            dispatch_end(e, enc_owned, out_rows, 1u, 256u);
+            return FTQ_OK;
+        }
+
+        if (op->dst_scales.handle != 0u || op->dst_scales.offset != 0u || op->dst_scales.size != 0u) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+        if (op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16) return FTQ_ERROR_UNSUPPORTED;
+        const size_t elem_sz = (op->dst_dtype == FTQ_DTYPE_F32) ? sizeof(float) : sizeof(uint16_t);
+        const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
+            ? ptrdiff_t(size_t(out_cols) * elem_sz)
+            : ptrdiff_t(op->dst_row_stride_bytes);
+        ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, elem_sz, out_cols, out_rows);
+        if (st != FTQ_OK) return st;
+        const uint64_t stride_elems = uint64_t(eff_stride) / elem_sz;
+        if (stride_elems > UINT32_MAX) return FTQ_ERROR_BAD_SHAPE;
+        size_t dst_span = 0u;
+        if (!compute_2d_span(out_rows, out_cols, elem_sz, eff_stride, &dst_span)) return FTQ_ERROR_BAD_SHAPE;
+        st = check_mtl_ftq_buf(op->dst, c->device, dst_span, elem_sz);
+        if (st != FTQ_OK) return st;
+        Buffer bd = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->dst.handle;
+        if ((bd == w->payload && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, w->payload_offset_bytes, w->packed_payload_bytes)) ||
+            (bd == w->pt.raw_scales && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, w->pt.scales_offset_bytes, w->pt.scales_bytes))) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+        bool enc_owned = true, enc_conc = false;
+        Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+        if (!e) return FTQ_ERROR_BACKEND;
+        PtDenseCfg cfg = make_pt_dense_cfg(w, 0u, out_cols, uint32_t(stride_elems));
+        [e setComputePipelineState:(op->dst_dtype == FTQ_DTYPE_F32 ? c->ptDecodeF32 : c->ptDecodeF16)];
+        [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+        [e setBuffer:w->pt.raw_scales offset:w->pt.scales_offset_bytes atIndex:1];
+        [e setBuffer:bd offset:size_t(op->dst.offset) atIndex:2];
+        [e setBytes:&cfg length:sizeof(cfg) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((out_cols + 15u) / 16u, (out_rows + 15u) / 16u, 1u)
+          threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        if (enc_owned) [e endEncoding];
+        return FTQ_OK;
+    }
+}
+
 ftq_status metal_get_rows_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
                                const ftq_get_rows_op *op) {
     if (!c || !w || w->owner != c || !cmd || !op) return FTQ_ERROR_INVALID_ARG;
@@ -643,6 +746,35 @@ ftq_status metal_get_rows_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Comm
     if (st != FTQ_OK) return st;
     st = check_mtl_ftq_buf(op->dst, c->device, dst_span, 4u);
     if (st != FTQ_OK) return st;
+    if (w->pt.is_pt) {
+        @autoreleasepool {
+            const uint64_t stride_elems = uint64_t(eff_stride) / sizeof(float);
+            if (stride_elems > UINT32_MAX) return FTQ_ERROR_BAD_SHAPE;
+            Buffer bi = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->row_ids.handle;
+            Buffer bd = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->dst.handle;
+            if (bi == bd && ftq_internal::byte_ranges_overlap(op->row_ids.offset, ids_span, op->dst.offset, dst_span)) {
+                return FTQ_ERROR_INVALID_ARG;
+            }
+            if ((bd == w->payload && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, w->payload_offset_bytes, w->packed_payload_bytes)) ||
+                (bd == w->pt.raw_scales && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, w->pt.scales_offset_bytes, w->pt.scales_bytes))) {
+                return FTQ_ERROR_INVALID_ARG;
+            }
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+            if (!e) return FTQ_ERROR_BACKEND;
+            PtDenseCfg cfg = make_pt_dense_cfg(w, op->n_rows, w->fmt.cols, uint32_t(stride_elems));
+            [e setComputePipelineState:c->ptGetRowsF32];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->pt.raw_scales offset:w->pt.scales_offset_bytes atIndex:1];
+            [e setBuffer:bi offset:size_t(op->row_ids.offset) atIndex:2];
+            [e setBuffer:bd offset:size_t(op->dst.offset) atIndex:3];
+            [e setBytes:&cfg length:sizeof(cfg) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((w->fmt.cols + 15u) / 16u, (op->n_rows + 15u) / 16u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+            if (enc_owned) [e endEncoding];
+            return FTQ_OK;
+        }
+    }
     return encode_get_rows_f32_impl(
         c, w, cmd,
         (void *)(uintptr_t)op->row_ids.handle, (size_t)op->row_ids.offset,
@@ -654,6 +786,7 @@ ftq_status metal_get_rows_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Comm
 ftq_status metal_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
                              const ftq_decode_op *op) {
     if (!c || !w || w->owner != c || !cmd || !op) return FTQ_ERROR_INVALID_ARG;
+    if (w->pt.is_pt) return encode_pt_decode_exec(c, w, cmd, op);
     if (op->domain != FTQ_DOMAIN_LOGICAL && op->domain != FTQ_DOMAIN_STORED) return FTQ_ERROR_INVALID_ARG;
     if ((op->flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if (op->tile_row_end != 0u && op->tile_row_begin > op->tile_row_end) return FTQ_ERROR_INVALID_ARG;

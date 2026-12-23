@@ -18,7 +18,7 @@ import threading
 import weakref
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Optional, Sequence, Tuple, Union
+from typing import Literal, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -119,9 +119,13 @@ FTQ_BIND_FROM_HOST_TENSOR = 1 << 3
 FTQ_WEIGHT_CAP_W8A8_ELIGIBLE = 1 << 0
 FTQ_WEIGHT_CAP_FP16_SAFE = 1 << 1
 FTQ_WEIGHT_CAP_ROW_TILE = 1 << 2
+FTQ_WEIGHT_CAP_PASSTHROUGH = 1 << 3
+FTQ_WEIGHT_CAP_PT_EXACT_I8 = 1 << 4
+FTQ_WEIGHT_CAP_PT_APPROX_W8A8 = 1 << 5
 
 FTQ_MOE_TABLE_STATIC = 0
 FTQ_MOE_TABLE_DYNAMIC = 1
+FTQ_MOE_TABLE_OPT_PT_W8A8 = 1 << 0
 
 FTQ_MOE_CAP_W8A8_ELIGIBLE = 1 << 0
 FTQ_MOE_CAP_PACKED_GLU_PREFILL = 1 << 1
@@ -183,6 +187,10 @@ FTQ_PATH_PACKED_GLU = 4
 FTQ_PATH_WEIGHTED_REDUCE = 5
 FTQ_PATH_GROUPED_CSR = 6
 FTQ_PATH_ROW_TILE = 7
+FTQ_PATH_PASSTHROUGH_F32 = 8
+FTQ_PATH_PASSTHROUGH_FP16_MMA = 9
+FTQ_PATH_PASSTHROUGH_W8A8_MMA = 10
+FTQ_PATH_PASSTHROUGH_NATIVE = 11
 
 FTQ_FLAG_ROT_IN_128 = 1 << 0
 FTQ_FLAG_ROT_OUT_128 = 1 << 1
@@ -190,6 +198,13 @@ FTQ_FLAG_ROT_BOTH_128 = FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128
 FTQ_FLAG_VAR_RATE = 1 << 2
 FTQ_FLAG_CUSTOM_LUT = 1 << 3
 FTQ_FLAG_ROW_TILE = 1 << 4
+FTQ_FLAG_PASSTHROUGH = 1 << 5
+FTQ_HAS_PASSTHROUGH = 1
+
+FTQ_PT_E2M1_MXFP4 = 0x10
+FTQ_PT_E2M1_NVFP4_MUL = 0x11
+FTQ_PT_E2M1_NVFP4_DIV = 0x12
+FTQ_PT_E4M3_FP8 = 0x20
 
 FTQ_LUT_INT8_1024 = 0
 FTQ_LUT_INT8_512 = 1
@@ -219,6 +234,29 @@ FTQ_LUT_VER_V1 = 1
 
 FTQ_SCALE_FP16 = 0
 FTQ_SCALE_FP32 = 1
+FTQ_SCALE_E8M0 = 2
+FTQ_SCALE_FP8_E4M3 = 3
+
+
+def _is_passthrough(fmt: "FtqFormat") -> bool:
+    return bool(int(fmt.flags) & FTQ_FLAG_PASSTHROUGH)
+
+
+def _scale_elem_bytes(scale_kind: int) -> int:
+    sk = int(scale_kind)
+    if sk == FTQ_SCALE_FP16:
+        return 2
+    if sk == FTQ_SCALE_FP32:
+        return 4
+    if sk in (FTQ_SCALE_E8M0, FTQ_SCALE_FP8_E4M3):
+        return 1
+    return 0
+
+
+def _pt_effective_block_size(fmt: "FtqFormat") -> Tuple[int, int]:
+    br = int(fmt.lut_id)
+    bc = int(fmt.lut_version)
+    return (int(fmt.rows) if br == 0 else br, int(fmt.cols) if bc == 0 else bc)
 
 FTQ_QUALITY_ADAPTIVE_6 = 0x10006
 FTQ_QUALITY_ADAPTIVE_32 = 0x10020
@@ -1189,6 +1227,8 @@ def _rate_q3(bpw=None, rate_q3=None) -> int:
 
 
 def _row_col_alignments(fmt: FtqFormat) -> Tuple[int, int]:
+    if _is_passthrough(fmt):
+        return (1, 1)
     if fmt.flags & FTQ_FLAG_ROW_TILE:
         return (1, 128)
     rmult = 128 if (fmt.flags & FTQ_FLAG_ROT_OUT_128) else 16
@@ -1197,6 +1237,8 @@ def _row_col_alignments(fmt: FtqFormat) -> Tuple[int, int]:
 
 
 def _tile_rows(fmt: FtqFormat) -> int:
+    if _is_passthrough(fmt):
+        return 0
     if fmt.flags & FTQ_FLAG_ROW_TILE:
         return int(fmt.rows)
     alignment = 128 if fmt.flags & FTQ_FLAG_ROT_OUT_128 else 16
@@ -1320,7 +1362,10 @@ class Tensor:
         self.fmt = fmt
         self.payload = payload
         self.scales = scales
-        if lut is None and not (fmt.flags & FTQ_FLAG_CUSTOM_LUT):
+        if _is_passthrough(fmt):
+            if lut is not None:
+                raise ValueError("pass-through tensors must have lut=None")
+        elif lut is None and not (fmt.flags & FTQ_FLAG_CUSTOM_LUT):
             lut = _builtin_lut_snapshot(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
         self.lut = lut
         self.signs_in = signs_in
@@ -1347,7 +1392,8 @@ class Tensor:
             if arr.nbytes < minimum or arr.ctypes.data % alignment:
                 raise ValueError(f"{name} needs {minimum} bytes and {alignment}-byte alignment")
 
-        count = _tile_rows(fmt) if fmt.flags & FTQ_FLAG_VAR_RATE else 0
+        is_pt = _is_passthrough(fmt)
+        count = _tile_rows(fmt) if (not is_pt and (fmt.flags & FTQ_FLAG_VAR_RATE)) else 0
         stride = ctypes.sizeof(FtqRowMeta)
         require("row_meta", row_meta, count * stride, 8)
         rates = None
@@ -1359,10 +1405,26 @@ class Tensor:
         _check(_lib().ftq_encode_sizes(ctypes.byref(fmt),
                                        rates.ctypes.data if rates is not None else None,
                                        ctypes.byref(sz)))
-        require("payload", payload, sz.payload_bytes, 4)
-        require("scales", scales, sz.scales_bytes, 4 if fmt.scale_kind == FTQ_SCALE_FP32 else 2)
-        lut_align = 1 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else 2
-        require("lut", lut, sz.lut_bytes, lut_align)
+        if is_pt:
+            if lut is not None:
+                raise ValueError("pass-through tensors must have lut=None")
+            if signs_in is not None or signs_out is not None or row_meta is not None:
+                raise ValueError("pass-through tensors must have signs_in=signs_out=row_meta=None")
+            if int(sz.lut_bytes) != 0:
+                raise ValueError(f"unexpected non-zero lut_bytes={int(sz.lut_bytes)} for pass-through format")
+            scale_align = _scale_elem_bytes(fmt.scale_kind)
+            if scale_align == 0:
+                raise ValueError(f"unsupported pass-through scale_kind={int(fmt.scale_kind)}")
+            require("payload", payload, sz.payload_bytes, 1)
+            require("scales", scales, sz.scales_bytes, scale_align)
+        else:
+            require("payload", payload, sz.payload_bytes, 4)
+            scale_align = _scale_elem_bytes(fmt.scale_kind)
+            if scale_align == 0:
+                raise ValueError(f"unsupported scale_kind={int(fmt.scale_kind)}")
+            require("scales", scales, sz.scales_bytes, scale_align)
+            lut_align = 1 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else 2
+            require("lut", lut, sz.lut_bytes, lut_align)
         require("signs_in", signs_in, sz.signs_in_bytes)
         require("signs_out", signs_out, sz.signs_out_bytes)
 
@@ -1372,7 +1434,7 @@ class Tensor:
             payload_bytes=payload.nbytes,
             scales=scales.ctypes.data,
             scales_bytes=scales.nbytes,
-            lut=lut.ctypes.data,
+            lut=lut.ctypes.data if lut is not None else None,
             signs_in=signs_in.ctypes.data if signs_in is not None else None,
             signs_out=signs_out.ctypes.data if signs_out is not None else None,
             row_meta=row_meta.ctypes.data if row_meta is not None else None,
@@ -1405,6 +1467,8 @@ class Tensor:
 
     def with_scales(self, new_scales: np.ndarray) -> "Tensor":
         """Return a new `Tensor` sharing payload/signs/LUT with updated per-row scales."""
+        if _is_passthrough(self.fmt):
+            raise ValueError("with_scales() is not supported on pass-through tensors")
         rmult, _ = _row_col_alignments(self.fmt)
         padded_rows = ((int(self.fmt.rows) + rmult - 1) // rmult) * rmult
         sc = np.asarray(new_scales, dtype=np.float32)
@@ -1577,7 +1641,12 @@ class Tensor:
         Pass `padded=True` for rotated prefill GEMM to get full stored [padded_rows, padded_cols].
         """
         tv, pinned = self._snapshot_and_validate()
-        if padded:
+        if _is_passthrough(tv.fmt):
+            if padded:
+                raise ValueError("padded=True is not supported on pass-through tensors")
+            rows, cols = int(tv.fmt.rows), int(tv.fmt.cols)
+            dq_flags = FTQ_DECODE_DEFAULT
+        elif padded:
             rmult, cmult = _row_col_alignments(tv.fmt)
             rows = ((int(tv.fmt.rows) + rmult - 1) // rmult) * rmult
             cols = ((int(tv.fmt.cols) + cmult - 1) // cmult) * cmult
@@ -1738,11 +1807,12 @@ class Tensor:
         if layout.flags & FTQ_FLAG_VAR_RATE:
             layout.rate_q3 = 8
         _check(_lib().ftq_encode_sizes(ctypes.byref(layout), None, ctypes.byref(sz)))
-        lut_arr = (
-            _slice(tv.lut, sz.lut_bytes)
-            if (tv.fmt.flags & FTQ_FLAG_CUSTOM_LUT)
-            else _builtin_lut_snapshot(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version)
-        )
+        if layout.flags & FTQ_FLAG_PASSTHROUGH:
+            lut_arr = None
+        elif tv.fmt.flags & FTQ_FLAG_CUSTOM_LUT:
+            lut_arr = _slice(tv.lut, sz.lut_bytes)
+        else:
+            lut_arr = _builtin_lut_snapshot(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version)
         return cls(
             fmt=tv.fmt,
             payload=_slice(tv.payload, tv.payload_bytes),
@@ -2430,12 +2500,247 @@ def encode_torch(*args, **kwargs) -> Tensor:
     return _encode_torch(*args, **kwargs)
 
 
+def _require_pt_array(name: str, arr: object, allowed_dtypes: Tuple[np.dtype, ...]) -> np.ndarray:
+    if not isinstance(arr, np.ndarray):
+        raise ValueError(f"{name} must be a numpy.ndarray")
+    if arr.dtype.hasobject or not arr.flags.c_contiguous:
+        raise ValueError(f"{name} must be a C-contiguous non-object numpy.ndarray")
+    if arr.dtype not in allowed_dtypes:
+        expected = ", ".join(str(d) for d in allowed_dtypes)
+        raise ValueError(f"{name} must have dtype in ({expected}), got {arr.dtype}")
+    return arr
+
+
+def _validate_pt_global_scale(global_scale: object) -> float:
+    import math
+    import struct
+
+    if isinstance(global_scale, (bool, np.bool_)):
+        raise ValueError("global_scale must be a finite positive float32 scalar")
+    if isinstance(global_scale, np.ndarray):
+        if global_scale.size != 1 or global_scale.dtype.hasobject or not np.issubdtype(global_scale.dtype, np.number):
+            raise ValueError("global_scale array must be a single real numeric scalar")
+        if np.issubdtype(global_scale.dtype, np.complexfloating):
+            raise ValueError("global_scale must be real, not complex")
+        val = float(global_scale.reshape(-1)[0])
+    elif isinstance(global_scale, (int, float, np.integer, np.floating)):
+        val = float(global_scale)
+    else:
+        raise ValueError(f"global_scale must be a finite positive float32 scalar, got {type(global_scale).__name__}")
+    if not math.isfinite(val):
+        raise ValueError(f"global_scale must be finite, got {val!r}")
+    try:
+        packed = struct.pack("<f", val)
+    except OverflowError as exc:
+        raise ValueError(f"global_scale overflows float32: {val!r}") from exc
+    bits = struct.unpack("<I", packed)[0]
+    f32_val = struct.unpack("<f", packed)[0]
+    if bits == 0x80000000 or not math.isfinite(f32_val) or f32_val <= 0.0:
+        raise ValueError(f"global_scale must be strictly positive finite float32 (got {val!r}, bits=0x{bits:08X})")
+    return f32_val
+
+
+def _make_pt_format(
+    rows: int,
+    cols: int,
+    rate_q3: int,
+    pt_kind: int,
+    scale_kind: int,
+    block_rows: int,
+    block_cols: int,
+    fine_delta: float = 0.0,
+) -> FtqFormat:
+    return FtqFormat(
+        struct_size=FTQ1_WIRE_FORMAT_SIZE,
+        abi_version=FTQ_ABI_VERSION,
+        rows=int(rows),
+        cols=int(cols),
+        flags=FTQ_FLAG_PASSTHROUGH,
+        rate_q3=int(rate_q3),
+        lut_kind=int(pt_kind),
+        scale_kind=int(scale_kind),
+        fine_delta=float(fine_delta),
+        lut_id=int(block_rows),
+        lut_version=int(block_cols),
+    )
+
+
+def _resolve_fp4_cols(packed_cols: int, cols: Optional[int]) -> int:
+    if packed_cols <= 0:
+        raise ValueError("weight_packed must have positive column count")
+    expected_cols = packed_cols * 2
+    if cols is None:
+        return expected_cols
+    if isinstance(cols, (bool, np.bool_)):
+        raise ValueError("cols must be a positive even integer")
+    try:
+        c = operator.index(cols)
+    except TypeError as exc:
+        raise ValueError("cols must be a positive even integer") from exc
+    if c <= 0 or (c & 1) != 0 or c != expected_cols:
+        raise ValueError(f"cols must equal packed_cols * 2 ({expected_cols}), got {c}")
+    return c
+
+
+def wrap_mxfp4(
+    weight_packed: np.ndarray,
+    scales_e8m0: np.ndarray,
+    *,
+    cols: Optional[int] = None,
+) -> Tensor:
+    """Wrap native packed E2M1 MXFP4 weights and E8M0 block-(1, 32) scales with zero copy."""
+    w = _require_pt_array("weight_packed", weight_packed, (np.dtype(np.uint8), np.dtype(np.int8)))
+    if w.ndim != 2 or w.shape[0] <= 0 or w.shape[1] <= 0:
+        raise ValueError(f"weight_packed must be 2D with positive dimensions, got {w.shape}")
+    rows, packed_cols = int(w.shape[0]), int(w.shape[1])
+    logical_cols = _resolve_fp4_cols(packed_cols, cols)
+    exp_sc_shape = (rows, (logical_cols + 31) // 32)
+    sc = _require_pt_array("scales_e8m0", scales_e8m0, (np.dtype(np.uint8),))
+    if sc.shape != exp_sc_shape:
+        raise ValueError(f"scales_e8m0 must have shape {exp_sc_shape}, got {sc.shape}")
+    payload_u8 = w.view(np.uint8) if w.dtype != np.dtype(np.uint8) else w
+    fmt = _make_pt_format(rows, logical_cols, 32, FTQ_PT_E2M1_MXFP4, FTQ_SCALE_E8M0, 1, 32, 0.0)
+    return Tensor(fmt=fmt, payload=payload_u8, scales=sc, lut=None)
+
+
+def wrap_nvfp4(
+    weight_packed: np.ndarray,
+    scales_e4m3: np.ndarray,
+    global_scale: Union[float, np.floating, np.ndarray],
+    *,
+    scale_mode: Literal["mul", "div"],
+    cols: Optional[int] = None,
+) -> Tensor:
+    """Wrap native packed E2M1 NVFP4 weights, FP8 E4M3 block-(1, 16) scales, and global_scale.
+
+    `scale_mode` is required and must be either `"mul"` (global multiplier) or `"div"` (global divisor).
+    """
+    if scale_mode == "mul":
+        pt_kind = FTQ_PT_E2M1_NVFP4_MUL
+    elif scale_mode == "div":
+        pt_kind = FTQ_PT_E2M1_NVFP4_DIV
+    else:
+        raise ValueError(f"scale_mode must be 'mul' or 'div', got {scale_mode!r}")
+    w = _require_pt_array("weight_packed", weight_packed, (np.dtype(np.uint8), np.dtype(np.int8)))
+    if w.ndim != 2 or w.shape[0] <= 0 or w.shape[1] <= 0:
+        raise ValueError(f"weight_packed must be 2D with positive dimensions, got {w.shape}")
+    rows, packed_cols = int(w.shape[0]), int(w.shape[1])
+    logical_cols = _resolve_fp4_cols(packed_cols, cols)
+    exp_sc_shape = (rows, (logical_cols + 15) // 16)
+    sc = _require_pt_array("scales_e4m3", scales_e4m3, (np.dtype(np.uint8),))
+    if sc.shape != exp_sc_shape:
+        raise ValueError(f"scales_e4m3 must have shape {exp_sc_shape}, got {sc.shape}")
+    gs_f32 = _validate_pt_global_scale(global_scale)
+    payload_u8 = w.view(np.uint8) if w.dtype != np.dtype(np.uint8) else w
+    fmt = _make_pt_format(rows, logical_cols, 32, pt_kind, FTQ_SCALE_FP8_E4M3, 1, 16, gs_f32)
+    return Tensor(fmt=fmt, payload=payload_u8, scales=sc, lut=None)
+
+
+_FP8_E8M0_ALLOWED_BLOCKS = frozenset({(1, 32), (32, 32), (128, 128)})
+_FP8_FLOAT_ALLOWED_BLOCKS = frozenset({(128, 128), (32, 32), (1, 128), (1, 0), (0, 0)})
+
+
+def wrap_fp8(
+    weight_e4m3: np.ndarray,
+    scales: np.ndarray,
+    *,
+    block_size: Tuple[int, int] = (128, 128),
+    scale_kind: Union[str, int] = "auto",
+) -> Tensor:
+    """Wrap native float8_e4m3fn weights and FP32/FP16/E8M0 block scales with zero copy."""
+    w = _require_pt_array("weight_e4m3", weight_e4m3, (np.dtype(np.uint8),))
+    if w.ndim != 2 or w.shape[0] <= 0 or w.shape[1] <= 0:
+        raise ValueError(f"weight_e4m3 must be 2D uint8 with positive dimensions, got {w.shape}")
+    rows, cols = int(w.shape[0]), int(w.shape[1])
+
+    if not isinstance(block_size, Sequence) or len(block_size) != 2:
+        raise ValueError(f"block_size must be a 2-tuple (block_rows, block_cols), got {block_size!r}")
+    br_raw, bc_raw = block_size
+    if isinstance(br_raw, (bool, np.bool_)) or isinstance(bc_raw, (bool, np.bool_)):
+        raise ValueError("block_size entries must be non-negative integers")
+    br = operator.index(br_raw)
+    bc = operator.index(bc_raw)
+    if br < 0 or bc < 0 or br > 0xFFFF or bc > 0xFFFF:
+        raise ValueError(f"block_size entries out of uint16 range: ({br}, {bc})")
+
+    if not isinstance(scales, np.ndarray) or scales.dtype.hasobject or not scales.flags.c_contiguous:
+        raise ValueError("scales must be a C-contiguous non-object numpy.ndarray")
+
+    if scale_kind == "auto":
+        if scales.dtype == np.dtype(np.float32):
+            resolved_sk = FTQ_SCALE_FP32
+        elif scales.dtype == np.dtype(np.float16):
+            resolved_sk = FTQ_SCALE_FP16
+        elif scales.dtype == np.dtype(np.uint8):
+            resolved_sk = FTQ_SCALE_E8M0
+        else:
+            raise ValueError(
+                f"cannot infer FP8 scale_kind from dtype {scales.dtype}; expected float32, float16, or uint8"
+            )
+    elif isinstance(scale_kind, str):
+        sk_key = scale_kind.lower()
+        if sk_key in ("fp32", "f32"):
+            resolved_sk = FTQ_SCALE_FP32
+        elif sk_key in ("fp16", "f16"):
+            resolved_sk = FTQ_SCALE_FP16
+        elif sk_key in ("e8m0", "u8", "f8_e8m0"):
+            resolved_sk = FTQ_SCALE_E8M0
+        else:
+            raise ValueError(f"unsupported FP8 scale_kind={scale_kind!r}")
+    elif isinstance(scale_kind, (int, np.integer)) and not isinstance(scale_kind, (bool, np.bool_)):
+        resolved_sk = int(scale_kind)
+    else:
+        raise ValueError(f"unsupported FP8 scale_kind={scale_kind!r}")
+
+    if resolved_sk == FTQ_SCALE_E8M0:
+        expected_dtype = np.dtype(np.uint8)
+        allowed_blocks = _FP8_E8M0_ALLOWED_BLOCKS
+    elif resolved_sk == FTQ_SCALE_FP32:
+        expected_dtype = np.dtype(np.float32)
+        allowed_blocks = _FP8_FLOAT_ALLOWED_BLOCKS
+    elif resolved_sk == FTQ_SCALE_FP16:
+        expected_dtype = np.dtype(np.float16)
+        allowed_blocks = _FP8_FLOAT_ALLOWED_BLOCKS
+    else:
+        raise ValueError(f"unsupported FP8 scale_kind={resolved_sk}")
+
+    if (br, bc) not in allowed_blocks:
+        raise ValueError(f"block_size={(br, bc)} is not allowed for FP8 scale_kind={resolved_sk}")
+    if scales.dtype != expected_dtype:
+        raise ValueError(f"scales must have dtype {expected_dtype} for scale_kind={resolved_sk}, got {scales.dtype}")
+
+    eff_br = rows if br == 0 else br
+    eff_bc = cols if bc == 0 else bc
+    exp_sc_shape = ((rows + eff_br - 1) // eff_br, (cols + eff_bc - 1) // eff_bc)
+    if scales.shape == exp_sc_shape:
+        sc_arr = scales
+    elif br == 0 and bc == 0 and scales.shape in ((), (1,)):
+        sc_arr = scales.reshape((1, 1))
+    elif br == 1 and bc == 0 and scales.shape == (rows,):
+        sc_arr = scales.reshape((rows, 1))
+    else:
+        raise ValueError(f"scales must have shape {exp_sc_shape}, got {scales.shape}")
+
+    fmt = _make_pt_format(rows, cols, 64, FTQ_PT_E4M3_FP8, resolved_sk, br, bc, 0.0)
+    return Tensor(fmt=fmt, payload=w, scales=sc_arr, lut=None)
+
+
+def wrap_mxfp8(
+    weight_e4m3: np.ndarray,
+    scales_e8m0: np.ndarray,
+) -> Tensor:
+    """Wrap native float8_e4m3fn MXFP8 weights and E8M0 block-(1, 32) scales with zero copy."""
+    return wrap_fp8(weight_e4m3, scales_e8m0, block_size=(1, 32), scale_kind=FTQ_SCALE_E8M0)
+
+
 from .io import (  # noqa: E402
     FTQ_SAFETENSORS_SCHEMA_VERSION,
     FtqBlobWriter,
     FtqReader,
+    RawSafetensorsReader,
     SafetensorsWriter,
     open_reader,
+    open_safetensors_raw,
 )
 
 __version__ = "0.1.0"
@@ -2522,8 +2827,12 @@ __all__ = [
     "FTQ_WEIGHT_CAP_W8A8_ELIGIBLE",
     "FTQ_WEIGHT_CAP_FP16_SAFE",
     "FTQ_WEIGHT_CAP_ROW_TILE",
+    "FTQ_WEIGHT_CAP_PASSTHROUGH",
+    "FTQ_WEIGHT_CAP_PT_EXACT_I8",
+    "FTQ_WEIGHT_CAP_PT_APPROX_W8A8",
     "FTQ_MOE_TABLE_STATIC",
     "FTQ_MOE_TABLE_DYNAMIC",
+    "FTQ_MOE_TABLE_OPT_PT_W8A8",
     "FTQ_MOE_CAP_W8A8_ELIGIBLE",
     "FTQ_MOE_CAP_PACKED_GLU_PREFILL",
     "FTQ_MOE_CAP_SHARED_ROT_IN",
@@ -2573,6 +2882,10 @@ __all__ = [
     "FTQ_PATH_WEIGHTED_REDUCE",
     "FTQ_PATH_GROUPED_CSR",
     "FTQ_PATH_ROW_TILE",
+    "FTQ_PATH_PASSTHROUGH_F32",
+    "FTQ_PATH_PASSTHROUGH_FP16_MMA",
+    "FTQ_PATH_PASSTHROUGH_W8A8_MMA",
+    "FTQ_PATH_PASSTHROUGH_NATIVE",
     "FTQ_LUT_INT8_1024",
     "FTQ_LUT_INT8_512",
     "FTQ_LUT_FP16_1024",
@@ -2587,12 +2900,20 @@ __all__ = [
     "FTQ_LUT_VER_V1",
     "FTQ_SCALE_FP16",
     "FTQ_SCALE_FP32",
+    "FTQ_SCALE_E8M0",
+    "FTQ_SCALE_FP8_E4M3",
     "FTQ_FLAG_ROT_IN_128",
     "FTQ_FLAG_ROT_OUT_128",
     "FTQ_FLAG_ROT_BOTH_128",
     "FTQ_FLAG_CUSTOM_LUT",
     "FTQ_FLAG_VAR_RATE",
     "FTQ_FLAG_ROW_TILE",
+    "FTQ_FLAG_PASSTHROUGH",
+    "FTQ_HAS_PASSTHROUGH",
+    "FTQ_PT_E2M1_MXFP4",
+    "FTQ_PT_E2M1_NVFP4_MUL",
+    "FTQ_PT_E2M1_NVFP4_DIV",
+    "FTQ_PT_E4M3_FP8",
     "FTQ_QUALITY_FAST",
     "FTQ_QUALITY_BALANCED",
     "FTQ_QUALITY_EXACT",
@@ -2657,7 +2978,13 @@ __all__ = [
     "FtqBlobWriter",
     "SafetensorsWriter",
     "FtqReader",
+    "RawSafetensorsReader",
     "open_reader",
+    "open_safetensors_raw",
+    "wrap_mxfp4",
+    "wrap_nvfp4",
+    "wrap_fp8",
+    "wrap_mxfp8",
     "version",
     "cpu_features",
     "rate_info",

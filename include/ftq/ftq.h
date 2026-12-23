@@ -303,9 +303,12 @@ static inline void ftq_weight_bind_desc_init(ftq_weight_bind_desc *d) {
     d->struct_size = (uint32_t)sizeof(ftq_weight_bind_desc);
 }
 
-#define FTQ_WEIGHT_CAP_W8A8_ELIGIBLE (1u << 0)
-#define FTQ_WEIGHT_CAP_FP16_SAFE     (1u << 1)
-#define FTQ_WEIGHT_CAP_ROW_TILE      (1u << 2)
+#define FTQ_WEIGHT_CAP_W8A8_ELIGIBLE   (1u << 0)
+#define FTQ_WEIGHT_CAP_FP16_SAFE       (1u << 1)
+#define FTQ_WEIGHT_CAP_ROW_TILE        (1u << 2)
+#define FTQ_WEIGHT_CAP_PASSTHROUGH     (1u << 3)
+#define FTQ_WEIGHT_CAP_PT_EXACT_I8     (1u << 4) /* MXFP4 lossless 3-bit right-shift INT8 grid eligible */
+#define FTQ_WEIGHT_CAP_PT_APPROX_W8A8  (1u << 5) /* NVFP4 u8-multiplier approximate INT8 sidecar ready */
 
 typedef struct ftq_weight_info {
     uint32_t   struct_size;
@@ -349,6 +352,9 @@ static inline ftq_status ftq_weight_bind_blob(ftq_ctx *ctx, ftq_buf blob, const 
 #define FTQ_MOE_TABLE_STATIC   0u
 #define FTQ_MOE_TABLE_DYNAMIC  1u
 
+/* Additive MoE table creation flag (flags == 0 preserves existing behavior; unknown bits -> UNSUPPORTED) */
+#define FTQ_MOE_TABLE_OPT_PT_W8A8 (1u << 0) /* Opt-in: preallocate W8A8 sidecar pools for dynamic PT parts (quarantine non-conforming slots) */
+
 #define FTQ_MOE_CAP_W8A8_ELIGIBLE       (1u << 0)
 #define FTQ_MOE_CAP_PACKED_GLU_PREFILL  (1u << 1)
 #define FTQ_MOE_CAP_SHARED_ROT_IN       (1u << 2)
@@ -379,7 +385,7 @@ typedef struct ftq_moe_table_desc {
     uint32_t                 n_slots;        /* Exact slot count (STATIC) or max_slots (DYNAMIC) */
     uint32_t                 n_parts;        /* 1..FTQ_MAX_BUNDLE_PARTS (e.g. 1 or 3) */
     uint32_t                 n_chunks;       /* DYNAMIC: >= 1 backing chunks; STATIC: 0 */
-    uint32_t                 flags;          /* Reserved (0) */
+    uint32_t                 flags;          /* FTQ_MOE_TABLE_OPT_* (0 = default) */
     const ftq_moe_part_desc *parts;          /* Array [n_parts] */
     const uint8_t           *host_headers64; /* STATIC: n_parts * n_slots * 64B (part-major) or NULL on CPU/shared */
     const ftq_buf           *chunks;         /* DYNAMIC: [n_chunks] backing arena buffers */
@@ -802,13 +808,17 @@ static inline void ftq_quantize_act_op_init(ftq_quantize_act_op *op) {
 }
 
 /* Cold Unified Operation Check (shares internal resolve_op() predicate with dispatch!) */
-#define FTQ_PATH_F32             1u
-#define FTQ_PATH_FP16_MMA        2u
-#define FTQ_PATH_W8A8_MMA        3u
-#define FTQ_PATH_PACKED_GLU      4u
-#define FTQ_PATH_WEIGHTED_REDUCE 5u
-#define FTQ_PATH_GROUPED_CSR     6u
-#define FTQ_PATH_ROW_TILE        7u
+#define FTQ_PATH_F32                  1u
+#define FTQ_PATH_FP16_MMA             2u
+#define FTQ_PATH_W8A8_MMA             3u
+#define FTQ_PATH_PACKED_GLU           4u
+#define FTQ_PATH_WEIGHTED_REDUCE      5u
+#define FTQ_PATH_GROUPED_CSR          6u
+#define FTQ_PATH_ROW_TILE             7u
+#define FTQ_PATH_PASSTHROUGH_F32      8u
+#define FTQ_PATH_PASSTHROUGH_FP16_MMA 9u
+#define FTQ_PATH_PASSTHROUGH_W8A8_MMA 10u
+#define FTQ_PATH_PASSTHROUGH_NATIVE   11u /* Reserved for Phase 2 native FP4/FP8 MMA */
 
 typedef struct ftq_op_check_arg {
     uint32_t           struct_size;

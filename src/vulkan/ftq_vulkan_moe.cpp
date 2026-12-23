@@ -590,8 +590,12 @@ ftq_status build_static_moe_part(
         ftq_blob_layout lay{};
         const uint8_t *hdr = host_headers64 + size_t(e) * 64u;
         FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(hdr, max_b, &lay));
+        if ((lay.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
         if ((lay.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
         if ((rel_off & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+        if (expected_cls && (expected_cls->flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
+            return FTQ_ERROR_UNSUPPORTED;
+        }
         if (expected_cls && (expected_cls->rows != 0u || expected_cls->cols != 0u)) {
             ftq_moe_class_desc slot_cls{};
             FTQ_VK_RETURN_IF_ERR(ftq_moe_class_desc_from_header(hdr, &slot_cls));
@@ -869,7 +873,8 @@ ftq_status vulkan_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc
                 cleanup_parts();
                 return FTQ_ERROR_ABI_MISMATCH;
             }
-            if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u) {
+            if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u ||
+                (pd.cls.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
                 cleanup_parts();
                 return FTQ_ERROR_UNSUPPORTED;
             }

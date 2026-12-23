@@ -459,6 +459,9 @@ impl OwnedTensor {
         // blob_read validated all section extents. Copy the exact byte count,
         // including when a scale section ends within its last storage word.
         let words = |src: *const u8, len: u64| {
+            if src.is_null() || len == 0 {
+                return Vec::new();
+            }
             let mut dst = vec![0u32; (len as usize).div_ceil(4)];
             unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr().cast(), len as usize) };
             dst
@@ -492,16 +495,20 @@ impl OwnedTensor {
             payload_bytes: self.payload_bytes,
             scales: self.scales.as_ptr() as *const c_void,
             scales_bytes: self.scales_bytes,
-            lut: self.lut.as_ref().map_or_else(
-                || unsafe {
-                    sys::ftq_builtin_lut_resolve(
-                        self.fmt.lut_kind,
-                        self.fmt.lut_id,
-                        self.fmt.lut_version,
-                    )
-                },
-                |v| v.as_ptr() as *const c_void,
-            ),
+            lut: if sys::ftq_format_is_passthrough(&self.fmt) {
+                ptr::null()
+            } else {
+                self.lut.as_ref().map_or_else(
+                    || unsafe {
+                        sys::ftq_builtin_lut_resolve(
+                            self.fmt.lut_kind,
+                            self.fmt.lut_id,
+                            self.fmt.lut_version,
+                        )
+                    },
+                    |v| v.as_ptr() as *const c_void,
+                )
+            },
             signs_in: if self.signs_in.is_empty() {
                 ptr::null()
             } else {
@@ -786,10 +793,15 @@ impl<'a> TensorView<'a> {
         let mut scales = vec![0.0f32; rows];
         let ctx = Context::create_cpu(0)?;
         let w = ctx.bind_view(self, 0)?;
+        let effective_flags = if sys::ftq_format_is_passthrough(&self.raw.fmt) {
+            decode_flags
+        } else {
+            decode_flags | sys::FTQ_DECODE_KEEP_ROTATED
+        };
         let op = sys::ftq_decode_op {
             dst_dtype: sys::FTQ_DTYPE_I8,
             domain: sys::FTQ_DOMAIN_STORED,
-            flags: decode_flags | sys::FTQ_DECODE_KEEP_ROTATED,
+            flags: effective_flags,
             dst: sys::ftq_buf_ptr(q8.as_mut_ptr().cast(), elems as u64),
             dst_scales: sys::ftq_buf_ptr(scales.as_mut_ptr().cast(), (rows * 4) as u64),
             dst_row_stride_bytes: cols as u64,
@@ -1156,5 +1168,260 @@ mod tests {
         let rows = ctx.get_rows_f32(&weight, &[5, 0, 31], true).unwrap();
         assert_eq!(rows.len(), 3 * 128);
         assert!((rows[..128].iter().zip(&wd[5 * 128..6 * 128]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)) < 1e-4);
+    }
+
+    #[test]
+    fn passthrough_roundtrip_null_lut() {
+        let g_bits: u32 = 0x3FC8_F5C3; // 1.5700000524520874
+        let g_f32 = f32::from_bits(g_bits);
+        let g_2_m129 = f32::from_bits(0x0010_0000); // 2^-129 (subnormal: 2^20 * 2^-149)
+        assert_eq!(g_2_m129.to_bits(), 0x0010_0000);
+        assert_eq!(g_2_m129 as f64, 2.0f64.powi(-129));
+
+        struct Case {
+            name: &'static str,
+            fmt: sys::ftq_format,
+            payload: Vec<u8>,
+            scales: Vec<u8>,
+            expected_scale_bytes: u64,
+            expect_i8_ok: bool,
+            expected_w0: f32,
+        }
+
+        let mut fmt_mxfp4 = sys::ftq_format::default();
+        sys::ftq_format_init_mxfp4(&mut fmt_mxfp4, 4, 34); // cols not multiple of 32
+        // Row 0 col 0: nibble 0x7 = +6.0, col 1: nibble 0x2 = +1.0; scale E8M0=127 -> 1.0
+        let mut p_mxfp4 = vec![0u8; 4 * 17];
+        p_mxfp4[0] = 0x27;
+        let s_mxfp4 = vec![127u8; 4 * 2];
+
+        let mut fmt_nvfp4_mul = sys::ftq_format::default();
+        sys::ftq_format_init_nvfp4_mul(&mut fmt_nvfp4_mul, 4, 32, g_f32);
+        let mut p_nvfp4 = vec![0u8; 4 * 16];
+        p_nvfp4[0] = 0x03; // lo=0x3 (+1.5), hi=0x0 (+0.0)
+        // E4M3FN 0x38 = 1.0
+        let s_nvfp4 = vec![0x38u8; 4 * 2];
+
+        let mut fmt_nvfp4_div = sys::ftq_format::default();
+        sys::ftq_format_init_nvfp4_div(&mut fmt_nvfp4_div, 4, 32, g_f32);
+
+        let mut fmt_nvfp4_div_tiny = sys::ftq_format::default();
+        sys::ftq_format_init_nvfp4_div(&mut fmt_nvfp4_div_tiny, 2, 16, g_2_m129);
+        let mut p_nvfp4_tiny = vec![0u8; 2 * 8];
+        p_nvfp4_tiny[0] = 0x02; // lo=0x2 (+1.0)
+        let s_nvfp4_tiny = vec![0x38u8; 2];
+
+        let mut fmt_mxfp8 = sys::ftq_format::default();
+        sys::ftq_format_init_mxfp8(&mut fmt_mxfp8, 4, 33);
+        let mut p_mxfp8 = vec![0u8; 4 * 33];
+        p_mxfp8[0] = 0x38; // 1.0
+        let s_mxfp8 = vec![128u8; 4 * 2]; // 2.0
+
+        let mut fmt_fp8_f32 = sys::ftq_format::default();
+        sys::ftq_format_init_fp8(&mut fmt_fp8_f32, 4, 32, sys::FTQ_SCALE_FP32, 128, 128);
+        let mut p_fp8 = vec![0u8; 4 * 32];
+        p_fp8[0] = 0x40; // 2.0
+        let s_fp8_f32 = 1.5f32.to_le_bytes().to_vec();
+
+        let mut fmt_fp8_f16 = sys::ftq_format::default();
+        sys::ftq_format_init_fp8(&mut fmt_fp8_f16, 4, 130, sys::FTQ_SCALE_FP16, 1, 128);
+        let mut p_fp8_130 = vec![0u8; 4 * 130];
+        p_fp8_130[0] = 0x38; // 1.0
+        let s_fp8_f16: Vec<u8> = [0x4000u16; 4 * 2] // 2.0f16
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let cases = [
+            Case {
+                name: "mxfp4",
+                fmt: fmt_mxfp4,
+                payload: p_mxfp4,
+                scales: s_mxfp4,
+                expected_scale_bytes: 8,
+                expect_i8_ok: true,
+                expected_w0: 6.0,
+            },
+            Case {
+                name: "nvfp4_mul",
+                fmt: fmt_nvfp4_mul,
+                payload: p_nvfp4.clone(),
+                scales: s_nvfp4.clone(),
+                expected_scale_bytes: 8,
+                expect_i8_ok: true,
+                expected_w0: (1.5f32 * 1.0f32) * g_f32,
+            },
+            Case {
+                name: "nvfp4_div",
+                fmt: fmt_nvfp4_div,
+                payload: p_nvfp4,
+                scales: s_nvfp4,
+                expected_scale_bytes: 8,
+                expect_i8_ok: true,
+                expected_w0: (1.5f32 * 1.0f32) / g_f32,
+            },
+            Case {
+                name: "nvfp4_div_tiny",
+                fmt: fmt_nvfp4_div_tiny,
+                payload: p_nvfp4_tiny,
+                scales: s_nvfp4_tiny,
+                expected_scale_bytes: 2,
+                expect_i8_ok: false, // 1.0 / 2^-129 overflows to +Inf in Layer-2
+                expected_w0: f32::INFINITY,
+            },
+            Case {
+                name: "mxfp8",
+                fmt: fmt_mxfp8,
+                payload: p_mxfp8,
+                scales: s_mxfp8,
+                expected_scale_bytes: 8,
+                expect_i8_ok: true,
+                expected_w0: 2.0,
+            },
+            Case {
+                name: "fp8_f32_128x128",
+                fmt: fmt_fp8_f32,
+                payload: p_fp8,
+                scales: s_fp8_f32,
+                expected_scale_bytes: 4,
+                expect_i8_ok: true,
+                expected_w0: 3.0,
+            },
+            Case {
+                name: "fp8_f16_1x128",
+                fmt: fmt_fp8_f16,
+                payload: p_fp8_130,
+                scales: s_fp8_f16,
+                expected_scale_bytes: 16,
+                expect_i8_ok: true,
+                expected_w0: 2.0,
+            },
+        ];
+
+        let ctx = Context::create_cpu(1).unwrap();
+        for c in &cases {
+            // Verify ftq_pt_class_validate and exact ftq_encode_sizes sizing.
+            let cls_st = unsafe {
+                sys::ftq_pt_class_validate(
+                    c.fmt.rows,
+                    c.fmt.cols,
+                    c.fmt.flags,
+                    c.fmt.rate_q3,
+                    sys::ftq_format_pt_kind(&c.fmt),
+                    c.fmt.scale_kind,
+                    sys::ftq_format_pt_block_rows(&c.fmt),
+                    sys::ftq_format_pt_block_cols(&c.fmt),
+                )
+            };
+            assert_eq!(cls_st, sys::FTQ_OK, "{}", c.name);
+
+            let mut sz = sys::ftq_buffer_sizes::default();
+            check(unsafe { sys::ftq_encode_sizes(&c.fmt, ptr::null(), &mut sz) }).unwrap();
+            assert_eq!(sz.padded_rows, c.fmt.rows, "{}", c.name);
+            assert_eq!(sz.padded_cols, c.fmt.cols, "{}", c.name);
+            assert_eq!(sz.payload_bytes, c.payload.len() as u64, "{}", c.name);
+            assert_eq!(sz.scales_bytes, c.expected_scale_bytes, "{}", c.name);
+            assert_eq!(sz.lut_bytes, 0, "{}", c.name);
+            assert_eq!(sz.signs_in_bytes, 0, "{}", c.name);
+            assert_eq!(sz.signs_out_bytes, 0, "{}", c.name);
+            assert_eq!(sz.row_meta_entries, 0, "{}", c.name);
+
+            let mut cls = sys::ftq_moe_class_desc::default();
+            sys::ftq_moe_class_desc_init_passthrough(
+                &mut cls,
+                c.fmt.rows,
+                c.fmt.cols,
+                sys::ftq_format_pt_kind(&c.fmt),
+                c.fmt.scale_kind,
+                sys::ftq_format_pt_block_rows(&c.fmt),
+                sys::ftq_format_pt_block_cols(&c.fmt),
+            );
+            assert_eq!(cls.flags, sys::FTQ_FLAG_PASSTHROUGH, "{}", c.name);
+            assert_eq!(cls.reserved, [0, 0], "{}", c.name);
+
+            // Build ftq_tensor with lut == NULL via ftq_tensor_from_sections.
+            // Keep scales aligned to 4 bytes for FP32/FP16 cases.
+            let mut scales_aligned = vec![0u32; c.scales.len().div_ceil(4)];
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    c.scales.as_ptr(),
+                    scales_aligned.as_mut_ptr().cast::<u8>(),
+                    c.scales.len(),
+                );
+            }
+            let spans = sys::ftq_section_spans {
+                payload: c.payload.as_ptr().cast(),
+                payload_bytes: c.payload.len() as u64,
+                scales: scales_aligned.as_ptr().cast(),
+                scales_bytes: c.scales.len() as u64,
+                lut: ptr::null(),
+                lut_bytes: 0,
+                signs_in: ptr::null(),
+                signs_in_bytes: 0,
+                signs_out: ptr::null(),
+                signs_out_bytes: 0,
+                row_meta: ptr::null(),
+                row_meta_bytes: 0,
+            };
+            let mut raw = MaybeUninit::<sys::ftq_tensor>::uninit();
+            check(unsafe { sys::ftq_tensor_from_sections(&c.fmt, &spans, raw.as_mut_ptr()) })
+                .unwrap();
+            let view = TensorView {
+                raw: unsafe { raw.assume_init() },
+                _marker: PhantomData,
+            };
+            assert!(view.raw.lut.is_null(), "{}", c.name);
+
+            // Round-trip through blob -> TensorView -> OwnedTensor -> TensorView.
+            let blob = view.to_blob().unwrap();
+            let blob_bytes = unsafe {
+                core::slice::from_raw_parts(blob.as_ptr().cast::<u8>(), blob.len() * 8)
+            };
+            let bv = TensorView::from_blob_u64(&blob).unwrap();
+            assert!(bv.raw.lut.is_null(), "{}", c.name);
+            assert_eq!(bv.raw.fmt.fine_delta.to_bits(), c.fmt.fine_delta.to_bits(), "{}", c.name);
+
+            let owned = OwnedTensor::from_blob_bytes(blob_bytes).unwrap();
+            assert!(owned.lut.is_none(), "{}", c.name);
+            let ov = owned.as_view();
+            assert!(ov.raw.lut.is_null(), "{}", c.name);
+            assert_eq!(owned.to_blob().unwrap(), blob, "{}", c.name);
+
+            // Bind and verify capabilities & decode/get_rows/gemv.
+            let w = ctx.bind_view(&ov, 7).unwrap();
+            let wi = w.info().unwrap();
+            assert_ne!(wi.caps & sys::FTQ_WEIGHT_CAP_PASSTHROUGH, 0, "{}", c.name);
+            if c.name == "nvfp4_div_tiny" {
+                assert_eq!(wi.caps & sys::FTQ_WEIGHT_CAP_FP16_SAFE, 0, "{}", c.name);
+            } else {
+                assert_ne!(wi.caps & sys::FTQ_WEIGHT_CAP_FP16_SAFE, 0, "{}", c.name);
+            }
+
+            let wd = ov.decode_f32(sys::FTQ_DECODE_DEFAULT).unwrap();
+            assert_eq!(wd.len(), (c.fmt.rows * c.fmt.cols) as usize, "{}", c.name);
+            assert_eq!(wd[0].to_bits(), c.expected_w0.to_bits(), "{}", c.name);
+
+            let wd16 = ov.decode_f16(sys::FTQ_DECODE_DEFAULT).unwrap();
+            assert_eq!(wd16.len(), wd.len(), "{}", c.name);
+
+            let i8_res = ov.dequant_i8(sys::FTQ_DECODE_DEFAULT);
+            if c.expect_i8_ok {
+                let (q8, sc8) = i8_res.unwrap();
+                assert_eq!(q8.len(), wd.len(), "{}", c.name);
+                assert_eq!(sc8.len(), c.fmt.rows as usize, "{}", c.name);
+            } else {
+                assert_eq!(i8_res.err().map(|e| e.code), Some(sys::FTQ_ERROR_UNSUPPORTED), "{}", c.name);
+            }
+
+            if c.expected_w0.is_finite() {
+                let x = vec![1.0f32; c.fmt.cols as usize];
+                let y = ov.gemv_f32(&x).unwrap();
+                assert_eq!(y.len(), c.fmt.rows as usize, "{}", c.name);
+                assert!(y.iter().all(|v| v.is_finite()), "{}", c.name);
+                let row0 = ov.get_rows_f32(&[0], true).unwrap();
+                assert_eq!(row0.len(), c.fmt.cols as usize, "{}", c.name);
+                assert_eq!(row0[0].to_bits(), c.expected_w0.to_bits(), "{}", c.name);
+            }
+        }
     }
 }

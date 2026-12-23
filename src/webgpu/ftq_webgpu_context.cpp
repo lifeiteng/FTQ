@@ -652,6 +652,7 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
     }
 
     const ftq_tensor *host_tensor = desc->host_tensor;
+    if ((host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
     ftq_status st = ftq_tensor_validate(host_tensor);
     if (st != FTQ_OK) return st;
 
@@ -990,7 +991,7 @@ const ftq_backend_vtable g_webgpu_vtable = {
     FTQ_INTERNAL_VTABLE_ABI,
     FTQ_BUILD_ID_U64,
     FTQ_BACKEND_WEBGPU,
-    0u,
+    0u, /* supports_passthrough */
     webgpu_ctx_destroy,
     webgpu_ctx_get_info_cb,
     webgpu_ctx_warmup_cb,

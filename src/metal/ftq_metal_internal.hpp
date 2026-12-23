@@ -24,9 +24,11 @@
 #include "ftq/ftq_metal.h"
 #include "../internal/ftq_backend_vtable.h"
 #include "ftq_internal.hpp"
+#include "ftq_metal_pt_helpers.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -106,6 +108,74 @@ struct MetalMoeSlot {
     uint32_t pad1;
 };
 static_assert(sizeof(MetalMoeSlot) == 96);
+
+/* Dedicated 80-byte pass-through MoE slot descriptor (mirrored in kShaderCommon & ftq_metal_epilogue.mm). */
+struct MetalMoePtSlot {
+    uint64_t payload_off_bytes;             // offset  0
+    uint64_t scales_off_bytes;              // offset  8
+    uint64_t sidecar_off_bytes;             // offset 16
+    uint64_t sidecar_row_scales_off_elems;  // offset 24
+    float    global_scale;                  // offset 32
+    uint32_t rows;                          // offset 36
+    uint32_t cols;                          // offset 40
+    uint32_t scale_rows;                    // offset 44
+    uint32_t scale_cols;                    // offset 48
+    uint32_t pt_kind;                       // offset 52
+    uint32_t scale_kind;                    // offset 56
+    uint32_t block_rows;                    // offset 60
+    uint32_t block_cols;                    // offset 64
+    uint32_t valid;                         // offset 68
+    uint32_t w8a8_eligible;                 // offset 72
+    uint32_t pad0;                          // offset 76 -> sizeof == 80, alignof == 8
+};
+static_assert(sizeof(MetalMoePtSlot) == 80, "MetalMoePtSlot size must be 80 bytes");
+static_assert(alignof(MetalMoePtSlot) == 8, "MetalMoePtSlot align must be 8 bytes");
+static_assert(offsetof(MetalMoePtSlot, payload_off_bytes) == 0);
+static_assert(offsetof(MetalMoePtSlot, scales_off_bytes) == 8);
+static_assert(offsetof(MetalMoePtSlot, sidecar_off_bytes) == 16);
+static_assert(offsetof(MetalMoePtSlot, sidecar_row_scales_off_elems) == 24);
+static_assert(offsetof(MetalMoePtSlot, global_scale) == 32);
+static_assert(offsetof(MetalMoePtSlot, valid) == 68);
+static_assert(offsetof(MetalMoePtSlot, w8a8_eligible) == 72);
+static_assert(offsetof(MetalMoePtSlot, pad0) == 76);
+
+struct PtDenseCfg {
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t pad_k;
+    uint32_t batch;
+    uint32_t pt_kind;
+    uint32_t scale_kind;
+    uint32_t eff_br;
+    uint32_t eff_bc;
+    uint32_t scale_rows;
+    uint32_t scale_cols;
+    float    global_scale;
+    uint32_t aux; /* dst_stride_elems or n_rows_gather or steps_per_flush */
+};
+static_assert(sizeof(PtDenseCfg) == 48u);
+
+struct PtMeta {
+    bool     is_pt = false;
+    uint8_t  pt_kind = 0u;
+    uint8_t  scale_kind = 0u;
+    uint16_t block_rows = 0u;
+    uint16_t block_cols = 0u;
+    uint32_t eff_br = 0u;
+    uint32_t eff_bc = 0u;
+    uint32_t scale_rows = 0u;
+    uint32_t scale_cols = 0u;
+    float    global_scale = 0.0f;
+    bool     pt_fp16_safe = false;
+    bool     pt_decode_i8_safe = false;
+    bool     pt_exact_i8 = false;
+    bool     pt_approx_w8a8 = false;
+    size_t   scales_offset_bytes = 0u;
+    size_t   scales_bytes = 0u;
+    Buffer   raw_scales = nil;
+    Buffer   pt_sidecar_codes = nil;
+    Buffer   pt_sidecar_row_scales = nil;
+};
 
 struct MetalMoeTile {
     uint32_t slot;
@@ -245,7 +315,17 @@ struct ftq_metal_ctx {
                                  moeZeroMissingF32, moeGroupedF16Mma, moeGroupedF16Tensor, moeGroupedW8A8Tensor,
                                  moeFwhtPostSortedF32,
                                  f32StridedPadScaleF16Batch, moePrepSortedF16Norot, moeGemmF32PairsNorot, moeRouteMapTiles,
-                                 decodeRow128F32, decodeRow128F16, getRowsRow128F32, getRowsTile16F32
+                                 decodeRow128F32, decodeRow128F16, getRowsRow128F32, getRowsTile16F32,
+                                 ptDecodeF32, ptDecodeF16, ptDecodeI8, ptGetRowsF32,
+                                 ptGemvF32, ptGemvF16Io, ptGemmF32Batched,
+                                 ptGemmF16TensorK32, ptGemmF16TensorFp8F1, ptGemmF16TensorFp8F4,
+                                 ptGemmF16TensorMxfp4F1, ptGemmF16TensorNvfp4K16,
+                                 ptGemmW8A8Mxfp4Tensor, ptGemmW8A8Nvfp4Tensor,
+                                 ptMoeRouteMapTiles, ptMoeHistPairs, ptMoeScatterPairs, ptMoeZeroMissingF32,
+                                 ptMoePrepSortedF16, ptMoePrepSortedI8,
+                                 ptMoeGemvF32, ptMoeWeightedReduceF32,
+                                 ptMoeGroupedF16TensorK32, ptMoeGroupedF16TensorNvfp4K16,
+                                 ptMoeGroupedW8A8Mxfp4Tensor, ptMoeGroupedW8A8Nvfp4Tensor
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
                                  , checkI8ActualOverflow
 #endif
@@ -283,6 +363,7 @@ struct ftq_metal_tensor {
                                  decode_f16_stored, decode_f16_rot_in,
                                  precompute_i8_row_params, decode_i8_with_params;
     mutable std::shared_ptr<ftq_metal_internal::I8RowParamsCache> i8_params[2]; /* 0: DEFAULT (fmt.rows x fmt.cols), 1: PADDED (pr x pc) */
+    ftq_metal_internal::PtMeta pt;
 };
 
 struct ftq_metal_moe_part {
@@ -291,6 +372,15 @@ struct ftq_metal_moe_part {
     bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out, uniform_rate, all_fp16_mma_safe, all_w8a8_eligible;
     bool single_builtin_lut;
     bool is_dynamic;
+    bool is_pt;
+    bool opt_pt_w8a8;
+    bool pt_all_exact_i8;
+    bool pt_all_approx_w8a8;
+    uint8_t pt_kind;
+    uint8_t pt_scale_kind;
+    uint16_t pt_block_rows;
+    uint16_t pt_block_cols;
+    uint32_t pt_sidecar_bytes_per_slot;
     uint8_t builtin_lut_kind;
     uint16_t builtin_lut_id, builtin_lut_version;
     uint16_t u_nc, u_fb;
@@ -298,7 +388,9 @@ struct ftq_metal_moe_part {
     uint32_t n_row_rates_per_slot;
     ftq_moe_class_desc weight_class;
     size_t shared_signs_in_off, shared_signs_out_off;
-    ftq_metal_internal::Buffer blob_buf, slots_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool, lut_i8_pool;
+    ftq_metal_internal::Buffer blob_buf, slots_buf, slot_valid_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool, lut_i8_pool;
+    ftq_metal_internal::Buffer pt_sidecar_pool, pt_sidecar_row_scales_pool;
+    std::vector<uint8_t> pt_slot_fp16_safe; /* per-slot fp16_safe for dynamic PT parts */
     ftq_metal_internal::Pipeline moe_gemv_uniform, moe_gemv_uniform_norot,
                                  moe_gemv_uniform_norot_r4_s4, moe_gemv_uniform_norot_r4_s8, moe_grouped_mma_uniform,
                                  moe_grouped_tensor_uniform, moe_grouped_w8a8_tensor_uniform;
@@ -476,15 +568,17 @@ struct TensorView {
     uint32_t pr, pc, lut_entries;
     bool fp16_mma_safe;
     bool w8a8_eligible;
+    bool is_pt;
 };
 
 /* Read-only view of an ftq_metal_moe_table. */
 struct MoeTableView {
-    id<MTLBuffer> blob, slots, row_rates_pool, scales_pool, lut_half2_pool, lut_i8_pool;
+    id<MTLBuffer> blob, slots, slot_valid, row_rates_pool, scales_pool, lut_half2_pool, lut_i8_pool;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
     bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out;
     size_t shared_signs_in_off, shared_signs_out_off;
     bool all_fp16_mma_safe, all_w8a8_eligible;
+    bool is_pt;
     bool single_builtin_lut;
     uint8_t builtin_lut_kind;
     uint16_t builtin_lut_id, builtin_lut_version;
@@ -581,6 +675,13 @@ FTQ_METAL_BRIDGE_API ftq_status encode_moe_gemm_raw_f32(
     const ftq_metal_internal::MetalMoeDesc *desc, id<MTLBuffer> bids, size_t off_ids, id<MTLBuffer> be2s,
     size_t off_expert_to_slot, id<MTLBuffer> bx, size_t off_x, id<MTLBuffer> y_rot, size_t off_y_rot,
     const MoeRawPrep *shared_prep, MoeRawPrep *out_prep);
+
+FTQ_METAL_BRIDGE_API ftq_status encode_pt_moe_weighted_reduce(
+    ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, id<MTLCommandBuffer> cmd,
+    const ftq_metal_internal::MetalMoeDesc *desc, id<MTLBuffer> bids, size_t off_ids, id<MTLBuffer> be2s,
+    size_t off_e2s, id<MTLBuffer> bx, size_t off_x, id<MTLBuffer> bprobs, size_t off_probs,
+    uint64_t probs_slot_stride_bytes, uint64_t probs_token_stride_bytes, id<MTLBuffer> bres, size_t off_res,
+    uint64_t residual_row_stride_bytes, id<MTLBuffer> by, size_t off_y, uint64_t y_row_stride_bytes);
 
 } // namespace ftq_metal_bridge
 

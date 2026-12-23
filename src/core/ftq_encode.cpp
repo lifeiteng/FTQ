@@ -1093,6 +1093,7 @@ extern "C" {
 FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *opts_in,
                                   const float *src, ptrdiff_t src_row_stride_bytes,
                                   ftq_encode_out *out, const ftq_exec *exec) {
+    if (fmt && (fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
     ftq_status st = ftq_format_validate(fmt);
     if (st != FTQ_OK) return st;
     if (!src || !out || !out->payload || !out->scales) return FTQ_ERROR_INVALID_ARG;

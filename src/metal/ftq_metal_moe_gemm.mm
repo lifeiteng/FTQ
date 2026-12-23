@@ -14,6 +14,313 @@ unsigned moe_gemv_split_threads(Pipeline p, uint32_t k_tiles, uint32_t groups) {
 }
 } // namespace
 
+static ftq_status encode_pt_moe_gemm_f32_impl(
+    ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, Command cmd,
+    const MetalMoeDesc *desc,
+    Buffer bids, size_t off_ids, Buffer be2s, size_t off_expert_to_slot,
+    Buffer bx, size_t off_x, Buffer by, size_t off_y) {
+    if (!c || !tbl || tbl->owner != c || !cmd || !desc) return FTQ_ERROR_INVALID_ARG;
+    const uint32_t flags = desc->flags;
+    const uint32_t prec_flags = desc->prec_flags;
+    if ((flags & ~FTQ_MOE_SKIP_MISSING) != 0u) return FTQ_ERROR_UNSUPPORTED;
+
+    const uint32_t n_tokens = desc->n_tokens;
+    const uint32_t top_k = desc->top_k;
+    const uint32_t n_x_slots = desc->n_x_slots;
+    const uint32_t n_logical_experts = desc->n_logical_experts;
+    if (n_tokens == 0u || top_k == 0u) return FTQ_OK;
+    if (n_x_slots == 0u || (top_k % n_x_slots) != 0u) return FTQ_ERROR_INVALID_ARG;
+    if (!bids || !bx || !by) return FTQ_ERROR_INVALID_ARG;
+
+    const uint64_t ids_slot_b = desc->ids_slot_stride_bytes ? desc->ids_slot_stride_bytes : uint64_t(sizeof(int32_t));
+    if (uint64_t(top_k) > UINT64_MAX / ids_slot_b) return FTQ_ERROR_BAD_SHAPE;
+    const uint64_t ids_tok_min_b = uint64_t(top_k) * ids_slot_b;
+    const uint64_t ids_tok_b = desc->ids_token_stride_bytes ? desc->ids_token_stride_bytes : ids_tok_min_b;
+    if (ids_tok_b < ids_tok_min_b) return FTQ_ERROR_INVALID_ARG;
+
+    const uint64_t x_slot_min_b = uint64_t(tbl->cols) * sizeof(float);
+    const uint64_t x_slot_b = desc->x_slot_stride_bytes ? desc->x_slot_stride_bytes : x_slot_min_b;
+    if (x_slot_b < x_slot_min_b) return FTQ_ERROR_INVALID_ARG;
+    if (uint64_t(n_x_slots) > UINT64_MAX / x_slot_b) return FTQ_ERROR_BAD_SHAPE;
+    const uint64_t x_tok_min_b = uint64_t(n_x_slots) * x_slot_b;
+    const uint64_t x_tok_b = desc->x_token_stride_bytes ? desc->x_token_stride_bytes : x_tok_min_b;
+    if (x_tok_b < x_tok_min_b) return FTQ_ERROR_INVALID_ARG;
+
+    const uint64_t y_slot_min_b = uint64_t(tbl->rows) * sizeof(float);
+    const uint64_t y_slot_b = desc->y_slot_stride_bytes ? desc->y_slot_stride_bytes : y_slot_min_b;
+    if (y_slot_b < y_slot_min_b) return FTQ_ERROR_INVALID_ARG;
+    if (uint64_t(top_k) > UINT64_MAX / y_slot_b) return FTQ_ERROR_BAD_SHAPE;
+    const uint64_t y_tok_min_b = uint64_t(top_k) * y_slot_b;
+    const uint64_t y_tok_b = desc->y_token_stride_bytes ? desc->y_token_stride_bytes : y_tok_min_b;
+    if (y_tok_b < y_tok_min_b) return FTQ_ERROR_INVALID_ARG;
+
+    size_t n_pairs_sz = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(n_tokens), size_t(top_k), &n_pairs_sz) ||
+        n_pairs_sz > (UINT32_MAX - 256u)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    const uint32_t n_pairs = uint32_t(n_pairs_sz);
+
+    const bool is_nvfp4 = (tbl->pt_kind == FTQ_PT_E2M1_NVFP4_MUL || tbl->pt_kind == FTQ_PT_E2M1_NVFP4_DIV);
+    const bool fp16_pipe_ok = c->hasTensor && (is_nvfp4 ? (c->ptMoeGroupedF16TensorNvfp4K16 != nil)
+                                                        : (c->ptMoeGroupedF16TensorK32 != nil));
+    const bool w8a8_pipe_ok = c->hasTensor && (c->ptMoePrepSortedI8 != nil) &&
+                              ((tbl->pt_kind == FTQ_PT_E2M1_MXFP4) ? (c->ptMoeGroupedW8A8Mxfp4Tensor != nil)
+                                                                   : (c->ptMoeGroupedW8A8Nvfp4Tensor != nil));
+    const uint32_t pad_k_f16 = metal_pt_align_up(tbl->cols, 32u);
+    const uint32_t pad_k_i8  = metal_pt_align_up(tbl->cols, 64u);
+    const bool w8a8_k_ok = (pad_k_i8 <= kMaxMetalW8A8K);
+    const bool grouped_batch = (n_pairs > tbl->max_slots || n_tokens >= 16u);
+
+    MetalPtExecPlan plan{};
+    ftq_status pst = metal_pt_resolve_plan(
+        prec_flags, grouped_batch, grouped_batch,
+        tbl->all_fp16_mma_safe, fp16_pipe_ok,
+        tbl->pt_all_exact_i8, tbl->pt_all_approx_w8a8,
+        w8a8_pipe_ok, w8a8_k_ok, &plan);
+    if (pst != FTQ_OK) return pst;
+
+    @autoreleasepool {
+        if (cmd.device != c->device || bids.device != c->device || bx.device != c->device || by.device != c->device ||
+            (be2s && be2s.device != c->device)) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+        const uint64_t tail_ids_b = uint64_t(top_k - 1u) * ids_slot_b + sizeof(int32_t);
+        const uint64_t tail_x_b   = uint64_t(n_x_slots - 1u) * x_slot_b + x_slot_min_b;
+        const uint64_t tail_y_b   = uint64_t(top_k - 1u) * y_slot_b + y_slot_min_b;
+        const uint64_t span_ids_b = uint64_t(n_tokens - 1u) * ids_tok_b + tail_ids_b;
+        const uint64_t span_x_b   = uint64_t(n_tokens - 1u) * x_tok_b + tail_x_b;
+        const uint64_t span_y_b   = uint64_t(n_tokens - 1u) * y_tok_b + tail_y_b;
+        if (!check_mtl_span(bids, c->device, off_ids, size_t(span_ids_b), 4u) ||
+            !check_mtl_span(bx, c->device, off_x, size_t(span_x_b), 4u) ||
+            !check_mtl_span(by, c->device, off_y, size_t(span_y_b), 4u)) {
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
+        }
+        size_t e2s_bytes = 0u;
+        if (be2s) {
+            if (!ftq_internal::safe_mul_size(size_t(n_logical_experts), sizeof(int32_t), &e2s_bytes))
+                return FTQ_ERROR_BAD_SHAPE;
+            if (!check_mtl_span(be2s, c->device, off_expert_to_slot, e2s_bytes, 4u))
+                return FTQ_ERROR_BUFFER_TOO_SMALL;
+        }
+        const bool y_aliases_routing =
+            ((by == bids) && ftq_internal::byte_ranges_overlap(off_y, span_y_b, off_ids, span_ids_b)) ||
+            (be2s && (by == be2s) && ftq_internal::byte_ranges_overlap(off_y, span_y_b, off_expert_to_slot, e2s_bytes));
+        if (y_aliases_routing) return FTQ_ERROR_INVALID_ARG;
+        const bool overlap = (bx == by) && ftq_internal::byte_ranges_overlap(off_x, span_x_b, off_y, span_y_b);
+
+        Buffer e2s_bind = be2s ? be2s : bids;
+        const size_t e2s_off = be2s ? off_expert_to_slot : off_ids;
+
+        MetalMoeArgs ma{};
+        ma.n_pairs = n_pairs;
+        ma.top_k = top_k;
+        ma.n_x_slots = n_x_slots;
+        ma.n_slots = tbl->max_slots;
+        ma.n_logical_experts = n_logical_experts;
+        ma.valid_rows = tbl->rows;
+        ma.valid_cols = tbl->cols;
+        ma.flags = (flags & FTQ_MOE_SKIP_MISSING) ? 2u : 0u;
+        ma.ids_slot_s = ids_slot_b;
+        ma.ids_tok_s = ids_tok_b;
+        ma.x_slot_s = x_slot_b;
+        ma.x_tok_s = x_tok_b;
+        ma.y_slot_s = y_slot_b;
+        ma.y_tok_s = y_tok_b;
+        ma.pr_max = tbl->rows;
+
+        if ((plan.kind == MetalPtExecKind::W8A8Exact || plan.kind == MetalPtExecKind::W8A8Approx ||
+             plan.kind == MetalPtExecKind::Fp16Mma) && !overlap) {
+            const bool use_w8a8 = (plan.kind == MetalPtExecKind::W8A8Exact || plan.kind == MetalPtExecKind::W8A8Approx);
+            const uint32_t pad_k = use_w8a8 ? pad_k_i8 : pad_k_f16;
+            const uint32_t tile_m = use_w8a8 ? 64u : 32u;
+            const uint32_t max_m_tiles =
+                std::min<uint32_t>(n_pairs, (n_pairs / tile_m) + std::min<uint32_t>(n_pairs, tbl->max_slots));
+            ma.pc_max = pad_k;
+            ma.max_m_tiles = max_m_tiles;
+            ma.tile_m = tile_m;
+
+            auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+            const size_t off_slot_count = 0u;
+            const size_t off_slot_off   = align256(off_slot_count + size_t(tbl->max_slots) * sizeof(uint32_t));
+            const size_t off_slot_cur   = align256(off_slot_off + size_t(tbl->max_slots) * sizeof(uint32_t));
+            const size_t off_totals     = align256(off_slot_cur + size_t(tbl->max_slots) * sizeof(uint32_t));
+            const size_t off_sorted     = align256(off_totals + 16u);
+            const size_t off_mtiles     = align256(off_sorted + size_t(n_pairs) * sizeof(uint32_t));
+            const size_t off_xscales    = align256(off_mtiles + size_t(max_m_tiles) * sizeof(MetalMoeTile));
+            const size_t work_bytes     = align256(off_xscales + size_t(n_pairs) * sizeof(float));
+
+            size_t xe = 0u, xb = 0u;
+            const size_t x_elem_sz = use_w8a8 ? sizeof(int8_t) : sizeof(uint16_t);
+            if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(pad_k), &xe) ||
+                !ftq_internal::safe_mul_size(xe, x_elem_sz, &xb)) {
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+            Buffer work = checkout_scratch(c, cmd, work_bytes);
+            Buffer x_sorted = checkout_scratch(c, cmd, xb);
+            if (!work || !x_sorted) return FTQ_ERROR_OUT_OF_MEMORY;
+
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+            if (!e) return FTQ_ERROR_BACKEND;
+
+            if (tbl->max_slots <= 256u && n_pairs <= 65536u) {
+                [e setComputePipelineState:c->ptMoeRouteMapTiles];
+                [e setBuffer:bids offset:off_ids atIndex:0];
+                [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
+                [e setBuffer:tbl->slot_valid_buf offset:0 atIndex:2];
+                [e setBuffer:work offset:off_sorted atIndex:3];
+                [e setBuffer:work offset:off_mtiles atIndex:4];
+                [e setBuffer:work offset:off_totals atIndex:5];
+                [e setBytes:&ma length:sizeof(ma) atIndex:6];
+                const unsigned route_threads = std::clamp<unsigned>(
+                    unsigned(c->ptMoeRouteMapTiles.maxTotalThreadsPerThreadgroup) & ~31u, 256u, 1024u);
+                [e dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(route_threads, 1u, 1u)];
+                stage_barrier(e, enc_conc, work);
+            } else {
+                [e setComputePipelineState:c->moeZeroU32];
+                [e setBuffer:work offset:off_slot_count atIndex:0];
+                [e setBytes:&ma.n_slots length:sizeof(ma.n_slots) atIndex:1];
+                [e dispatchThreadgroups:MTLSizeMake((tbl->max_slots + 255u) / 256u, 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                stage_barrier(e, enc_conc, work);
+
+                [e setComputePipelineState:c->ptMoeHistPairs];
+                [e setBuffer:bids offset:off_ids atIndex:0];
+                [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
+                [e setBuffer:tbl->slot_valid_buf offset:0 atIndex:2];
+                [e setBuffer:work offset:off_slot_count atIndex:3];
+                [e setBytes:&ma length:sizeof(ma) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake((n_pairs + 255u) / 256u, 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                stage_barrier(e, enc_conc, work);
+
+                [e setComputePipelineState:c->moeScanEmitTiles];
+                [e setBuffer:work offset:off_slot_count atIndex:0];
+                [e setBuffer:work offset:off_slot_off atIndex:1];
+                [e setBuffer:work offset:off_slot_cur atIndex:2];
+                [e setBuffer:work offset:off_mtiles atIndex:3];
+                [e setBuffer:work offset:off_totals atIndex:4];
+                [e setBytes:&ma length:sizeof(ma) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                stage_barrier(e, enc_conc, work);
+
+                [e setComputePipelineState:c->ptMoeScatterPairs];
+                [e setBuffer:bids offset:off_ids atIndex:0];
+                [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
+                [e setBuffer:tbl->slot_valid_buf offset:0 atIndex:2];
+                [e setBuffer:work offset:off_slot_off atIndex:3];
+                [e setBuffer:work offset:off_slot_cur atIndex:4];
+                [e setBuffer:work offset:off_sorted atIndex:5];
+                [e setBytes:&ma length:sizeof(ma) atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake((n_pairs + 255u) / 256u, 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                stage_barrier(e, enc_conc, work);
+            }
+
+            [e setComputePipelineState:(use_w8a8 ? c->ptMoePrepSortedI8 : c->ptMoePrepSortedF16)];
+            [e setBuffer:work offset:off_sorted atIndex:0];
+            [e setBuffer:work offset:off_totals atIndex:1];
+            [e setBuffer:bx offset:off_x atIndex:2];
+            [e setBuffer:x_sorted offset:0 atIndex:3];
+            [e setBuffer:work offset:off_xscales atIndex:4];
+            [e setBytes:&ma length:sizeof(ma) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(n_pairs, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            stage_barrier(e, enc_conc, work, x_sorted);
+
+            if ((flags & FTQ_MOE_SKIP_MISSING) == 0u) {
+                [e setComputePipelineState:c->ptMoeZeroMissingF32];
+                [e setBuffer:bids offset:off_ids atIndex:0];
+                [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
+                [e setBuffer:tbl->slot_valid_buf offset:0 atIndex:2];
+                [e setBuffer:by offset:off_y atIndex:3];
+                [e setBytes:&ma length:sizeof(ma) atIndex:4];
+                [e setBuffer:work offset:off_totals atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(std::min<uint32_t>(n_pairs, 256u), 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                stage_barrier(e, enc_conc, by);
+            }
+
+            if (use_w8a8) {
+                Pipeline pso = (plan.kind == MetalPtExecKind::W8A8Exact)
+                                   ? c->ptMoeGroupedW8A8Mxfp4Tensor
+                                   : c->ptMoeGroupedW8A8Nvfp4Tensor;
+                [e setComputePipelineState:pso];
+                [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
+                [e setBuffer:tbl->pt_sidecar_pool offset:0 atIndex:1];
+                [e setBuffer:tbl->pt_sidecar_row_scales_pool offset:0 atIndex:2];
+                [e setBuffer:tbl->slots_buf offset:0 atIndex:3];
+                [e setBuffer:work offset:off_mtiles atIndex:4];
+                [e setBuffer:work offset:off_totals atIndex:5];
+                [e setBuffer:work offset:off_sorted atIndex:6];
+                [e setBuffer:x_sorted offset:0 atIndex:7];
+                [e setBuffer:work offset:off_xscales atIndex:8];
+                [e setBuffer:by offset:off_y atIndex:9];
+                [e setBytes:&ma length:sizeof(ma) atIndex:10];
+                [e dispatchThreadgroups:MTLSizeMake((tbl->rows + 63u) / 64u, max_m_tiles, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else {
+                Pipeline pso = is_nvfp4 ? c->ptMoeGroupedF16TensorNvfp4K16 : c->ptMoeGroupedF16TensorK32;
+                [e setComputePipelineState:pso];
+                [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
+                [e setBuffer:tbl->slots_buf offset:0 atIndex:1];
+                [e setBuffer:work offset:off_mtiles atIndex:2];
+                [e setBuffer:work offset:off_totals atIndex:3];
+                [e setBuffer:work offset:off_sorted atIndex:4];
+                [e setBuffer:x_sorted offset:0 atIndex:5];
+                [e setBuffer:work offset:off_xscales atIndex:6];
+                [e setBuffer:by offset:off_y atIndex:7];
+                [e setBytes:&ma length:sizeof(ma) atIndex:8];
+                [e dispatchThreadgroups:MTLSizeMake((tbl->rows + 63u) / 64u, max_m_tiles, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+            if (enc_owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
+        /* Exact Layer-4 F32 routed GEMV fallback (handles M=1, FTQ_PREC_F32, and x/y overlap). */
+        Buffer y_tmp = nil;
+        if (overlap) {
+            size_t ye = 0u, yb = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->rows), &ye) ||
+                !ftq_internal::safe_mul_size(ye, sizeof(float), &yb)) {
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+            y_tmp = checkout_scratch(c, cmd, yb);
+            if (!y_tmp) return FTQ_ERROR_OUT_OF_MEMORY;
+            ma.y_slot_s = uint64_t(tbl->rows) * sizeof(float);
+            ma.y_tok_s = uint64_t(top_k) * ma.y_slot_s;
+        }
+        bool enc_owned = true, enc_conc = false;
+        Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+        if (!e) return FTQ_ERROR_BACKEND;
+        [e setComputePipelineState:c->ptMoeGemvF32];
+        [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
+        [e setBuffer:tbl->slots_buf offset:0 atIndex:1];
+        [e setBuffer:bids offset:off_ids atIndex:2];
+        [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
+        [e setBuffer:bx offset:off_x atIndex:4];
+        [e setBuffer:(y_tmp ? y_tmp : by) offset:(y_tmp ? 0u : off_y) atIndex:5];
+        [e setBytes:&ma length:sizeof(ma) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake((tbl->rows + 3u) / 4u, n_pairs, 1u)
+          threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        if (overlap) {
+            stage_barrier(e, enc_conc, y_tmp);
+            uint32_t dims[2] = {tbl->rows, n_pairs};
+            uint64_t strides[2] = {uint64_t(tbl->rows), y_slot_b / sizeof(float)};
+            [e setComputePipelineState:c->f32Copy2d];
+            [e setBuffer:y_tmp offset:0 atIndex:0];
+            [e setBuffer:by offset:off_y atIndex:1];
+            [e setBytes:dims length:sizeof(dims) atIndex:2];
+            [e setBytes:strides length:sizeof(strides) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((tbl->rows + 15u) / 16u, (n_pairs + 15u) / 16u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        }
+        if (enc_owned) [e endEncoding];
+        return FTQ_OK;
+    }
+}
+
 static ftq_status encode_moe_gemm_f32_impl(
     ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, void *mtl_cmd_buf,
     const MetalMoeDesc *desc,
@@ -31,6 +338,14 @@ static ftq_status encode_moe_gemm_f32_impl(
     const uint8_t *raw_desc = reinterpret_cast<const uint8_t *>(desc);
     for (uint32_t i = sizeof(MetalMoeDesc); i < desc->struct_size; ++i) {
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
+    }
+    if (tbl && tbl->is_pt) {
+        return encode_pt_moe_gemm_f32_impl(
+            c, tbl, (__bridge id<MTLCommandBuffer>)mtl_cmd_buf, desc,
+            (__bridge id<MTLBuffer>)mtl_buf_ids, off_ids,
+            mtl_buf_expert_to_slot ? (__bridge id<MTLBuffer>)mtl_buf_expert_to_slot : nil, off_expert_to_slot,
+            (__bridge id<MTLBuffer>)mtl_buf_x, off_x,
+            (__bridge id<MTLBuffer>)mtl_buf_y, off_y);
     }
     const uint32_t flags = desc->flags;
     const uint32_t prec_flags = desc->prec_flags;
@@ -585,6 +900,78 @@ ftq_status encode_moe_gemm_raw_f32(
                                     (__bridge void *)bx, off_x,
                                     (__bridge void *)y_rot, off_y_rot,
                                     true, shared_prep, out_prep);
+}
+
+ftq_status encode_pt_moe_weighted_reduce(
+    ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, id<MTLCommandBuffer> cmd,
+    const ftq_metal_internal::MetalMoeDesc *desc, id<MTLBuffer> bids, size_t off_ids, id<MTLBuffer> be2s,
+    size_t off_e2s, id<MTLBuffer> bx, size_t off_x, id<MTLBuffer> bprobs, size_t off_probs,
+    uint64_t probs_slot_stride_bytes, uint64_t probs_token_stride_bytes, id<MTLBuffer> bres, size_t off_res,
+    uint64_t residual_row_stride_bytes, id<MTLBuffer> by, size_t off_y, uint64_t y_row_stride_bytes) {
+    if (!c || !tbl || !tbl->is_pt || tbl->owner != c || !cmd || !desc) return FTQ_ERROR_INVALID_ARG;
+    const uint32_t n_tokens = desc->n_tokens;
+    const uint32_t top_k = desc->top_k;
+    const uint32_t out_rows = tbl->rows;
+    if (n_tokens == 0u || out_rows == 0u) return FTQ_OK;
+
+    const uint64_t ids_slot_b = desc->ids_slot_stride_bytes ? desc->ids_slot_stride_bytes : uint64_t(sizeof(int32_t));
+    const uint64_t ids_tok_b  = desc->ids_token_stride_bytes ? desc->ids_token_stride_bytes : (uint64_t(top_k) * ids_slot_b);
+    const uint64_t x_slot_b   = desc->x_slot_stride_bytes ? desc->x_slot_stride_bytes : (uint64_t(tbl->cols) * sizeof(float));
+    const uint64_t x_tok_b    = desc->x_token_stride_bytes ? desc->x_token_stride_bytes : (uint64_t(desc->n_x_slots) * x_slot_b);
+    const uint64_t p_slot_b   = probs_slot_stride_bytes ? probs_slot_stride_bytes : uint64_t(sizeof(float));
+    const uint64_t p_tok_b    = probs_token_stride_bytes ? probs_token_stride_bytes : (uint64_t(top_k) * p_slot_b);
+    const uint64_t y_row_b    = y_row_stride_bytes ? y_row_stride_bytes : (uint64_t(out_rows) * sizeof(float));
+    const uint64_t res_row_b  = bres ? (residual_row_stride_bytes ? residual_row_stride_bytes : (uint64_t(out_rows) * sizeof(float))) : 0ull;
+
+    MetalMoeArgs ma{};
+    ma.n_pairs = n_tokens * top_k;
+    ma.top_k = top_k;
+    ma.n_x_slots = desc->n_x_slots;
+    ma.n_slots = tbl->max_slots;
+    ma.n_logical_experts = desc->n_logical_experts;
+    ma.valid_rows = tbl->rows;
+    ma.valid_cols = tbl->cols;
+    ma.ids_slot_s = ids_slot_b;
+    ma.ids_tok_s = ids_tok_b;
+    ma.x_slot_s = x_slot_b;
+    ma.x_tok_s = x_tok_b;
+
+    struct PtMoeReduceArgsHost {
+        uint32_t out_rows;
+        uint32_t has_residual;
+        uint64_t probs_slot_s;
+        uint64_t probs_tok_s;
+        uint64_t res_row_s;
+        uint64_t y_row_s;
+    };
+    PtMoeReduceArgsHost ra{};
+    ra.out_rows = out_rows;
+    ra.has_residual = bres ? 1u : 0u;
+    ra.probs_slot_s = p_slot_b;
+    ra.probs_tok_s = p_tok_b;
+    ra.res_row_s = res_row_b / sizeof(float);
+    ra.y_row_s = y_row_b / sizeof(float);
+
+    Buffer e2s_bind = be2s ? be2s : bids;
+    const size_t e2s_off = be2s ? off_e2s : off_ids;
+    bool owned = true, conc = false;
+    Encoder e = acquire_encoder(c, cmd, &owned, &conc);
+    if (!e) return FTQ_ERROR_BACKEND;
+    [e setComputePipelineState:c->ptMoeWeightedReduceF32];
+    [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
+    [e setBuffer:tbl->slots_buf offset:0 atIndex:1];
+    [e setBuffer:bids offset:off_ids atIndex:2];
+    [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
+    [e setBuffer:bx offset:off_x atIndex:4];
+    [e setBuffer:bprobs offset:off_probs atIndex:5];
+    [e setBuffer:(bres ? bres : by) offset:(bres ? off_res : off_y) atIndex:6];
+    [e setBuffer:by offset:off_y atIndex:7];
+    [e setBytes:&ma length:sizeof(ma) atIndex:8];
+    [e setBytes:&ra length:sizeof(ra) atIndex:9];
+    [e dispatchThreadgroups:MTLSizeMake((out_rows + 3u) / 4u, n_tokens, 1u)
+      threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    if (owned) [e endEncoding];
+    return FTQ_OK;
 }
 
 } // namespace ftq_metal_bridge

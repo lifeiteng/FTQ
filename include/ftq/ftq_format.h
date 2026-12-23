@@ -100,8 +100,10 @@ typedef int32_t ftq_status;
 #define FTQ_FLAG_VAR_RATE       (1u << 2)  /* Per-tile-row variable rate via row_meta */
 #define FTQ_FLAG_CUSTOM_LUT     (1u << 3)  /* Tensor carries an embedded custom LUT */
 #define FTQ_FLAG_ROW_TILE       (1u << 4)  /* 1x128 row-independent tiles (forbids ROT_OUT_128 and VAR_RATE) */
+#define FTQ_FLAG_PASSTHROUGH    (1u << 5)  /* Native row-major FP4/FP8 pass-through (forbids bits 0..4) */
 
 #define FTQ_HAS_ROW_TILE        1u
+#define FTQ_HAS_PASSTHROUGH     1u
 
 /* LUT storage dtype */
 #define FTQ_LUT_INT8_1024       0u
@@ -122,9 +124,18 @@ static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
 #define FTQ_LUT_VER_CUSTOM      0u
 #define FTQ_LUT_VER_V1          1u
 
-/* Scale storage dtype */
+/* Scale storage dtype (append-only; trellis continues to allow only FP16/FP32) */
 #define FTQ_SCALE_FP16          0u
 #define FTQ_SCALE_FP32          1u
+#define FTQ_SCALE_E8M0          2u  /* OCP MX v1.0 unsigned 8-bit exponent-only scale: 2^(e - 127), 0xFF = NaN */
+#define FTQ_SCALE_FP8_E4M3      3u  /* float8_e4m3fn non-negative block scale [0x00..0x7E] */
+
+/* Pass-through payload kinds (stored in ftq_format.lut_kind when FTQ_FLAG_PASSTHROUGH is set).
+ * Disjoint from trellis LUT kinds 0..3; ftq_lut_byte_size() returns 0 for all FTQ_PT_* values. */
+#define FTQ_PT_E2M1_MXFP4       0x10u  /* Packed E2M1 (2/B, lo=even), E8M0 scale, block=(1, 32) */
+#define FTQ_PT_E2M1_NVFP4_MUL   0x11u  /* Packed E2M1 (2/B, lo=even), FP8_E4M3 scale, block=(1, 16), fine_delta = multiplier s */
+#define FTQ_PT_E2M1_NVFP4_DIV   0x12u  /* Packed E2M1 (2/B, lo=even), FP8_E4M3 scale, block=(1, 16), fine_delta = divisor g */
+#define FTQ_PT_E4M3_FP8         0x20u  /* float8_e4m3fn (1/B), scale_kind in {FP32, FP16, E8M0} */
 
 /* Encoder quality preset */
 #define FTQ_QUALITY_EXACT       0u
@@ -299,6 +310,120 @@ static inline void ftq_moe_class_desc_init(ftq_moe_class_desc *desc) {
     desc->reserved[1] = 0u;
 }
 
+static inline void ftq_moe_class_desc_init_passthrough(ftq_moe_class_desc *desc,
+                                                       uint32_t rows, uint32_t cols,
+                                                       uint8_t pt_kind, uint8_t scale_kind,
+                                                       uint16_t block_rows, uint16_t block_cols) {
+    if (!desc) return;
+    desc->struct_size = (uint32_t)sizeof(ftq_moe_class_desc);
+    desc->rows = rows;
+    desc->cols = cols;
+    desc->flags = FTQ_FLAG_PASSTHROUGH;
+    desc->rate_q3 = (pt_kind == FTQ_PT_E4M3_FP8) ? (uint16_t)64u : (uint16_t)32u;
+    desc->lut_kind = pt_kind;
+    desc->scale_kind = scale_kind;
+    desc->lut_id = block_rows;
+    desc->lut_version = block_cols;
+    desc->reserved[0] = 0u;
+    desc->reserved[1] = 0u;
+}
+
+static inline int ftq_format_is_passthrough(const ftq_format *fmt) {
+    return (fmt && (fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u) ? 1 : 0;
+}
+
+static inline uint8_t ftq_format_pt_kind(const ftq_format *fmt) {
+    return ftq_format_is_passthrough(fmt) ? fmt->lut_kind : 0u;
+}
+
+static inline uint16_t ftq_format_pt_block_rows(const ftq_format *fmt) {
+    return ftq_format_is_passthrough(fmt) ? fmt->lut_id : 0u;
+}
+
+static inline uint16_t ftq_format_pt_block_cols(const ftq_format *fmt) {
+    return ftq_format_is_passthrough(fmt) ? fmt->lut_version : 0u;
+}
+
+static inline float ftq_format_pt_global_scale(const ftq_format *fmt) {
+    return ftq_format_is_passthrough(fmt) ? fmt->fine_delta : 0.0f;
+}
+
+static inline void ftq_format_init_mxfp4(ftq_format *fmt, uint32_t rows, uint32_t cols) {
+    if (!fmt) return;
+    fmt->struct_size = FTQ1_WIRE_FORMAT_SIZE;
+    fmt->abi_version = FTQ_ABI_VERSION;
+    fmt->rows = rows;
+    fmt->cols = cols;
+    fmt->flags = FTQ_FLAG_PASSTHROUGH;
+    fmt->rate_q3 = 32u;
+    fmt->lut_kind = FTQ_PT_E2M1_MXFP4;
+    fmt->scale_kind = FTQ_SCALE_E8M0;
+    fmt->fine_delta = 0.0f;
+    fmt->lut_id = 1u;
+    fmt->lut_version = 32u;
+}
+
+static inline void ftq_format_init_nvfp4_mul(ftq_format *fmt, uint32_t rows, uint32_t cols, float global_mul) {
+    if (!fmt) return;
+    fmt->struct_size = FTQ1_WIRE_FORMAT_SIZE;
+    fmt->abi_version = FTQ_ABI_VERSION;
+    fmt->rows = rows;
+    fmt->cols = cols;
+    fmt->flags = FTQ_FLAG_PASSTHROUGH;
+    fmt->rate_q3 = 32u;
+    fmt->lut_kind = FTQ_PT_E2M1_NVFP4_MUL;
+    fmt->scale_kind = FTQ_SCALE_FP8_E4M3;
+    fmt->fine_delta = global_mul;
+    fmt->lut_id = 1u;
+    fmt->lut_version = 16u;
+}
+
+static inline void ftq_format_init_nvfp4_div(ftq_format *fmt, uint32_t rows, uint32_t cols, float global_div) {
+    if (!fmt) return;
+    fmt->struct_size = FTQ1_WIRE_FORMAT_SIZE;
+    fmt->abi_version = FTQ_ABI_VERSION;
+    fmt->rows = rows;
+    fmt->cols = cols;
+    fmt->flags = FTQ_FLAG_PASSTHROUGH;
+    fmt->rate_q3 = 32u;
+    fmt->lut_kind = FTQ_PT_E2M1_NVFP4_DIV;
+    fmt->scale_kind = FTQ_SCALE_FP8_E4M3;
+    fmt->fine_delta = global_div;
+    fmt->lut_id = 1u;
+    fmt->lut_version = 16u;
+}
+
+static inline void ftq_format_init_mxfp8(ftq_format *fmt, uint32_t rows, uint32_t cols) {
+    if (!fmt) return;
+    fmt->struct_size = FTQ1_WIRE_FORMAT_SIZE;
+    fmt->abi_version = FTQ_ABI_VERSION;
+    fmt->rows = rows;
+    fmt->cols = cols;
+    fmt->flags = FTQ_FLAG_PASSTHROUGH;
+    fmt->rate_q3 = 64u;
+    fmt->lut_kind = FTQ_PT_E4M3_FP8;
+    fmt->scale_kind = FTQ_SCALE_E8M0;
+    fmt->fine_delta = 0.0f;
+    fmt->lut_id = 1u;
+    fmt->lut_version = 32u;
+}
+
+static inline void ftq_format_init_fp8(ftq_format *fmt, uint32_t rows, uint32_t cols,
+                                       uint8_t scale_kind, uint16_t block_rows, uint16_t block_cols) {
+    if (!fmt) return;
+    fmt->struct_size = FTQ1_WIRE_FORMAT_SIZE;
+    fmt->abi_version = FTQ_ABI_VERSION;
+    fmt->rows = rows;
+    fmt->cols = cols;
+    fmt->flags = FTQ_FLAG_PASSTHROUGH;
+    fmt->rate_q3 = 64u;
+    fmt->lut_kind = FTQ_PT_E4M3_FP8;
+    fmt->scale_kind = scale_kind;
+    fmt->fine_delta = 0.0f;
+    fmt->lut_id = block_rows;
+    fmt->lut_version = block_cols;
+}
+
 static inline int ftq_moe_class_equal(const ftq_moe_class_desc *a, const ftq_moe_class_desc *b) {
     if (!a || !b) return 0;
     return (a->rows == b->rows && a->cols == b->cols && a->flags == b->flags &&
@@ -419,6 +544,9 @@ FTQ_API const char *ftq_strerror(ftq_status status);
 
 FTQ_API void ftq_format_init(ftq_format *fmt, uint32_t rows, uint32_t cols, uint16_t rate_q3);
 FTQ_API ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec);
+FTQ_API ftq_status ftq_pt_class_validate(uint32_t rows, uint32_t cols, uint32_t flags,
+                                         uint16_t rate_q3, uint8_t pt_kind, uint8_t scale_kind,
+                                         uint16_t block_rows, uint16_t block_cols);
 FTQ_API ftq_status ftq_format_validate(const ftq_format *fmt);
 FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_rates_q3,
                                     ftq_buffer_sizes *out_sizes);
@@ -426,6 +554,40 @@ FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_r
 static inline ftq_status ftq_encode_sizes_upper_bound(const ftq_format *fmt, ftq_buffer_sizes *out_sizes) {
     ftq_status status = ftq_format_validate(fmt);
     if (status != FTQ_OK) return status;
+    if (!out_sizes) return FTQ_ERROR_INVALID_ARG;
+    if ((fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
+        uint64_t row_bytes = (fmt->lut_kind == FTQ_PT_E4M3_FP8)
+            ? (uint64_t)fmt->cols
+            : (uint64_t)(fmt->cols / 2u);
+        if ((uint64_t)fmt->rows != 0u && row_bytes > UINT64_MAX / (uint64_t)fmt->rows)
+            return FTQ_ERROR_BAD_SHAPE;
+        uint64_t payload_bytes = (uint64_t)fmt->rows * row_bytes;
+        if (payload_bytes > (uint64_t)SIZE_MAX || row_bytes > (uint64_t)PTRDIFF_MAX)
+            return FTQ_ERROR_BAD_SHAPE;
+        uint64_t eff_br = (fmt->lut_id == 0u) ? (uint64_t)fmt->rows : (uint64_t)fmt->lut_id;
+        uint64_t eff_bc = (fmt->lut_version == 0u) ? (uint64_t)fmt->cols : (uint64_t)fmt->lut_version;
+        uint64_t scale_rows = (eff_br > 0u) ? (1u + ((uint64_t)fmt->rows - 1u) / eff_br) : 0u;
+        uint64_t scale_cols = (eff_bc > 0u) ? (1u + ((uint64_t)fmt->cols - 1u) / eff_bc) : 0u;
+        uint64_t elem_b = (fmt->scale_kind == FTQ_SCALE_FP32) ? 4u
+                        : (fmt->scale_kind == FTQ_SCALE_FP16) ? 2u
+                        : ((fmt->scale_kind == FTQ_SCALE_E8M0 || fmt->scale_kind == FTQ_SCALE_FP8_E4M3) ? 1u : 0u);
+        if (elem_b == 0u) return FTQ_ERROR_UNSUPPORTED;
+        if (scale_rows != 0u && scale_cols > UINT64_MAX / scale_rows) return FTQ_ERROR_BAD_SHAPE;
+        uint64_t n_scales = scale_rows * scale_cols;
+        if (n_scales > UINT64_MAX / elem_b) return FTQ_ERROR_BAD_SHAPE;
+        uint64_t scales_bytes = n_scales * elem_b;
+        if (scale_cols > (uint64_t)PTRDIFF_MAX / elem_b || scales_bytes > (uint64_t)SIZE_MAX)
+            return FTQ_ERROR_BAD_SHAPE;
+        out_sizes->payload_bytes = payload_bytes;
+        out_sizes->scales_bytes = scales_bytes;
+        out_sizes->lut_bytes = 0u;
+        out_sizes->signs_in_bytes = 0u;
+        out_sizes->signs_out_bytes = 0u;
+        out_sizes->row_meta_entries = 0u;
+        out_sizes->padded_rows = fmt->rows;
+        out_sizes->padded_cols = fmt->cols;
+        return FTQ_OK;
+    }
     ftq_format worst = *fmt;
     if (worst.flags & FTQ_FLAG_VAR_RATE) worst.rate_q3 = FTQ_RATE_Q3_MAX;
     return ftq_encode_sizes(&worst, NULL, out_sizes);
