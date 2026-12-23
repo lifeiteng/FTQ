@@ -53,7 +53,7 @@ struct CpuMoeTableImpl {
     uint32_t                n_slots;
     uint32_t                n_parts;
     uint32_t                n_chunks;
-    std::mutex              cap_mu;
+    mutable std::mutex      cap_mu;
     std::atomic<uint64_t>     generation{0};
     std::unique_ptr<CpuMoePart[]>  parts;
     std::unique_ptr<CpuMoeChunk[]> chunks;
@@ -634,9 +634,9 @@ static ftq_status cpu_moe_table_update_slot(void * /*ctx_impl*/, void *tbl_impl,
             get_slot_mut(tbl, p, slot) = parsed[p];
             recompute_part_packed_glu_cap(tbl, p);
         }
+        tbl->generation.store(generation, std::memory_order_release);
+        if (inout_info) inout_info->generation = generation;
     }
-    tbl->generation.store(generation, std::memory_order_release);
-    if (inout_info) inout_info->generation = generation;
     return FTQ_OK;
 }
 
@@ -655,15 +655,16 @@ static ftq_status cpu_moe_table_evict_slot(void * /*ctx_impl*/, void *tbl_impl, 
             recompute_part_packed_glu_cap(tbl, p);
             if (out_report) out_report->part_status[p] = FTQ_OK;
         }
+        tbl->generation.store(generation, std::memory_order_release);
+        if (inout_info) inout_info->generation = generation;
     }
-    tbl->generation.store(generation, std::memory_order_release);
-    if (inout_info) inout_info->generation = generation;
     return FTQ_OK;
 }
 
 static ftq_status cpu_moe_table_get_info(const void * /*ctx_impl*/, const void *tbl_impl,
                                          uint32_t part, ftq_moe_table_info *out_info) {
     const auto *tbl = static_cast<const CpuMoeTableImpl *>(tbl_impl);
+    std::lock_guard<std::mutex> lk(tbl->cap_mu);
     fill_part_info(tbl, part, out_info);
     return FTQ_OK;
 }
@@ -689,6 +690,8 @@ static ftq_status cpu_op_check(const void * /*ctx_impl*/, const ftq_op_check_arg
         const auto *op = static_cast<const ftq_moe_routed_op *>(arg->op_desc);
         ftq_status st = validate_ext_struct(op, op->struct_size, (uint32_t)sizeof(ftq_moe_routed_op), 4096u);
         if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
+        st = validate_exec_and_prec_flags(op->prec_flags, /*x_is_i8=*/false);
+        if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
         if (class_is_pt(pm.cls)) {
             PtExecPath path = PtExecPath::F32;
             const uint32_t pcaps = pm.caps.load(std::memory_order_acquire);
@@ -697,8 +700,7 @@ static ftq_status cpu_op_check(const void * /*ctx_impl*/, const ftq_op_check_arg
                                  /*exact_i8=*/false, &path);
             if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
         } else if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-            out_req->reject_reason = ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u)
-                ? FTQ_ERROR_INVALID_ARG : FTQ_ERROR_UNSUPPORTED;
+            out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
             return FTQ_OK;
         }
         if (op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16 && op->x_dtype != FTQ_DTYPE_BLOCK_I8) {
@@ -776,14 +778,15 @@ static ftq_status cpu_op_check(const void * /*ctx_impl*/, const ftq_op_check_arg
         if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
         st = validate_moe_class_desc(op->weight_class);
         if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
+        st = validate_exec_and_prec_flags(op->prec_flags, /*x_is_i8=*/false);
+        if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
         const bool wc_is_pt = class_is_pt(op->weight_class);
         if (wc_is_pt) {
             PtExecPath path = PtExecPath::F32;
             st = pt_resolve_prec(op->prec_flags, /*is_cpu=*/true, /*fp16_safe=*/true, /*exact_i8=*/false, &path);
             if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
         } else if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-            out_req->reject_reason = ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u)
-                ? FTQ_ERROR_INVALID_ARG : FTQ_ERROR_UNSUPPORTED;
+            out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
             return FTQ_OK;
         }
         if (op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16 && op->x_dtype != FTQ_DTYPE_BLOCK_I8) {
@@ -847,6 +850,8 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
     if (!tbl || part >= tbl->n_parts || !op) return FTQ_ERROR_INVALID_ARG;
     const CpuMoePart &pm = tbl->parts[part];
 
+    ftq_status pchk = validate_exec_and_prec_flags(op->prec_flags, /*x_is_i8=*/false);
+    if (pchk != FTQ_OK) return pchk;
     if (class_is_pt(pm.cls)) {
         PtExecPath path = PtExecPath::F32;
         const uint32_t pcaps = pm.caps.load(std::memory_order_acquire);
@@ -855,7 +860,7 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
                                          /*exact_i8=*/false, &path);
         if (pst != FTQ_OK) return pst;
     } else if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-        return ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) ? FTQ_ERROR_INVALID_ARG : FTQ_ERROR_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
     if (op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16 && op->x_dtype != FTQ_DTYPE_BLOCK_I8) {
         return FTQ_ERROR_UNSUPPORTED;
@@ -1202,6 +1207,8 @@ static ftq_status cpu_moe_grouped(void *ctx_impl, const ftq_cmd *cmd,
     if (!op) return FTQ_ERROR_INVALID_ARG;
     ftq_status cls_st = validate_moe_class_desc(op->weight_class);
     if (cls_st != FTQ_OK) return cls_st;
+    ftq_status pchk = validate_exec_and_prec_flags(op->prec_flags, /*x_is_i8=*/false);
+    if (pchk != FTQ_OK) return pchk;
     const bool wc_is_pt = class_is_pt(op->weight_class);
     const bool wc_wildcard = is_wildcard_class(op->weight_class);
     if (wc_is_pt) {
@@ -1209,7 +1216,7 @@ static ftq_status cpu_moe_grouped(void *ctx_impl, const ftq_cmd *cmd,
         ftq_status vst = pt_resolve_prec(op->prec_flags, /*is_cpu=*/true, /*fp16_safe=*/true, /*exact_i8=*/false, &path);
         if (vst != FTQ_OK) return vst;
     } else if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-        return ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) ? FTQ_ERROR_INVALID_ARG : FTQ_ERROR_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
     if (op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16 && op->x_dtype != FTQ_DTYPE_BLOCK_I8) {
         return FTQ_ERROR_UNSUPPORTED;
@@ -1343,11 +1350,14 @@ static ftq_status cpu_moe_grouped(void *ctx_impl, const ftq_cmd *cmd,
             if (st != FTQ_OK) return st;
             st = blob_view_nocrc_noscan(g_blob, glay.blob_bytes, &gt);
             if (st != FTQ_OK) return st;
-            if (wc_is_pt) {
-                const bool gt_is_pt = ftq_format_is_passthrough(&gt.fmt) != 0;
-                if (!gt_is_pt || !class_matches_format(op->weight_class, gt.fmt, true)) {
+            const bool gt_is_pt = ftq_format_is_passthrough(&gt.fmt) != 0;
+            if (pt_locked) {
+                const ftq_moe_class_desc &eff_cls = wc_is_pt ? op->weight_class : locked_cls;
+                if (!gt_is_pt || !class_matches_format(eff_cls, gt.fmt, true)) {
                     return FTQ_ERROR_CLASS_MISMATCH;
                 }
+            } else if (gt_is_pt) {
+                return FTQ_ERROR_CLASS_MISMATCH;
             }
             has_gt = true;
         }

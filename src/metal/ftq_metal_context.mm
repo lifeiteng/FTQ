@@ -1213,8 +1213,9 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
                 approx_w8 = tw->pt.pt_approx_w8a8;
                 k_ok = i8_dims_ok;
             } else {
-                fp16_pipe = f16_dims_ok;
-                w8_pipe = c->hasTensor && tw->w8a8_eligible;
+                fp16_pipe = f16_dims_ok && (tw->gemm_f16_tensor != nil || tw->gemm_f16_mma != nil);
+                w8_pipe = c->hasTensor && tw->w8a8_eligible && (tw->gemm_w8a8_tensor != nil) &&
+                          (c->f32StridedPadFwhtScaleI8Batch != nil);
                 fp16_safe = tw->fp16_mma_safe;
                 exact_i8 = false;
                 approx_w8 = tw->w8a8_eligible;
@@ -1566,8 +1567,15 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
                 approx_w8 = tp->pt_all_approx_w8a8;
                 k_ok = i8_dims_ok;
             } else {
-                fp16_pipe = !is_wr && f16_dims_ok;
-                w8_pipe = !is_wr && c->hasTensor && tp->all_w8a8_eligible;
+                const bool has_trellis_f16 = (tp->moe_grouped_tensor_uniform != nil) ||
+                                             (tp->moe_grouped_mma_uniform != nil) ||
+                                             (c->moeGroupedF16Tensor != nil) || (c->moeGroupedF16Mma != nil);
+                const bool has_trellis_w8 = c->hasTensor && tp->all_w8a8_eligible &&
+                                            ((c->moePrepSortedI8 != nil) || (c->moePrepSortedI8Norot != nil)) &&
+                                            ((tp->moe_grouped_w8a8_tensor_uniform != nil) ||
+                                             (c->moeGroupedW8A8Tensor != nil));
+                fp16_pipe = !is_wr && f16_dims_ok && has_trellis_f16;
+                w8_pipe = !is_wr && has_trellis_w8;
                 exact_i8 = false;
                 approx_w8 = tp->all_w8a8_eligible;
                 k_ok = (tp->pc_max <= kMaxMetalW8A8K);
@@ -1772,18 +1780,10 @@ static ftq_status metal_op_check_cb(const void *ctx_impl, const ftq_op_check_arg
                 return FTQ_OK;
             }
             if (w->pt.is_pt) {
-                if (op->dst_dtype != FTQ_DTYPE_I8 &&
-                    (op->dst_scales.handle != 0u || op->dst_scales.offset != 0u || op->dst_scales.size != 0u)) {
+                ftq_status vst = metal_pt_validate_decode_desc(w, op);
+                if (vst != FTQ_OK) {
                     out_req->supported = 0u;
-                    out_req->reject_reason = FTQ_ERROR_INVALID_ARG;
-                    return FTQ_OK;
-                }
-                if (op->flags != 0u ||
-                    (op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16 && op->dst_dtype != FTQ_DTYPE_I8) ||
-                    (op->dst_dtype == FTQ_DTYPE_I8 && (op->domain != FTQ_DOMAIN_STORED || !metal_pt_is_decode_i8_safe(w))) ||
-                    op->tile_row_begin != 0u || (op->tile_row_end != 0u && op->tile_row_end != expected_tr)) {
-                    out_req->supported = 0u;
-                    out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
+                    out_req->reject_reason = vst;
                     return FTQ_OK;
                 }
                 out_req->supported = 1u;

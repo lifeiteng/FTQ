@@ -270,7 +270,7 @@ static ftq_status encode_pt_gemm_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w
             [e setBuffer:bx offset:off_x atIndex:2];
             [e setBuffer:(yf ? yf : by) offset:(yf ? 0u : off_y) atIndex:3];
             [e setBytes:&cfg length:sizeof(cfg) atIndex:4];
-            [e dispatchThreadgroups:MTLSizeMake((w->fmt.rows + 3u) / 4u, 1u, 1u)
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(w->fmt.rows) + 3ull) / 4ull), 1u, 1u)
               threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
         } else {
             uint64_t strides[2] = {uint64_t(ld_x), out_ld_y};
@@ -281,7 +281,8 @@ static ftq_status encode_pt_gemm_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w
             [e setBuffer:(yf ? yf : by) offset:(yf ? 0u : off_y) atIndex:3];
             [e setBytes:&cfg length:sizeof(cfg) atIndex:4];
             [e setBytes:strides length:sizeof(strides) atIndex:5];
-            [e dispatchThreadgroups:MTLSizeMake((w->fmt.rows + 3u) / 4u, (batch + 7u) / 8u, 1u)
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(w->fmt.rows) + 3ull) / 4ull),
+                                                NSUInteger((uint64_t(batch) + 7ull) / 8ull), 1u)
               threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
         }
         if (overlap) {
@@ -293,7 +294,8 @@ static ftq_status encode_pt_gemm_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w
             [e setBuffer:by offset:off_y atIndex:1];
             [e setBytes:dims length:sizeof(dims) atIndex:2];
             [e setBytes:strides length:sizeof(strides) atIndex:3];
-            [e dispatchThreadgroups:MTLSizeMake((w->fmt.rows + 15u) / 16u, (batch + 15u) / 16u, 1u)
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(w->fmt.rows) + 15ull) / 16ull),
+                                                NSUInteger((uint64_t(batch) + 15ull) / 16ull), 1u)
               threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
         }
         if (enc_owned) [e endEncoding];
@@ -312,8 +314,9 @@ static ftq_status encode_gemv_f16_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
         return encode_pt_gemv_f16(c, w, cmd, bx, off_x, by, off_y, prec_flags);
     }
     if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
-    if ((prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u)
-        return FTQ_ERROR_UNSUPPORTED;
+    ftq_status prec_st = ftq_internal::validate_exec_and_prec_flags(prec_flags, /*x_is_i8=*/false);
+    if (prec_st != FTQ_OK) return prec_st;
+    if ((prec_flags & FTQ_PREC_STRICT_I8) != 0u) return FTQ_ERROR_UNSUPPORTED;
     const bool allow_fp16 = (prec_flags & FTQ_PREC_ALLOW_FP16) != 0u;
     size_t x_bytes = 0, y_bytes = 0;
     if (!ftq_internal::safe_mul_size((size_t)w->fmt.cols, sizeof(uint16_t), &x_bytes) ||

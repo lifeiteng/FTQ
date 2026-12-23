@@ -1661,18 +1661,35 @@ int ftq_test_metal_passthrough(void) {
                               "Codex H3/Carbon H2: overlapping x/y STRICT_I8 + non-compact y_tok_stride + SKIP_MISSING succeeds");
                         CHECK(p2[3u * (MR + 16u) + 0u] == sent, "Codex H3: SKIP_MISSING sentinel preserved on x/y overlap");
 
-                        /* Verify token 1 landed at y_tok_s (MR+16 floats), matching clean non-overlapping F32 ref */
-                        id<MTLBuffer> b_xclean = [dev newBufferWithBytes:x_orig.data() length:x_orig.size() * 4u options:MTLResourceStorageModeShared];
-                        id<MTLBuffer> b_yclean = [dev newBufferWithLength:T2 * MR * 4u options:MTLResourceStorageModeShared];
+                        /* Verify token 1 landed at y_tok_s (MR+16 floats) and matches IDENTICAL non-overlapping
+                         * STRICT_I8 W8A8 execution bit-for-bit (and differs from F32 on spiked inputs, Codex R2-L1). */
+                        std::vector<float> x_spiked = x_orig;
+                        x_spiked[1u * MK + 0u] = 250.0f; /* Spike amplifies INT8 act quant delta vs F32 */
+                        std::memcpy(b_xy2.contents, x_spiked.data(), x_spiked.size() * 4u);
+                        const float sent2 = p2[3u * (MR + 16u) + 0u];
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt, 0u), &rop) == FTQ_OK,
+                              "Codex H3/R2-L1: spiked overlapping STRICT_I8 succeeds");
+                        CHECK(p2[3u * (MR + 16u) + 0u] == sent2, "Codex H3: SKIP_MISSING sentinel preserved on spiked overlap");
+
+                        id<MTLBuffer> b_xclean = [dev newBufferWithBytes:x_spiked.data() length:x_spiked.size() * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> b_yclean_w8 = [dev newBufferWithLength:T2 * MR * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> b_yclean_f32 = [dev newBufferWithLength:T2 * MR * 4u options:MTLResourceStorageModeShared];
                         ftq_moe_routed_op ref_op{}; ftq_moe_routed_op_init(&ref_op);
                         ref_op.n_tokens = T2; ref_op.top_k = 1u; ref_op.n_x_slots = 1u;
                         ref_op.ids = ftq_buf_mtl((__bridge void *)b_ids2, 0, b_ids2.length);
                         ref_op.x   = ftq_buf_mtl((__bridge void *)b_xclean, 0, b_xclean.length);
-                        ref_op.y   = ftq_buf_mtl((__bridge void *)b_yclean, 0, b_yclean.length);
-                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt, 0u), &ref_op) == FTQ_OK, "H3 clean ref");
-                        const auto *ry = static_cast<const float *>(b_yclean.contents);
-                        CHECK(calc_rel_l2(ry + 1 * MR, p2 + 1u * (MR + 16u), MR) <= 1e-2,
-                              "Codex H3: token 1 landed at y_token_stride_bytes with W8A8 accuracy");
+                        ref_op.y   = ftq_buf_mtl((__bridge void *)b_yclean_w8, 0, b_yclean_w8.length);
+                        ref_op.prec_flags = FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt, 0u), &ref_op) == FTQ_OK, "H3 clean STRICT_I8 ref");
+                        ref_op.y = ftq_buf_mtl((__bridge void *)b_yclean_f32, 0, b_yclean_f32.length);
+                        ref_op.prec_flags = 0u;
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt, 0u), &ref_op) == FTQ_OK, "H3 clean F32 ref");
+                        const auto *ry_w8 = static_cast<const float *>(b_yclean_w8.contents);
+                        const auto *ry_f32 = static_cast<const float *>(b_yclean_f32.contents);
+                        CHECK(std::memcmp(ry_w8 + 1 * MR, p2 + 1u * (MR + 16u), MR * sizeof(float)) == 0,
+                              "Codex H3/R2-L1: overlapping STRICT_I8 matches non-overlapping STRICT_I8 bit-for-bit");
+                        CHECK(calc_rel_l2(ry_f32 + 1 * MR, ry_w8 + 1 * MR, MR) > 1e-4,
+                              "Codex R2-L1: spiked input distinguishes W8A8 from F32");
                     }
                     ftq_moe_table_destroy(mt);
                 }
@@ -1720,8 +1737,239 @@ int ftq_test_metal_passthrough(void) {
                           "Codex H2: final all-safe state publishes PACKED_GLU_PREFILL");
                     ftq_moe_table_destroy(dt);
                 }
+
+                /* 6i. Round-3 regressions: R2-H2 subnormal Policy C, R2-H4 1-blob n_slots=65536, Claude M4 trellis OPT_PT_W8A8,
+                 *     Claude M5 FP16 subnormal scale, R2-M3 shared decode validator, Claude M2 static NVFP4 MoE Policy C,
+                 *     R2-M5 isolated 0.025 per-row threshold + zero/subnormal rows */
+                {
+                    /* Codex R2-H2: NVFP4_MUL 1x16, g=2^-149, bs=1.0 (0x38), payload=0x31*8 -> MUST fail Policy C! */
+                    PtBufSet nv_sub_collapse;
+                    float g_sub = 0.0f;
+                    uint32_t g_sub_bits = 0x00000001u; /* 2^-149 */
+                    std::memcpy(&g_sub, &g_sub_bits, 4u);
+                    ftq_format_init_nvfp4_mul(&nv_sub_collapse.fmt, 1u, 16u, g_sub);
+                    nv_sub_collapse.payload.assign(8u, 0x31u); /* alternating 0.5 (->0 in F32) and 1.5 (->2*2^-149 in F32) */
+                    nv_sub_collapse.scales = { 0x38u };        /* 1.0 */
+                    nv_sub_collapse.build_blob();
+                    ftq_weight *m_subc = nullptr;
+                    CHECK(bind_pt_weight(mctx, nv_sub_collapse, &m_subc) == FTQ_OK, "R2-H2 bind subnormal NVFP4");
+                    ftq_weight_info wis{}; ftq_weight_info_init(&wis);
+                    CHECK(ftq_weight_get_info(m_subc, &wis) == FTQ_OK, "R2-H2 get_info");
+                    CHECK((wis.caps & FTQ_WEIGHT_CAP_PT_APPROX_W8A8) == 0u,
+                          "Codex R2-H2: subnormal collapse 0x31*8 @ g=2^-149 rejected by Policy C");
+                    ftq_weight_destroy(m_subc);
+
+                    /* Codex R2-M5: Isolated 0.025 per-row threshold (tensor rel_l2 <= 0.012, 1 bad row > 0.025 -> reject)
+                     * + clean NVFP4 with all-zero row and subnormal-collapsed-to-zero row */
+                    if (has_w8a8) {
+                        const uint32_t PR = 64u, PK = 1024u;
+                        PtBufSet nv_onebad;
+                        ftq_format_init_nvfp4_mul(&nv_onebad.fmt, PR, PK, 0.25f);
+                        nv_onebad.payload.resize(size_t(PR) * (PK >> 1u));
+                        nv_onebad.scales.resize(size_t(PR) * (PK / 16u));
+                        /* Rows 0..62 copied from clean nv_real; row 63 copied from outlier nv_hard (> 0.025) */
+                        std::memcpy(nv_onebad.payload.data(), nv_real.payload.data(), size_t(PR - 1u) * (PK >> 1u));
+                        std::memcpy(nv_onebad.scales.data(),  nv_real.scales.data(),  size_t(PR - 1u) * (PK / 16u));
+                        std::memcpy(nv_onebad.payload.data() + size_t(PR - 1u) * (PK >> 1u),
+                                    nv_hard.payload.data(), size_t(PK >> 1u));
+                        std::memcpy(nv_onebad.scales.data() + size_t(PR - 1u) * (PK / 16u),
+                                    nv_hard.scales.data(), size_t(PK / 16u));
+                        nv_onebad.build_blob();
+                        ftq_weight *m_ob = nullptr;
+                        CHECK(bind_pt_weight(mctx, nv_onebad, &m_ob) == FTQ_OK, "R2-M5 bind 1-bad-row NVFP4");
+                        ftq_weight_info wi_ob{}; ftq_weight_info_init(&wi_ob);
+                        CHECK(ftq_weight_get_info(m_ob, &wi_ob) == FTQ_OK, "R2-M5 info");
+                        CHECK((wi_ob.caps & FTQ_WEIGHT_CAP_PT_APPROX_W8A8) == 0u,
+                              "Codex R2-M5: isolated single bad row (>0.025) rejects Policy C even when tensor rel_l2 <= 0.012");
+                        ftq_weight_destroy(m_ob);
+
+                        /* Clean NVFP4 with an all-zero row + all-collapsed-to-zero row still passes Policy C cleanly */
+                        PtBufSet nv_zrow = nv_real;
+                        std::memset(nv_zrow.payload.data(), 0, size_t(NK >> 1u)); /* row 0 all zero */
+                        std::memset(nv_zrow.scales.data() + (NK / 16u), 0, size_t(NK / 16u)); /* row 1 zero scales */
+                        nv_zrow.build_blob();
+                        ftq_weight *m_zr = nullptr;
+                        CHECK(bind_pt_weight(mctx, nv_zrow, &m_zr) == FTQ_OK, "R2-M5 bind zero-row NVFP4");
+                        ftq_weight_info wi_zr{}; ftq_weight_info_init(&wi_zr);
+                        CHECK(ftq_weight_get_info(m_zr, &wi_zr) == FTQ_OK &&
+                              (wi_zr.caps & FTQ_WEIGHT_CAP_PT_APPROX_W8A8) != 0u,
+                              "Codex R2-M5: clean NVFP4 with zero rows passes Policy C");
+                        ftq_weight_destroy(m_zr);
+
+                        /* All-collapsed-to-zero subnormal row (0.5 * 2^-149 = 0.0f) binds without NaN/div0 */
+                        PtBufSet nv_subz;
+                        ftq_format_init_nvfp4_mul(&nv_subz.fmt, 1u, 16u, g_sub);
+                        nv_subz.payload.assign(8u, 0x11u); /* all 0.5 -> collapses to 0.0f */
+                        nv_subz.scales = { 0x38u };
+                        nv_subz.build_blob();
+                        ftq_weight *m_sz = nullptr;
+                        CHECK(bind_pt_weight(mctx, nv_subz, &m_sz) == FTQ_OK, "R2-M5 bind subnormal-zero NVFP4");
+                        ftq_weight_destroy(m_sz);
+                    }
+
+                    /* Codex R2-H4: 1-blob buffer + n_slots=65536 -> FTQ_ERROR_BUFFER_TOO_SMALL before any giant sidecar alloc */
+                    {
+                        PtBufSet mx1b = make_mxfp4_tensor(64u, 128u, 670u, true);
+                        id<MTLBuffer> b1 = [dev newBufferWithBytes:mx1b.blob.data() length:mx1b.blob.size() options:MTLResourceStorageModeShared];
+                        ftq_moe_part_desc pd4{}; ftq_moe_part_desc_init(&pd4);
+                        pd4.base = ftq_buf_mtl((__bridge void *)b1, 0, b1.length);
+                        pd4.stride_bytes = mx1b.blob.size();
+                        ftq_moe_table_desc td4{}; ftq_moe_table_desc_init(&td4);
+                        td4.mode = FTQ_MOE_TABLE_STATIC; td4.n_slots = 65536u; td4.n_parts = 1u; td4.parts = &pd4;
+                        ftq_moe_table *t4 = nullptr;
+                        CHECK(ftq_moe_table_create(mctx, &td4, &t4) == FTQ_ERROR_BUFFER_TOO_SMALL,
+                              "Codex R2-H4: 1-blob + n_slots=65536 (strided) -> BUFFER_TOO_SMALL without giant alloc");
+                        pd4.stride_bytes = 0u;
+                        CHECK(ftq_moe_table_create(mctx, &td4, &t4) == FTQ_ERROR_BUFFER_TOO_SMALL,
+                              "Codex R2-H4: 1-blob + n_slots=65536 (packed) -> BUFFER_TOO_SMALL without giant alloc");
+                    }
+
+                    /* Claude M4: Dynamic Metal table with OPT_PT_W8A8 rejects any trellis part with UNSUPPORTED */
+                    if (has_w8a8) {
+                        id<MTLBuffer> tmp_b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                        ftq_buf ck4 = ftq_buf_mtl((__bridge void *)tmp_b, 0, tmp_b.length);
+                        ftq_moe_part_desc m4_parts[2];
+                        ftq_moe_part_desc_init(&m4_parts[0]);
+                        ftq_moe_part_desc_init(&m4_parts[1]);
+                        ftq_moe_class_desc_init_passthrough(&m4_parts[0].cls, 64u, 128u, FTQ_PT_E2M1_MXFP4, FTQ_SCALE_E8M0, 1u, 32u);
+                        /* Part 1 is trellis (flags == 0) */
+                        m4_parts[1].cls.rows = 64u; m4_parts[1].cls.cols = 128u;
+                        m4_parts[1].cls.rate_q3 = 32u; m4_parts[1].cls.lut_kind = FTQ_LUT_INT8_1024;
+                        m4_parts[1].cls.scale_kind = FTQ_SCALE_FP32;
+                        ftq_moe_table_desc m4_td{}; ftq_moe_table_desc_init(&m4_td);
+                        m4_td.mode = FTQ_MOE_TABLE_DYNAMIC; m4_td.flags = FTQ_MOE_TABLE_OPT_PT_W8A8;
+                        m4_td.n_slots = 2u; m4_td.n_parts = 2u; m4_td.parts = m4_parts;
+                        m4_td.n_chunks = 1u; m4_td.chunks = &ck4;
+                        ftq_moe_table *m4_t = nullptr;
+                        CHECK(ftq_moe_table_create(mctx, &m4_td, &m4_t) == FTQ_ERROR_UNSUPPORTED,
+                              "Claude M4: dynamic OPT_PT_W8A8 rejects mixed PT+trellis bundle");
+                    }
+
+                    /* Claude M5: Bit-exact FP16 subnormal block scale (0x0001 = 2^-24) decode parity */
+                    {
+                        PtBufSet f8_hsub;
+                        ftq_format_init_fp8(&f8_hsub.fmt, 1u, 4u, FTQ_SCALE_FP16, 1u, 0u);
+                        f8_hsub.payload = { 0x38u, 0x31u, 0x7Eu, 0xB8u }; /* 1.0, 0.5625, 448.0, -1.0 */
+                        uint16_t hsub = 0x0001u; /* 2^-24 */
+                        f8_hsub.scales.resize(2u);
+                        std::memcpy(f8_hsub.scales.data(), &hsub, 2u);
+                        f8_hsub.build_blob();
+                        ftq_weight *mh = nullptr, *ch = nullptr;
+                        CHECK(bind_pt_weight(mctx, f8_hsub, &mh) == FTQ_OK && bind_pt_weight(cctx, f8_hsub, &ch) == FTQ_OK, "M5 bind");
+                        id<MTLBuffer> bhd = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+                        uint32_t cr[4] = {}, mg[4] = {};
+                        ftq_decode_op dop{}; ftq_decode_op_init(&dop);
+                        dop.domain = FTQ_DOMAIN_LOGICAL; dop.dst_dtype = FTQ_DTYPE_F32;
+                        dop.dst = ftq_buf_ptr(cr, 16u);
+                        CHECK(ftq_decode(cctx, &cmd_c, ch, &dop) == FTQ_OK, "M5 cpu decode");
+                        dop.dst = ftq_buf_mtl((__bridge void *)bhd, 0, 16u);
+                        CHECK(ftq_decode(mctx, &cmd_m, mh, &dop) == FTQ_OK, "M5 metal decode");
+                        std::memcpy(mg, bhd.contents, 16u);
+                        CHECK(std::memcmp(cr, mg, 16u) == 0, "Claude M5: FP16 subnormal scale 0x0001 bit-exact CPU/Metal");
+                        ftq_weight_destroy(mh); ftq_weight_destroy(ch);
+                    }
+
+                    /* Codex R2-M3: Shared metal_pt_validate_decode_desc() consistency (op_check vs ftq_decode) */
+                    {
+                        PtBufSet f8_d = make_fp8_tensor(4u, 16u, FTQ_SCALE_FP32, 1u, 0u, 680u);
+                        ftq_weight *md = nullptr;
+                        CHECK(bind_pt_weight(mctx, f8_d, &md) == FTQ_OK, "R2-M3 bind");
+                        id<MTLBuffer> bdst = [dev newBufferWithLength:4 * 16 * 4 options:MTLResourceStorageModeShared];
+                        ftq_decode_op dop{}; ftq_decode_op_init(&dop);
+                        dop.domain = FTQ_DOMAIN_LOGICAL; dop.dst_dtype = FTQ_DTYPE_F32;
+                        dop.dst = ftq_buf_mtl((__bridge void *)bdst, 0, bdst.length);
+                        dop.tile_row_begin = 2u; dop.tile_row_end = 1u;
+                        ftq_op_check_arg ca{}; ftq_op_check_arg_init(&ca, FTQ_OP_DECODE);
+                        ca.weight = md; ca.op_desc = &dop;
+                        ftq_op_requirements rq{}; ftq_op_requirements_init(&rq);
+                        CHECK(ftq_op_check(mctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                              rq.reject_reason == FTQ_ERROR_INVALID_ARG,
+                              "Codex R2-M3: op_check(tile_row_begin=2,end=1) -> INVALID_ARG");
+                        CHECK(ftq_decode(mctx, &cmd_m, md, &dop) == FTQ_ERROR_INVALID_ARG,
+                              "Codex R2-M3: ftq_decode(tile_row_begin=2,end=1) -> INVALID_ARG");
+                        dop.tile_row_begin = 0u; dop.tile_row_end = 0u;
+                        dop.dst_row_stride_bytes = 4u; /* too small for 16 floats (64B) */
+                        ftq_status exec_st = ftq_decode(mctx, &cmd_m, md, &dop);
+                        CHECK(exec_st != FTQ_OK, "Codex R2-M3: ftq_decode(dst_row_stride_bytes=4) rejected");
+                        CHECK(ftq_op_check(mctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                              rq.reject_reason == exec_st,
+                              "Codex R2-M3: op_check(dst_row_stride_bytes=4) matches ftq_decode reject_reason");
+                        ftq_weight_destroy(md);
+                    }
+
+                    /* Claude M2: Static NVFP4 MoE Policy C (all-clean -> W8A8 <= 1.5e-2; 1 outlier -> F32/FP16 fallback) */
+                    if (has_w8a8) {
+                        const size_t nv_st = (std::max(nv_real.blob.size(), nv_hard.blob.size()) + 15u) & ~size_t(15u);
+                        /* All-clean 2-expert static NVFP4 MoE */
+                        id<MTLBuffer> b_clean = [dev newBufferWithLength:2u * nv_st options:MTLResourceStorageModeShared];
+                        std::memcpy(b_clean.contents, nv_real.blob.data(), nv_real.blob.size());
+                        std::memcpy(static_cast<uint8_t *>(b_clean.contents) + nv_st, nv_real.blob.data(), nv_real.blob.size());
+                        ftq_moe_part_desc pdc{}; ftq_moe_part_desc_init(&pdc);
+                        pdc.base = ftq_buf_mtl((__bridge void *)b_clean, 0, b_clean.length); pdc.stride_bytes = nv_st;
+                        ftq_moe_table_desc tdc{}; ftq_moe_table_desc_init(&tdc);
+                        tdc.mode = FTQ_MOE_TABLE_STATIC; tdc.n_slots = 2u; tdc.n_parts = 1u; tdc.parts = &pdc;
+                        ftq_moe_table *mt_clean = nullptr;
+                        CHECK(ftq_moe_table_create(mctx, &tdc, &mt_clean) == FTQ_OK, "Claude M2 clean NVFP4 MoE create");
+                        ftq_moe_table_info ic{}; ftq_moe_table_info_init(&ic);
+                        CHECK(ftq_moe_table_get_info(mt_clean, 0u, &ic) == FTQ_OK &&
+                              (ic.caps & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u,
+                              "Claude M2: all-clean static NVFP4 MoE sets FTQ_MOE_CAP_W8A8_ELIGIBLE");
+
+                        const uint32_t MT = 16u;
+                        std::vector<int32_t> mids(MT);
+                        for (uint32_t t = 0u; t < MT; ++t) mids[t] = int32_t(t & 1u);
+                        id<MTLBuffer> bm_i = [dev newBufferWithBytes:mids.data() length:MT * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bm_x = [dev newBufferWithBytes:xv.data() length:MT * NK * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bm_y = [dev newBufferWithLength:MT * NR * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bm_yr = [dev newBufferWithLength:MT * NR * 4u options:MTLResourceStorageModeShared];
+                        ftq_moe_routed_op mop{}; ftq_moe_routed_op_init(&mop);
+                        mop.n_tokens = MT; mop.top_k = 1u; mop.n_x_slots = 1u;
+                        mop.ids = ftq_buf_mtl((__bridge void *)bm_i, 0, bm_i.length);
+                        mop.x   = ftq_buf_mtl((__bridge void *)bm_x, 0, bm_x.length);
+                        mop.y   = ftq_buf_mtl((__bridge void *)bm_y, 0, bm_y.length);
+                        mop.prec_flags = FTQ_PREC_ALLOW_W8A8;
+                        ftq_op_check_arg mca{}; ftq_op_check_arg_init(&mca, FTQ_OP_MOE_ROUTED);
+                        mca.moe_proj = ftq_proj(mt_clean, 0u); mca.op_desc = &mop;
+                        ftq_op_requirements mrq{}; ftq_op_requirements_init(&mrq);
+                        CHECK(ftq_op_check(mctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
+                              mrq.selected_path == FTQ_PATH_PASSTHROUGH_W8A8_MMA,
+                              "Claude M2: all-clean static NVFP4 MoE selects W8A8");
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt_clean, 0u), &mop) == FTQ_OK, "Claude M2 clean W8A8 exec");
+                        mop.prec_flags = 0u; mop.y = ftq_buf_mtl((__bridge void *)bm_yr, 0, bm_yr.length);
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt_clean, 0u), &mop) == FTQ_OK, "Claude M2 clean F32 ref");
+                        CHECK(calc_rel_l2(static_cast<const float *>(bm_yr.contents),
+                                          static_cast<const float *>(bm_y.contents), size_t(MT) * NR) <= 1.5e-2,
+                              "Claude M2: static NVFP4 MoE W8A8 rel_l2 <= 1.50e-2");
+
+                        /* 1 outlier expert disables W8A8 for entire part */
+                        id<MTLBuffer> b_mix = [dev newBufferWithLength:2u * nv_st options:MTLResourceStorageModeShared];
+                        std::memcpy(b_mix.contents, nv_real.blob.data(), nv_real.blob.size());
+                        std::memcpy(static_cast<uint8_t *>(b_mix.contents) + nv_st, nv_hard.blob.data(), nv_hard.blob.size());
+                        pdc.base = ftq_buf_mtl((__bridge void *)b_mix, 0, b_mix.length);
+                        ftq_moe_table *mt_mix = nullptr;
+                        CHECK(ftq_moe_table_create(mctx, &tdc, &mt_mix) == FTQ_OK, "Claude M2 mixed NVFP4 MoE create");
+                        ftq_moe_table_info im{}; ftq_moe_table_info_init(&im);
+                        CHECK(ftq_moe_table_get_info(mt_mix, 0u, &im) == FTQ_OK &&
+                              (im.caps & FTQ_MOE_CAP_W8A8_ELIGIBLE) == 0u,
+                              "Claude M2: 1 outlier expert clears FTQ_MOE_CAP_W8A8_ELIGIBLE for whole part");
+                        mca.moe_proj = ftq_proj(mt_mix, 0u);
+                        mop.prec_flags = FTQ_PREC_ALLOW_W8A8;
+                        CHECK(ftq_op_check(mctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
+                              mrq.selected_path == FTQ_PATH_PASSTHROUGH_F32,
+                              "Claude M2: 1 outlier expert falls back to F32 under ALLOW_W8A8 alone");
+                        mop.prec_flags = FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
+                        CHECK(ftq_op_check(mctx, &mca, &mrq) == FTQ_OK && mrq.supported == 0u &&
+                              mrq.reject_reason == FTQ_ERROR_UNSUPPORTED,
+                              "Claude M2: 1 outlier expert rejects STRICT_I8 | ALLOW_W8A8");
+
+                        ftq_moe_table_destroy(mt_clean);
+                        ftq_moe_table_destroy(mt_mix);
+                    }
+                }
             }
-            printf("[PASS] 6. Round-2 regressions (B1/H1/H2/H3/H5/H6/H7/H8/H9/M1/M2/M5/M7) & NVFP4-I8 Policy C verified\n");
+            printf("[PASS] 6. Round-2/3 regressions (B1/H1-H9/R2-H1-H4/M1-M7/Claude M1-M5) & NVFP4-I8 Policy C verified\n");
+
+            }
 
             /* 5b. End-to-end M5 Ultra benchmarks (N=4096, K=4096, M in {1, 64, 512}) */
             if (std::getenv("FTQ_METAL_PT_BENCH") != nullptr) {

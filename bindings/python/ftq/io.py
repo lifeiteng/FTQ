@@ -457,11 +457,25 @@ class SafetensorsWriter:
 
         scheduled: List[tuple] = []
         cursor = 0
+        pad_idx = 0
 
         def _emit(item: tuple) -> None:
             nonlocal cursor
             scheduled.append(item)
             cursor += len(item[6])
+
+        def _emit_pad_to(req_align: int) -> None:
+            nonlocal pad_idx
+            rem = cursor % req_align
+            if rem == 0:
+                return
+            pad_bytes = req_align - rem
+            while True:
+                pad_key = f"__ftq_align_pad_{pad_idx}__"
+                pad_idx += 1
+                if pad_key not in self._phys_keys:
+                    break
+            _emit((3, 0, -1, pad_key, "U8", [pad_bytes], b"\x00" * pad_bytes))
 
         # 1. Drain 8B-aligned-length chunks first, then any unusual unaligned 8B chunks.
         while buckets_aligned[8]:
@@ -472,6 +486,7 @@ class SafetensorsWriter:
                 if sp is not None:
                     _emit(sp)
                     continue
+                _emit_pad_to(8)
             _emit(buckets_unaligned[8].pop(0))
 
         # 2. Drain 4B-aligned-length chunks while cursor % 4 == 0.
@@ -481,18 +496,20 @@ class SafetensorsWriter:
                 if sp is not None:
                     _emit(sp)
                     continue
+                _emit_pad_to(4)
             _emit(buckets_aligned[4].pop(0))
 
-        # 3. Drain non-4B-multiple 4B chunks, using 2B/1B chunks as zero-gap spacers to realign.
+        # 3. Drain non-4B-multiple 4B chunks, using 2B/1B chunks (or explicit zero-byte pad) to realign.
         while buckets_unaligned[4]:
             if (cursor % 4) != 0:
                 sp = _pop_exact_spacer(4, cursor, (2, 1)) or _pop_any_spacer(cursor, (2, 1))
                 if sp is not None:
                     _emit(sp)
                     continue
+                _emit_pad_to(4)
             _emit(buckets_unaligned[4].pop(0))
 
-        # 4. Drain remaining 2B chunks, realigning with 1B spacers if needed.
+        # 4. Drain remaining 2B chunks, realigning with 1B spacers (or explicit zero-byte pad) if needed.
         for pool in (buckets_aligned[2], buckets_unaligned[2]):
             while pool:
                 if (cursor % 2) != 0:
@@ -500,6 +517,7 @@ class SafetensorsWriter:
                     if sp is not None:
                         _emit(sp)
                         continue
+                    _emit_pad_to(2)
                 _emit(pool.pop(0))
 
         # 5. Drain remaining 1B chunks in insertion order.

@@ -160,22 +160,24 @@ Wire and container rules are specified in [FORMAT.md](FORMAT.md#7-native-fp4--fp
 | `prec_flags` | Pass-Through Dispatch Behavior |
 |---|---|
 | `FTQ_PREC_F32` (`0`) | Exact Layer-4 F32 |
-| `FTQ_PREC_ALLOW_FP16` | Safe FP16 MMA when `pt_fp16_safe && pipeline_ok`, else F32 |
-| `FTQ_PREC_ALLOW_W8A8` | Eligible W8A8 (`FTQ_WEIGHT_CAP_PT_EXACT_I8`, or `FTQ_WEIGHT_CAP_PT_APPROX_W8A8` when enabled by policy), **else F32** (`ALLOW_W8A8` never implies FP16) |
+| `FTQ_PREC_ALLOW_FP16` | Safe FP16 MMA when `pt_fp16_safe && pipeline_ok` (and batch threshold is met), else F32 |
+| `FTQ_PREC_ALLOW_W8A8` | Eligible W8A8 (`FTQ_WEIGHT_CAP_PT_EXACT_I8`, or `FTQ_WEIGHT_CAP_PT_APPROX_W8A8` when enabled by policy, and batch threshold is met), **else F32** (`ALLOW_W8A8` never implies FP16) |
 | `FTQ_PREC_ALLOW_W8A8 \| FTQ_PREC_ALLOW_FP16` | Eligible W8A8, else safe FP16 MMA (`pt_fp16_safe`), else F32 |
 | `FTQ_PREC_STRICT_I8` alone | `FTQ_ERROR_INVALID_ARG` |
 | `FTQ_PREC_STRICT_I8 \| FTQ_PREC_ALLOW_W8A8` | Accepted **only** for lossless native INT8 (`FTQ_WEIGHT_CAP_PT_EXACT_I8` MXFP4); rejects FP8, non-exact MXFP4, and approximate NVFP4 with `FTQ_ERROR_UNSUPPORTED` |
 | Unknown / inapplicable flags (incl. `KEEP_ROTATED`, `PADDED`) | `FTQ_ERROR_UNSUPPORTED` |
 
+Metal pass-through batch thresholds (default execution mode): dense W8A8 requires `batch >= 16`, dense FP16 MMA requires `batch > 8`, and routed MoE (`OUT_SLOTS`, not `WEIGHTED_REDUCE`) uses grouped W8A8/FP16 MMA when `n_tokens * top_k > max_slots || n_tokens >= 16`; smaller batches execute the exact Layer-4 F32 path (unless `STRICT_I8` is set, which requires an eligible W8A8 pipeline directly).
+
 ### 4.3 Phase 1 Backend Capability Matrix
 
 | Operation / Feature | CPU | Apple Metal | CUDA / Vulkan / WebGPU |
 |---|---|---|---|
-| `ftq_weight_bind` (blob & sections) | Full (zero-copy or `FTQ_BIND_COPY`) | Full (shared `MTLBuffer` zero-copy for blob & sections, or `FTQ_BIND_COPY`) | `FTQ_ERROR_UNSUPPORTED` (central gate + first-line guards) |
-| `ftq_linear` `F32 → F32` | Full (`beta`, slices, scattered, `GLU_*`, `EXT_UP`, `PACKED_GATE_UP`, `BIAS_*`) | Full (`beta == 0`, full rows, non-scattered, `GLU_*`, `PACKED_GATE_UP`, `EXT_UP`, `BIAS_*`; batched FP32 for `batch > 8`; `TM=32 × TN=64` FP16 `matmul2d` with `scale_dot` flush) | `FTQ_ERROR_UNSUPPORTED` |
+| `ftq_weight_bind` (blob & sections) | Full (zero-copy or `FTQ_BIND_COPY`) | Full (shared `MTLBuffer` zero-copy for blobs; `FTQ_BIND_FROM_SECTIONS` stages into owned Metal buffers) | `FTQ_ERROR_UNSUPPORTED` (central gate + first-line guards) |
+| `ftq_linear` `F32 → F32` | Full (`beta`, slices, scattered, `GLU_*`, `EXT_UP`, `PACKED_GATE_UP`, `BIAS_BCAST` / `BIAS_FULL`; excludes `FTQ_BIAS_EXPERT`) | Full (`beta == 0`, full rows, non-scattered, `GLU_*`, `PACKED_GATE_UP`, `EXT_UP`, `BIAS_*`; batched FP32 for `batch > 8`; `TM=32 × TN=64` FP16 `matmul2d` with `scale_dot` flush) | `FTQ_ERROR_UNSUPPORTED` |
 | `ftq_linear` `F16 → F16` | Full | `batch == 1`, `epilogue == NULL` | `FTQ_ERROR_UNSUPPORTED` |
 | `ftq_linear` `I8` / `BLOCK_I8` inputs | Supported | `FTQ_ERROR_UNSUPPORTED` | `FTQ_ERROR_UNSUPPORTED` |
-| Metal W8A8 sidecars (`hasTensor` only) | N/A | Zero-payload-copy `MXFP4-I8` (`e_max <= 252`, `pad_k_i8 = align_up(cols, 64) <= 133120`); **`NVFP4-I8` Policy C adaptive bind-time gate** (`kMetalPtEnableNvfp4ApproxW8A8 = true`, `kMetalPtNvfp4MaxTensorRelL2 = 0.012`, `kMetalPtNvfp4MaxRowRelL2 = 0.025` in `src/metal/ftq_metal_pt_helpers.hpp`): enables `FTQ_WEIGHT_CAP_PT_APPROX_W8A8` under `FTQ_PREC_ALLOW_W8A8` for **dense & static MoE** only when `weight_rel_l2 <= 0.012 && max_row_w_rel <= 0.025` (computed inside the existing `f64` refit loop at zero extra memory pass); outlier tensors automatically stay on FP16/F32, and dynamic `FTQ_MOE_TABLE_OPT_PT_W8A8` remains disallowed for NVFP4 | N/A |
+| Metal W8A8 sidecars (`hasTensor` only) | N/A | Zero-payload-copy `MXFP4-I8` (`e_max <= 252`, `pad_k_i8 = align_up(cols, 64) <= 133120`); **`NVFP4-I8` Policy C adaptive bind-time gate** (`kMetalPtEnableNvfp4ApproxW8A8 = true`, `kMetalPtNvfp4MaxTensorRelL2 = 0.012`, `kMetalPtNvfp4MaxRowRelL2 = 0.025` in `src/metal/ftq_metal_pt_helpers.hpp`): enables dense `FTQ_WEIGHT_CAP_PT_APPROX_W8A8` (and static MoE `FTQ_MOE_CAP_W8A8_ELIGIBLE`) under `FTQ_PREC_ALLOW_W8A8` only when `weight_rel_l2 <= 0.012 && max_row_w_rel <= 0.025` (computed inside the existing `f64` refit loop at zero extra memory pass); outlier tensors automatically stay on FP16/F32, and dynamic `FTQ_MOE_TABLE_OPT_PT_W8A8` remains disallowed for NVFP4 | N/A |
 | `ftq_moe_table` (static & dynamic, blob-backed) | Full (PT wildcard locks on slot 0; rejects `FTQ_MOE_TABLE_OPT_PT_W8A8` with `FTQ_ERROR_UNSUPPORTED`) | Full (80-byte `MetalMoePtSlot` with 3-way mirrors + layout-agnostic `slot_valid_buf` + `MTLBarrierScopeBuffers`; dynamic PT defaults to FP16/F32 unless `FTQ_MOE_TABLE_OPT_PT_W8A8` is set for exact `MXFP4`; dynamic `NVFP4` rejects `OPT_PT_W8A8` with `FTQ_ERROR_UNSUPPORTED`) | `FTQ_ERROR_UNSUPPORTED` |
 | `ftq_moe_routed` `OUT_SLOTS` | Full (`F32` / `F16` / `BLOCK_I8`) | `F32`, `beta == 0`, full rows, epilogue supported (no `EXT_UP`, no sticky `status`) | `FTQ_ERROR_UNSUPPORTED` |
 | `ftq_moe_routed` `WEIGHTED_REDUCE` | Full | `F32`, `beta == 0`, full rows, **no epilogue, no `FTQ_MOE_SKIP_MISSING`, no `FTQ_MOE_KEEP_ROT_OUT`, `y_slot_stride_bytes == 0`** | `FTQ_ERROR_UNSUPPORTED` |

@@ -281,9 +281,9 @@ static float pt_dot_row_f32(const ftq_tensor *t, uint32_t row, const float *x) {
             const uint32_t c0 = b * 16u;
             const uint32_t c1 = pt_block_end(c0, 16u, cols);
             const uint8_t sb = rs[b];
-            const float bs = pt_decode_nvfp4_scale(sb);
 #if FTQ_PT_USE_NEON && defined(__aarch64__)
             if ((c1 - c0) == 16u) {
+                const float bs = pt_decode_nvfp4_scale(sb);
                 acc += neon_dot_nvfp4_f64_16(w_row + (c0 >> 1), bs, g, is_div, x + c0);
                 continue;
             }

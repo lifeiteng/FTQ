@@ -486,22 +486,19 @@ static inline bool metal_pt_build_nvfp4_sidecar(const ftq_format &fmt, const uin
                     const uint8_t byte = rp[c >> 1u];
                     const uint8_t code = (c & 1u) ? (byte >> 4u) : (byte & 0x0Fu);
                     if ((code & 7u) != 0u) {
-                        nz = true;
-                        /* Layer-2 non-finite guard on non-zero elements */
+                        /* Layer-2 F32 reference weight (captures exact F32 rounding & subnormal collapse). */
                         const float wf = metal_pt_nvfp4_dequant_elem(code, rs[b], fmt.fine_delta, is_div);
                         if (!std::isfinite(wf)) {
                             out_mb->clear();
                             out_row_scales->clear();
                             return false;
                         }
-                        const double w_exact = double(kMetalPtE2M1F32[code]) * double(sb) * g_eff;
-                        if (!std::isfinite(w_exact)) {
-                            out_mb->clear();
-                            out_row_scales->clear();
-                            return false;
+                        const double w_ref = double(wf);
+                        if (w_ref != 0.0) {
+                            nz = true;
+                            row_amax = std::fmax(row_amax, std::fabs(w_ref));
+                            row_w2 += w_ref * w_ref;
                         }
-                        row_amax = std::fmax(row_amax, std::fabs(w_exact));
-                        row_w2 += w_exact * w_exact;
                     }
                 }
             }
@@ -543,7 +540,7 @@ static inline bool metal_pt_build_nvfp4_sidecar(const ftq_format &fmt, const uin
             }
         }
 
-        /* Deterministic ascending-k f64 least-squares refit */
+        /* Deterministic ascending-k f64 least-squares refit against normative Layer-2 F32 weights */
         double num = 0.0, den = 0.0;
         for (uint32_t c = 0u; c < cols; ++c) {
             const uint32_t b = c >> 4u;
@@ -553,8 +550,8 @@ static inline bool metal_pt_build_nvfp4_sidecar(const ftq_format &fmt, const uin
             const uint32_t prod = uint32_t(kMetalPtE2M1MagX2[code & 7u]) * uint32_t(dst_mb[b]);
             const uint32_t qmag = std::min<uint32_t>((prod + 8u) >> 4u, 127u);
             const int32_t q_i8 = (code & 8u) ? -int32_t(qmag) : int32_t(qmag);
-            const double w_exact = double(kMetalPtE2M1F32[code]) * eff_bscale[b];
-            num += double(q_i8) * w_exact;
+            const double w_ref = double(metal_pt_nvfp4_dequant_elem(code, rs[b], fmt.fine_delta, is_div));
+            num += double(q_i8) * w_ref;
             den += double(q_i8) * double(q_i8);
         }
         if (!(den > 0.0)) {
@@ -651,7 +648,7 @@ static inline ftq_status metal_pt_resolve_plan(uint32_t prec_flags,
     }
 
     /* ALLOW_FP16 is an independent permission bit: ALLOW_W8A8 alone NEVER falls back to FP16. */
-    if (allow_fp16 && allow_fp16_batch && pt_fp16_safe && fp16_pipe_ok) {
+    if (allow_fp16 && eff_fp16_batch && pt_fp16_safe && fp16_pipe_ok) {
         out_plan->kind = MetalPtExecKind::Fp16Mma;
         out_plan->selected_path = FTQ_PATH_PASSTHROUGH_FP16_MMA;
         return FTQ_OK;

@@ -1866,14 +1866,14 @@ kernel void pt_decode_i8(device const uchar *payload [[buffer(0)]],
 
         if (e_max < 0) {
             if (tid == 0u) dst_scales_u32[r] = 0u;
-            for (uint c = tid; c < cfg.cols; c += 256u) dst_q8[dst_off + c] = 0;
+            for (ulong c = tid; c < ulong(cfg.cols); c += 256ull) dst_q8[dst_off + c] = 0;
             return;
         }
         if (e_max <= 254) {
             uint local_ok = 1u;
             for (uint b = tid; b < n_sblocks; b += 256u) {
                 uint c0 = b * 32u;
-                uint c1 = min(c0 + 32u, cfg.cols);
+                uint c1 = c0 + min(32u, cfg.cols - c0);
                 bool nz = false;
                 for (uint c = c0; c < c1; ++c) {
                     uchar byte = rp[c >> 1u];
@@ -1906,7 +1906,7 @@ kernel void pt_decode_i8(device const uchar *payload [[buffer(0)]],
                 if (tid == 0u) {
                     dst_scales_u32[r] = (e_max < 5) ? (1u << uint(18 + e_max)) : (uint(e_max - 4) << 23u);
                 }
-                for (uint c = tid; c < cfg.cols; c += 256u) {
+                for (ulong c = tid; c < ulong(cfg.cols); c += 256ull) {
                     uchar byte = rp[c >> 1u];
                     uchar code = (c & 1u) ? (byte >> 4u) : (byte & 0x0Fu);
                     if ((code & 7u) == 0u) {
@@ -1924,8 +1924,8 @@ kernel void pt_decode_i8(device const uchar *payload [[buffer(0)]],
 
     /* Absmax fallback (pt_sym_i8_row_scale_and_quant) */
     uint local_amax = 0u;
-    for (uint c = tid; c < cfg.cols; c += 256u) {
-        uint wb = pt_decode_elem_f32_bits(payload, scales, r, c, cfg.cols, cfg.pt_kind, cfg.scale_kind,
+    for (ulong c = tid; c < ulong(cfg.cols); c += 256ull) {
+        uint wb = pt_decode_elem_f32_bits(payload, scales, r, uint(c), cfg.cols, cfg.pt_kind, cfg.scale_kind,
                                           cfg.eff_br, cfg.eff_bc, cfg.scale_cols, cfg.global_scale);
         local_amax = max(local_amax, wb & 0x7FFFFFFFu);
     }
@@ -1937,13 +1937,13 @@ kernel void pt_decode_i8(device const uchar *payload [[buffer(0)]],
 
     if (amax_u == 0u) {
         if (tid == 0u) dst_scales_u32[r] = 0u;
-        for (uint c = tid; c < cfg.cols; c += 256u) dst_q8[dst_off + c] = 0;
+        for (ulong c = tid; c < ulong(cfg.cols); c += 256ull) dst_q8[dst_off + c] = 0;
         return;
     }
     if (amax_u <= 63u) { /* Tiny-amax underflow guard: amax > 0 && float(amax / 127.0) == 0.0f */
         if (tid == 0u) dst_scales_u32[r] = 0x00000001u;
-        for (uint c = tid; c < cfg.cols; c += 256u) {
-            uint wb = pt_decode_elem_f32_bits(payload, scales, r, c, cfg.cols, cfg.pt_kind, cfg.scale_kind,
+        for (ulong c = tid; c < ulong(cfg.cols); c += 256ull) {
+            uint wb = pt_decode_elem_f32_bits(payload, scales, r, uint(c), cfg.cols, cfg.pt_kind, cfg.scale_kind,
                                               cfg.eff_br, cfg.eff_bc, cfg.scale_cols, cfg.global_scale);
             int mag = int(wb & 0x7FFFFFFFu);
             if (mag > 127) mag = 127;
@@ -1960,8 +1960,8 @@ kernel void pt_decode_i8(device const uchar *payload [[buffer(0)]],
         float sc_b = q_hi + rem / 127.0f;
         dst_scales_u32[r] = as_type<uint>(ldexp_pow2_f32(sc_b, -shift));
     }
-    for (uint c = tid; c < cfg.cols; c += 256u) {
-        uint wb = pt_decode_elem_f32_bits(payload, scales, r, c, cfg.cols, cfg.pt_kind, cfg.scale_kind,
+    for (ulong c = tid; c < ulong(cfg.cols); c += 256ull) {
+        uint wb = pt_decode_elem_f32_bits(payload, scales, r, uint(c), cfg.cols, cfg.pt_kind, cfg.scale_kind,
                                           cfg.eff_br, cfg.eff_bc, cfg.scale_cols, cfg.global_scale);
         float w_b = ldexp_pow2_f32(as_type<float>(wb), shift);
         int q = clamp(int(quant_i8_exact_ratio(w_b, amax_b)), -127, 127);
@@ -3483,11 +3483,7 @@ kernel void pt_gemm_f16_tensor_nvfp4_k16(device const uchar *payload [[buffer(0)
         auto tC = tensor(C_blk_sm, dextents<int32_t, 2>(64, int(valid_m)), array<int, 2>({1, 64}));
         cT.store(tC);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float bs = 0.0f;
-        if (r_abs < cfg.rows) {
-            float sb = pt_e4m3_to_f32(scales[s_row_off + step]);
-            bs = is_div ? (sb / cfg.global_scale) : (sb * cfg.global_scale);
-        }
+        float bs = (r_abs < cfg.rows) ? pt_fold_nvfp4_scale_f32(scales[s_row_off + step], cfg.global_scale, is_div) : 0.0f;
         #pragma unroll
         for (uint i = 0u; i < 16u; ++i) {
             uint m = m_off + 2u * i;

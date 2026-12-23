@@ -650,8 +650,10 @@ static inline bool pt_dst_overlaps_weight(const ftq_metal_tensor *w, Buffer bd, 
     return false;
 }
 
-static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
-                                        const ftq_decode_op *op) {
+ftq_status metal_pt_validate_decode_desc(const ftq_metal_tensor *w, const ftq_decode_op *op,
+                                         ptrdiff_t *out_eff_stride, uint32_t *out_stride_elems,
+                                         size_t *out_dst_span, size_t *out_sc_span) {
+    if (!w || !w->pt.is_pt || !op) return FTQ_ERROR_INVALID_ARG;
     if (op->domain != FTQ_DOMAIN_LOGICAL && op->domain != FTQ_DOMAIN_STORED) return FTQ_ERROR_INVALID_ARG;
     if (op->flags != 0u) return FTQ_ERROR_UNSUPPORTED;
     if (op->tile_row_end != 0u && op->tile_row_begin > op->tile_row_end) return FTQ_ERROR_INVALID_ARG;
@@ -662,20 +664,59 @@ static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor
     const uint32_t out_rows = w->fmt.rows;
     const uint32_t out_cols = w->fmt.cols;
 
+    if (op->dst_dtype == FTQ_DTYPE_I8) {
+        if (op->domain != FTQ_DOMAIN_STORED || !metal_pt_is_decode_i8_safe(w)) return FTQ_ERROR_UNSUPPORTED;
+        const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
+            ? ptrdiff_t(size_t(out_cols) * sizeof(int8_t))
+            : ptrdiff_t(op->dst_row_stride_bytes);
+        ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(int8_t), out_cols, out_rows);
+        if (st != FTQ_OK) return st;
+        if (uint64_t(eff_stride) > UINT32_MAX) return FTQ_ERROR_BAD_SHAPE;
+        size_t dst_span = 0u, sc_span = 0u;
+        if (!compute_2d_span(out_rows, out_cols, sizeof(int8_t), eff_stride, &dst_span) ||
+            !ftq_internal::safe_mul_size(size_t(out_rows), sizeof(float), &sc_span)) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+        if (out_eff_stride) *out_eff_stride = eff_stride;
+        if (out_stride_elems) *out_stride_elems = uint32_t(eff_stride);
+        if (out_dst_span) *out_dst_span = dst_span;
+        if (out_sc_span) *out_sc_span = sc_span;
+        return FTQ_OK;
+    }
+
+    if (op->dst_scales.handle != 0u || op->dst_scales.offset != 0u || op->dst_scales.size != 0u) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    if (op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16) return FTQ_ERROR_UNSUPPORTED;
+    const size_t elem_sz = (op->dst_dtype == FTQ_DTYPE_F32) ? sizeof(float) : sizeof(uint16_t);
+    const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
+        ? ptrdiff_t(size_t(out_cols) * elem_sz)
+        : ptrdiff_t(op->dst_row_stride_bytes);
+    ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, elem_sz, out_cols, out_rows);
+    if (st != FTQ_OK) return st;
+    const uint64_t stride_elems = uint64_t(eff_stride) / elem_sz;
+    if (stride_elems > UINT32_MAX) return FTQ_ERROR_BAD_SHAPE;
+    size_t dst_span = 0u;
+    if (!compute_2d_span(out_rows, out_cols, elem_sz, eff_stride, &dst_span)) return FTQ_ERROR_BAD_SHAPE;
+    if (out_eff_stride) *out_eff_stride = eff_stride;
+    if (out_stride_elems) *out_stride_elems = uint32_t(stride_elems);
+    if (out_dst_span) *out_dst_span = dst_span;
+    if (out_sc_span) *out_sc_span = 0u;
+    return FTQ_OK;
+}
+
+static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
+                                        const ftq_decode_op *op) {
+    ptrdiff_t eff_stride = 0;
+    uint32_t stride_elems = 0u;
+    size_t dst_span = 0u, sc_span = 0u;
+    ftq_status st = metal_pt_validate_decode_desc(w, op, &eff_stride, &stride_elems, &dst_span, &sc_span);
+    if (st != FTQ_OK) return st;
+    const uint32_t out_rows = w->fmt.rows;
+    const uint32_t out_cols = w->fmt.cols;
+
     @autoreleasepool {
         if (op->dst_dtype == FTQ_DTYPE_I8) {
-            if (op->domain != FTQ_DOMAIN_STORED || !metal_pt_is_decode_i8_safe(w)) return FTQ_ERROR_UNSUPPORTED;
-            const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
-                ? ptrdiff_t(size_t(out_cols) * sizeof(int8_t))
-                : ptrdiff_t(op->dst_row_stride_bytes);
-            ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(int8_t), out_cols, out_rows);
-            if (st != FTQ_OK) return st;
-            if ((uint64_t)eff_stride > UINT32_MAX) return FTQ_ERROR_BAD_SHAPE;
-            size_t dst_span = 0u, sc_span = 0u;
-            if (!compute_2d_span(out_rows, out_cols, sizeof(int8_t), eff_stride, &dst_span) ||
-                !ftq_internal::safe_mul_size(size_t(out_rows), sizeof(float), &sc_span)) {
-                return FTQ_ERROR_BAD_SHAPE;
-            }
             st = check_mtl_ftq_buf(op->dst, c->device, dst_span, 1u);
             if (st != FTQ_OK) return st;
             st = check_mtl_ftq_buf(op->dst_scales, c->device, sc_span, 4u);
@@ -692,7 +733,7 @@ static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor
             bool enc_owned = true, enc_conc = false;
             Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
             if (!e) return FTQ_ERROR_BACKEND;
-            PtDenseCfg cfg = make_pt_dense_cfg(w, 0u, out_cols, uint32_t(eff_stride));
+            PtDenseCfg cfg = make_pt_dense_cfg(w, 0u, out_cols, stride_elems);
             [e setComputePipelineState:c->ptDecodeI8];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->pt.raw_scales offset:w->pt.scales_offset_bytes atIndex:1];
@@ -703,20 +744,7 @@ static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor
             return FTQ_OK;
         }
 
-        if (op->dst_scales.handle != 0u || op->dst_scales.offset != 0u || op->dst_scales.size != 0u) {
-            return FTQ_ERROR_INVALID_ARG;
-        }
-        if (op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16) return FTQ_ERROR_UNSUPPORTED;
         const size_t elem_sz = (op->dst_dtype == FTQ_DTYPE_F32) ? sizeof(float) : sizeof(uint16_t);
-        const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
-            ? ptrdiff_t(size_t(out_cols) * elem_sz)
-            : ptrdiff_t(op->dst_row_stride_bytes);
-        ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, elem_sz, out_cols, out_rows);
-        if (st != FTQ_OK) return st;
-        const uint64_t stride_elems = uint64_t(eff_stride) / elem_sz;
-        if (stride_elems > UINT32_MAX) return FTQ_ERROR_BAD_SHAPE;
-        size_t dst_span = 0u;
-        if (!compute_2d_span(out_rows, out_cols, elem_sz, eff_stride, &dst_span)) return FTQ_ERROR_BAD_SHAPE;
         st = check_mtl_ftq_buf(op->dst, c->device, dst_span, elem_sz);
         if (st != FTQ_OK) return st;
         Buffer bd = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->dst.handle;
@@ -726,7 +754,7 @@ static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor
         bool enc_owned = true, enc_conc = false;
         Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
         if (!e) return FTQ_ERROR_BACKEND;
-        PtDenseCfg cfg = make_pt_dense_cfg(w, 0u, out_cols, uint32_t(stride_elems));
+        PtDenseCfg cfg = make_pt_dense_cfg(w, 0u, out_cols, stride_elems);
         [e setComputePipelineState:(op->dst_dtype == FTQ_DTYPE_F32 ? c->ptDecodeF32 : c->ptDecodeF16)];
         [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
         [e setBuffer:w->pt.raw_scales offset:w->pt.scales_offset_bytes atIndex:1];

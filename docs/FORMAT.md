@@ -147,7 +147,7 @@ To store multi-layer models natively for **vLLM, SGLang, TensorRT-LLM, MLX, Cand
 - `__metadata__["ftq.schema"] = "1"`
 - `__metadata__["ftq.manifest"]` = UTF-8 JSON string mapping each logical weight name `<name>` to:
   - `format_version` (`1`), `logical_shape: [rows, cols]`, `flags`, `rate_q3`, `scale_kind`, `lut_kind`, `lut_id`, `lut_version`, `fine_delta_bits` (exact IEEE-754 `uint32` bit pattern of `fine_delta`), `components` (map of section role to exact safetensors key), and optional `shard` (`{global_shape, offset, rotation_scope}`).
-- Physical safetensors components (packed contiguously with zero inter-tensor gaps and zero trailing file padding per the official Safetensors specification; by default `SafetensorsWriter` space-pads (`0x20`) the UTF-8 JSON header so the data section starts on a **16 KiB (`16,384`-byte)** page-aligned file offset, while conforming readers accept any valid `header_len`):
+- Physical safetensors components (packed contiguously with zero inter-tensor gaps and zero trailing file padding per the official Safetensors specification; `SafetensorsWriter` space-pads (`0x20`) the UTF-8 JSON header so the data section starts on a **16-byte** file offset, while conforming readers accept any valid `header_len`):
   - `<name>.ftq.payload` (`U8[payload_bytes]`)
   - `<name>.ftq.scales` (`F16[padded_rows]` or `F32[padded_rows]`)
   - `<name>.ftq.lut` (`I8[M, 2]` or `F16[M, 2]`, present iff `FTQ_FLAG_CUSTOM_LUT`)
@@ -172,7 +172,7 @@ Intended for sparse row-lookup tables (such as `token_embd` and large n-gram tab
 
 ## 7. Native FP4 / FP8 Pass-Through Layout (`FTQ_FLAG_PASSTHROUGH`)
 
-Pass-through mode stores native row-major microscaling FP4 and FP8 payloads and block scales losslessly inside the existing `FTQ1` wire format (`FTQ_FORMAT_VERSION = 1`, `FTQ_ABI_VERSION = 1`, 32-byte `ftq_format`, 32-byte `ftq_moe_class_desc`), with zero offline re-quantization and zero on-disk padding.
+Pass-through mode stores native row-major microscaling FP4 and FP8 payloads and block scales losslessly inside the existing `FTQ1` wire format (`FTQ_FORMAT_VERSION = 1`, `FTQ_ABI_VERSION = 1`, 32-byte `ftq_format`, 32-byte `ftq_moe_class_desc`), with zero offline re-quantization and zero logical-matrix padding (`padded_rows == rows`, `padded_cols == cols`); `FTQ1` blob sections remain 16-byte aligned.
 
 ### 7.1 Wire Constants
 

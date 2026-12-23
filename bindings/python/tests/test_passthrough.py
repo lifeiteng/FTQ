@@ -702,6 +702,52 @@ class PassThroughBindingTests(unittest.TestCase):
                     del got
             gc.collect()
 
+    def test_row_tile_fp32_odd_pair_inserts_align_pad(self):
+        # Two 1x128 rate_q3=9 ROW_TILE tensors with FP32 scales have 18B payloads (2 mod 4)
+        # and no natural 1B/2B spacers; writer must emit explicit __ftq_align_pad_<n>__.
+        rng = np.random.default_rng(7373)
+        w_row = rng.standard_normal((1, 128), dtype=np.float32)
+        t0 = ftq.encode(
+            w_row, rate_q3=9, row_tile=True, hadamard=False,
+            scale_kind=ftq.FTQ_SCALE_FP32, quality=ftq.FTQ_QUALITY_FAST,
+        )
+        t1 = ftq.encode(
+            w_row * 0.5, rate_q3=9, row_tile=True, hadamard=False,
+            scale_kind=ftq.FTQ_SCALE_FP32, quality=ftq.FTQ_QUALITY_FAST,
+        )
+        self.assertEqual(t0.payload.nbytes % 4, 2)
+        self.assertEqual(t1.payload.nbytes % 4, 2)
+        self.assertEqual(t0.scales.nbytes % 4, 0)
+        self.assertEqual(t1.scales.nbytes % 4, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "row_tile_fp32_odd_pair.safetensors"
+            sw = ftq.SafetensorsWriter()
+            sw.add_tensor("rt0", t0)
+            sw.add_tensor("rt1", t1)
+            sw.write(p)
+
+            raw = p.read_bytes()
+            hdr_len = struct.unpack("<Q", raw[:8])[0]
+            hdr = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
+            self.assertIn("__ftq_align_pad_0__", hdr)
+            self.assertEqual(hdr["__ftq_align_pad_0__"]["dtype"], "U8")
+            self.assertEqual(hdr["__ftq_align_pad_0__"]["shape"], [2])
+            self.assertEqual(hdr["rt0.ftq.payload"]["data_offsets"][0] % 4, 0)
+            self.assertEqual(hdr["rt1.ftq.payload"]["data_offsets"][0] % 4, 0)
+            self.assertEqual(hdr["rt0.ftq.scales"]["data_offsets"][0] % 4, 0)
+            self.assertEqual(hdr["rt1.ftq.scales"]["data_offsets"][0] % 4, 0)
+
+            with ftq.open_reader(p) as r:
+                self.assertEqual(sorted(r.keys()), ["rt0", "rt1"])
+                for key, orig in (("rt0", t0), ("rt1", t1)):
+                    got = r.get_tensor(key, zero_copy=True)
+                    self.assertTrue(np.shares_memory(got.payload, r._view))
+                    self.assertTrue(np.shares_memory(got.scales, r._view))
+                    np.testing.assert_array_equal(got.decode(), orig.decode())
+                    del got
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

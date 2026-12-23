@@ -4,13 +4,16 @@
 #include "ftq/ftq.h"
 #include "ftq/ftq.hpp"
 #include "../../src/core/ftq_internal.hpp"
+#include "../../src/core/ftq_passthrough.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #define CHECK(cond, msg) do {                                                 \
@@ -1080,20 +1083,15 @@ static int test_moe_and_precision_matrix(ftq_ctx *ctx) {
 }
 
 static int test_round2_regressions(ftq_ctx *ctx) {
-    /* 1. Codex B3: 32-bit block-end arithmetic boundary check (no giant allocation). */
+    /* 1. Codex B3 / R2-L1: call production pt_block_end() directly (no giant allocation). */
     {
-        auto block_end_u32 = [](uint32_t c0, uint32_t blk, uint32_t cols) -> uint32_t {
-            if (c0 >= cols) return cols;
-            const uint32_t rem = cols - c0;
-            return c0 + ((rem < blk) ? rem : blk);
-        };
         const uint32_t cols_even = 0xFFFFFFFEu;
         const uint32_t c0_mx = 0xFFFFFFE0u;
-        CHECK(block_end_u32(c0_mx, 32u, cols_even) == cols_even, "B3 MXFP4 tail end no wrap");
-        CHECK(block_end_u32(c0_mx, 32u, cols_even) - c0_mx == 30u, "B3 MXFP4 tail rem=30");
+        CHECK(ftq_internal::pt_block_end(c0_mx, 32u, cols_even) == cols_even, "B3 MXFP4 tail end no wrap");
+        CHECK(ftq_internal::pt_block_end(c0_mx, 32u, cols_even) - c0_mx == 30u, "B3 MXFP4 tail rem=30");
         const uint32_t cols_odd = 0xFFFFFFFFu;
-        CHECK(block_end_u32(0xFFFFFFFCu, 128u, cols_odd) == cols_odd, "B3 FP8 tail end no wrap");
-        CHECK(block_end_u32(0xFFFFFFFCu, 128u, cols_odd) - 0xFFFFFFFCu == 3u, "B3 FP8 tail rem=3");
+        CHECK(ftq_internal::pt_block_end(0xFFFFFFFCu, 128u, cols_odd) == cols_odd, "B3 FP8 tail end no wrap");
+        CHECK(ftq_internal::pt_block_end(0xFFFFFFFCu, 128u, cols_odd) - 0xFFFFFFFCu == 3u, "B3 FP8 tail rem=3");
     }
 
     /* 2. Codex H4 + Carbon H1: CPU FTQ_PREC_F32 must not overflow on unscaled intermediate dots. */
@@ -1351,6 +1349,115 @@ static int test_round2_regressions(ftq_ctx *ctx) {
     return 0;
 }
 
+static int test_round3_regressions(ftq_ctx *ctx) {
+    /* 1. Codex R2-H3: concurrent disjoint-slot dynamic update_slot / evict_slot / get_info stress. */
+    {
+        ftq_format f_safe{}, f_unsafe{};
+        ftq_format_init_nvfp4_div(&f_safe, 16u, 32u, 1.0f);
+        ftq_format_init_nvfp4_div(&f_unsafe, 16u, 32u, bits_f32(0x00100000u));
+        OwnedBlob b_safe = make_pt_blob(f_safe, std::vector<uint8_t>(256u, 0x22u), std::vector<uint8_t>(32u, 0x38u));
+        OwnedBlob b_unsafe = make_pt_blob(f_unsafe, std::vector<uint8_t>(256u, 0x22u), std::vector<uint8_t>(32u, 0x7Eu));
+
+        ftq_moe_part_desc dpd{};
+        ftq_moe_part_desc_init(&dpd);
+        ftq_moe_class_desc_init_passthrough(&dpd.cls, 16u, 32u, FTQ_PT_E2M1_NVFP4_DIV, FTQ_SCALE_FP8_E4M3, 1u, 16u);
+        ftq_buf ch[2] = { ftq_buf_ptr(b_safe.bytes.data(), b_safe.bytes.size()),
+                          ftq_buf_ptr(b_unsafe.bytes.data(), b_unsafe.bytes.size()) };
+        ftq_moe_table_desc dtd{};
+        ftq_moe_table_desc_init(&dtd);
+        dtd.mode = FTQ_MOE_TABLE_DYNAMIC; dtd.n_slots = 4u; dtd.n_parts = 1u; dtd.n_chunks = 2u;
+        dtd.parts = &dpd; dtd.chunks = ch;
+        ftq_moe_table *dtbl = nullptr;
+        CHECK(ftq_moe_table_create(ctx, &dtd, &dtbl) == FTQ_OK, "R2-H3 create dynamic table");
+
+        std::atomic<bool> failed{false};
+        std::atomic<bool> done{false};
+        std::vector<std::thread> workers;
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            workers.emplace_back([&, s]() {
+                for (uint64_t iter = 1u; iter <= 100u; ++iter) {
+                    const uint64_t gen = iter * 4u + s;
+                    ftq_slot_part_span sps{};
+                    ftq_slot_part_span_init(&sps);
+                    sps.chunk_index = (uint32_t)((iter + s) & 1u);
+                    sps.byte_offset = 0u;
+                    sps.max_blob_bytes = (sps.chunk_index == 0u) ? b_safe.bytes.size() : b_unsafe.bytes.size();
+                    ftq_slot_update_report rep{};
+                    ftq_slot_update_report_init(&rep);
+                    if (ftq_moe_table_update_slot(dtbl, s, gen, &sps, 1u, &rep) != FTQ_OK) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    if ((iter & 3u) == 0u) {
+                        ftq_slot_update_report_init(&rep);
+                        if (ftq_moe_table_evict_slot(dtbl, s, gen + 1000u, &rep) != FTQ_OK) {
+                            failed.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+        std::thread reader([&]() {
+            while (!done.load(std::memory_order_acquire)) {
+                ftq_moe_table_info ti{};
+                ftq_moe_table_info_init(&ti);
+                if (ftq_moe_table_get_info(dtbl, 0u, &ti) != FTQ_OK || ti.n_slots != 4u) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        for (auto &th : workers) th.join();
+        done.store(true, std::memory_order_release);
+        reader.join();
+        CHECK(!failed.load(std::memory_order_relaxed), "R2-H3 concurrent disjoint-slot updates failed");
+        ftq_moe_table_destroy(dtbl);
+    }
+
+    /* 2. Codex R2-M2 + Carbon R2-M1: wildcard cpu_moe_grouped gate_ptrs class checks. */
+    {
+        ftq_format fmul{}, fdiv{};
+        ftq_format_init_nvfp4_mul(&fmul, 16u, 32u, 1.0f);
+        ftq_format_init_nvfp4_div(&fdiv, 16u, 32u, 1.0f);
+        OwnedBlob bm = make_pt_blob(fmul, std::vector<uint8_t>(256u, 0x22u), std::vector<uint8_t>(32u, 0x38u));
+        OwnedBlob bd = make_pt_blob(fdiv, std::vector<uint8_t>(256u, 0x22u), std::vector<uint8_t>(32u, 0x38u));
+        OwnedBlob tr = make_trellis_blob(16u, 32u, FTQ_BPW_4_000);
+
+        uint64_t up_pt[1] = { (uint64_t)(uintptr_t)bm.bytes.data() };
+        uint64_t gt_div[1] = { (uint64_t)(uintptr_t)bd.bytes.data() };
+        uint64_t up_tr[1] = { (uint64_t)(uintptr_t)tr.bytes.data() };
+        uint32_t starts[2] = { 0u, 1u }, etok[1] = { 0u }, edst[1] = { 0u };
+        std::vector<float> x(32u, 1.0f), y(16u, 0.0f);
+        ftq_epilogue epi{};
+        ftq_epilogue_init(&epi);
+        epi.glu_op = FTQ_GLU_SWIGLU;
+
+        ftq_moe_grouped_op gop{};
+        ftq_moe_grouped_op_init(&gop);
+        gop.max_groups = 1u; gop.max_entries = 1u; gop.host_n_groups = 1u;
+        gop.x_rows = 1u; gop.y_rows = 1u;
+        gop.route_mem_domain = FTQ_ROUTE_DOMAIN_HOST_CSR;
+        gop.weight_class.rows = 0u; gop.weight_class.cols = 0u; gop.weight_class.flags = 0u; /* wildcard */
+        gop.group_ptrs = ftq_buf_ptr(up_pt, sizeof(up_pt));
+        gop.gate_group_ptrs = ftq_buf_ptr(gt_div, sizeof(gt_div));
+        gop.group_starts = ftq_buf_ptr(starts, sizeof(starts));
+        gop.entry_tok = ftq_buf_ptr(etok, sizeof(etok));
+        gop.entry_dst = ftq_buf_ptr(edst, sizeof(edst));
+        gop.x = ftq_buf_ptr(x.data(), x.size() * 4u);
+        gop.y = ftq_buf_ptr(y.data(), y.size() * 4u);
+        gop.epilogue = &epi;
+        CHECK(ftq_moe_grouped(ctx, nullptr, &gop) == FTQ_ERROR_CLASS_MISMATCH,
+              "R2-M2 wildcard PT up (MUL) + gate (DIV) must return CLASS_MISMATCH");
+
+        gop.group_ptrs = ftq_buf_ptr(up_tr, sizeof(up_tr));
+        gop.gate_group_ptrs = ftq_buf_ptr(up_pt, sizeof(up_pt));
+        CHECK(ftq_moe_grouped(ctx, nullptr, &gop) == FTQ_ERROR_CLASS_MISMATCH,
+              "R2-M2 wildcard trellis up + PT gate must return CLASS_MISMATCH");
+    }
+    return 0;
+}
+
 } // namespace
 
 int ftq_test_cpu_passthrough(void) {
@@ -1371,6 +1478,7 @@ int ftq_test_cpu_passthrough(void) {
     rc |= test_tails_and_linear_ops(ctx);
     rc |= test_moe_and_precision_matrix(ctx);
     rc |= test_round2_regressions(ctx);
+    rc |= test_round3_regressions(ctx);
 
     ftq_ctx_destroy(ctx);
     if (rc == 0) std::printf("[PASS] test_ftq_cpu_passthrough\n");

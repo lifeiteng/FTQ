@@ -991,7 +991,7 @@ ftq_status encode_pt_moe_weighted_reduce(
     [e setBuffer:by offset:off_y atIndex:7];
     [e setBytes:&ma length:sizeof(ma) atIndex:8];
     [e setBytes:&ra length:sizeof(ra) atIndex:9];
-    [e dispatchThreadgroups:MTLSizeMake((out_rows + 3u) / 4u, n_tokens, 1u)
+    [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(out_rows) + 3ull) / 4ull), n_tokens, 1u)
       threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
     if (owned) [e endEncoding];
     return FTQ_OK;

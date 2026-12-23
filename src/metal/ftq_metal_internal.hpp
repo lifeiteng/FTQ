@@ -527,6 +527,11 @@ FTQ_METAL_HIDDEN bool compute_2d_span(uint32_t nrows, uint32_t ncols, size_t ele
                                       size_t *out_span);
 FTQ_METAL_HIDDEN bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &lut, const TileRowRate *rates, uint32_t nr);
 FTQ_METAL_HIDDEN bool metal_pt_is_decode_i8_safe(const ftq_metal_tensor *w);
+FTQ_METAL_HIDDEN ftq_status metal_pt_validate_decode_desc(const ftq_metal_tensor *w, const ftq_decode_op *op,
+                                                          ptrdiff_t *out_eff_stride = nullptr,
+                                                          uint32_t *out_stride_elems = nullptr,
+                                                          size_t *out_dst_span = nullptr,
+                                                          size_t *out_sc_span = nullptr);
 FTQ_METAL_HIDDEN bool resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
                                          const void *custom_lut, uint16_t out[FTQ_LUT_MAX_ENTRIES],
                                          uint32_t *out_entries);

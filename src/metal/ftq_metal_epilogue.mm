@@ -3268,7 +3268,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
             w8_cand && pp && (pp->gemmW8A8Tensor != nil) &&
             (br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_i8_batch) != nil);
         const bool use_fp16_mma =
-            (!use_w8a8) && (batch > 8u) && ((gemm_flags & FTQ_PREC_ALLOW_FP16) != 0u) && fp16_safe;
+            (!use_w8a8) && f16_batch_ok && ((gemm_flags & FTQ_PREC_ALLOW_FP16) != 0u) && fp16_safe;
         const bool use_mma = use_w8a8 || use_fp16_mma;
         const bool want_tensor = use_w8a8 || (pp && (pp->gemmTensor != nil) && !force_simdgroup_mma());
         const bool mma_avail = use_w8a8 || want_tensor || (pp && (pp->gemmMma != nil));

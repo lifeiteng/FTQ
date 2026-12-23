@@ -270,6 +270,23 @@ inline float pt_decode_e8m0_f32(uchar e) {
     return as_type<float>(pt_decode_e8m0_bits(e));
 }
 
+inline uint pt_f16_bits_to_f32_bits(ushort h) {
+    uint sign = (uint(h) & 0x8000u) << 16u;
+    uint exp  = (uint(h) >> 10u) & 0x1Fu;
+    uint mant = uint(h) & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return sign;
+        int lz = int(clz(mant)) - 21;
+        uint f_exp = uint(113 - lz);
+        uint f_mant = ((mant << uint(lz)) & 0x03FFu) << 13u;
+        return sign | (f_exp << 23u) | f_mant;
+    }
+    if (exp == 31u) {
+        return sign | 0x7F800000u | (mant << 13u);
+    }
+    return sign | ((exp + 112u) << 23u) | (mant << 13u);
+}
+
 inline uint pt_load_scale_f32_bits(device const uchar *scales, ulong idx, uint scale_kind) {
     if (scale_kind == 2u) { /* FTQ_SCALE_E8M0 */
         return pt_decode_e8m0_bits(scales[idx]);
@@ -277,7 +294,7 @@ inline uint pt_load_scale_f32_bits(device const uchar *scales, ulong idx, uint s
         return as_type<uint>(pt_e4m3_to_f32(scales[idx]));
     } else if (scale_kind == 0u) { /* FTQ_SCALE_FP16 */
         device const ushort *sp16 = (device const ushort *)scales;
-        return as_type<uint>(float(as_type<half>(sp16[idx])));
+        return pt_f16_bits_to_f32_bits(sp16[idx]);
     } else { /* FTQ_SCALE_FP32 */
         device const uint *sp32 = (device const uint *)scales;
         return sp32[idx];

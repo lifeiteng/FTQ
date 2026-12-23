@@ -172,6 +172,21 @@ static ftq_status build_static_pt_moe_part(
 
         if (e == 0u) {
             if (tv.fmt.cols > kMaxMetalPtCols) return FTQ_ERROR_BAD_SHAPE;
+            /* Verify logical_bound can hold all n_slots blobs BEFORE allocating any sidecar pools (Codex R2-H4). */
+            uint64_t min_part_bytes = 0ull;
+            if (blob_stride_bytes > 0ull) {
+                uint64_t last_off = 0ull;
+                if (!ftq_internal::safe_mul_u64(uint64_t(n_slots - 1u), blob_stride_bytes, &last_off) ||
+                    !ftq_internal::safe_add_u64(last_off, lay.blob_bytes, &min_part_bytes)) {
+                    return FTQ_ERROR_BAD_SHAPE;
+                }
+            } else {
+                if (!ftq_internal::safe_mul_u64(uint64_t(n_slots), lay.blob_bytes, &min_part_bytes)) {
+                    return FTQ_ERROR_BAD_SHAPE;
+                }
+            }
+            if (min_part_bytes > max_part_len) return FTQ_ERROR_BUFFER_TOO_SMALL;
+
             tbl->rows = tv.fmt.rows;
             tbl->cols = tv.fmt.cols;
             tbl->pr_max = tv.fmt.rows;
@@ -201,8 +216,12 @@ static ftq_status build_static_pt_moe_part(
                     try_approx_w8a8 = false;
                     sidecar_bytes_per_slot = 0u;
                 } else {
-                    h_sidecar_pool.resize(pool_bytes, 0u);
-                    h_sidecar_rscales.resize(rsc_elems, 0.0f);
+                    try {
+                        h_sidecar_pool.resize(pool_bytes, 0u);
+                        h_sidecar_rscales.resize(rsc_elems, 0.0f);
+                    } catch (const std::bad_alloc &) {
+                        return FTQ_ERROR_OUT_OF_MEMORY;
+                    }
                 }
             }
         }
@@ -1256,6 +1275,8 @@ ftq_status metal_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc 
             if (pd.base.handle != 0u || pd.offset != 0u || pd.stride_bytes != 0u) return FTQ_ERROR_INVALID_ARG;
             if (pd.cls.struct_size != (uint32_t)sizeof(ftq_moe_class_desc)) return FTQ_ERROR_ABI_MISMATCH;
             if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u) return FTQ_ERROR_UNSUPPORTED;
+            /* Claude M4: reject FTQ_MOE_TABLE_OPT_PT_W8A8 if any dynamic part is trellis (not PT). */
+            if (opt_pt_w8a8 && (pd.cls.flags & FTQ_FLAG_PASSTHROUGH) == 0u) return FTQ_ERROR_UNSUPPORTED;
             ftq_status st = build_dynamic_moe_part(c, &pd.cls, desc->n_slots, opt_pt_w8a8, (__bridge void *)buf0,
                                                    &bundle->parts[p]);
             if (st != FTQ_OK) return st;

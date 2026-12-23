@@ -3,10 +3,47 @@
 
 #include "ftq_internal.hpp"
 #include "../internal/ftq_backend_vtable.h"
+#include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <new>
 
 namespace {
+
+/* Private wrapper keeping ftq_backend_vtable.h pure C while protecting tbl->info
+ * under concurrent disjoint-slot update/evict/get_info calls. */
+struct DispatchMoeTable {
+    ftq_moe_table      pub;
+    mutable std::mutex info_mu;
+};
+static_assert(offsetof(DispatchMoeTable, pub) == 0u,
+              "DispatchMoeTable::pub must be at offset 0 for opaque cast-back");
+
+static inline DispatchMoeTable *as_dispatch_tbl(ftq_moe_table *tbl) {
+    return reinterpret_cast<DispatchMoeTable *>(tbl);
+}
+
+static inline const DispatchMoeTable *as_dispatch_tbl_const(const ftq_moe_table *tbl) {
+    return reinterpret_cast<const DispatchMoeTable *>(tbl);
+}
+
+static inline void sync_tbl_info_locked(DispatchMoeTable *dt, const ftq_moe_table_info &local_info) {
+    ftq_moe_table *tbl = &dt->pub;
+    std::lock_guard<std::mutex> lk(dt->info_mu);
+    if (tbl->owner_ctx->vtbl->moe_table_get_info) {
+        ftq_moe_table_info fresh{};
+        ftq_moe_table_info_init(&fresh);
+        if (tbl->owner_ctx->vtbl->moe_table_get_info(
+                tbl->owner_ctx->impl, tbl->impl, 0u, &fresh) == FTQ_OK) {
+            fresh.struct_size = (uint32_t)sizeof(ftq_moe_table_info);
+            tbl->info = fresh;
+            return;
+        }
+    }
+    if (local_info.generation >= tbl->info.generation) {
+        tbl->info = local_info;
+    }
+}
 
 static inline bool hdr64_has_passthrough(const uint8_t *hdr64) {
     if (!hdr64) return false;
@@ -257,13 +294,14 @@ FTQ_API ftq_status ftq_moe_table_create(ftq_ctx *ctx, const ftq_moe_table_desc *
         }
     }
 
-    auto *tbl = new (std::nothrow) ftq_moe_table{};
-    if (!tbl) return FTQ_ERROR_OUT_OF_MEMORY;
+    auto *dt = new (std::nothrow) DispatchMoeTable{};
+    if (!dt) return FTQ_ERROR_OUT_OF_MEMORY;
+    ftq_moe_table *tbl = &dt->pub;
     ftq_moe_table_info_init(&tbl->info);
     void *tbl_impl = nullptr;
     st = ctx->vtbl->moe_table_create(ctx->impl, desc, &tbl_impl, &tbl->info);
     if (st != FTQ_OK || !tbl_impl) {
-        delete tbl;
+        delete dt;
         return (st != FTQ_OK) ? st : FTQ_ERROR_UNSUPPORTED;
     }
     tbl->magic = FTQ_MOE_TABLE_MAGIC;
@@ -299,8 +337,17 @@ FTQ_API ftq_status ftq_moe_table_update_slot(ftq_moe_table *tbl, uint32_t slot, 
             }
         }
     }
-    return tbl->owner_ctx->vtbl->moe_table_update_slot(
-        tbl->owner_ctx->impl, tbl->impl, slot, generation, parts, n_parts, out_report, &tbl->info);
+    auto *dt = as_dispatch_tbl(tbl);
+    ftq_moe_table_info local_info{};
+    {
+        std::lock_guard<std::mutex> lk(dt->info_mu);
+        local_info = tbl->info;
+    }
+    /* Call backend without holding info_mu (lock order is strictly info_mu -> backend lock). */
+    ftq_status st = tbl->owner_ctx->vtbl->moe_table_update_slot(
+        tbl->owner_ctx->impl, tbl->impl, slot, generation, parts, n_parts, out_report, &local_info);
+    sync_tbl_info_locked(dt, local_info);
+    return st;
 }
 
 FTQ_API ftq_status ftq_moe_table_evict_slot(ftq_moe_table *tbl, uint32_t slot, uint64_t generation,
@@ -314,8 +361,16 @@ FTQ_API ftq_status ftq_moe_table_evict_slot(ftq_moe_table *tbl, uint32_t slot, u
         ftq_slot_update_report_init(out_report);
     }
     if (slot >= tbl->info.n_slots) return FTQ_ERROR_INVALID_ARG;
-    return tbl->owner_ctx->vtbl->moe_table_evict_slot(
-        tbl->owner_ctx->impl, tbl->impl, slot, generation, out_report, &tbl->info);
+    auto *dt = as_dispatch_tbl(tbl);
+    ftq_moe_table_info local_info{};
+    {
+        std::lock_guard<std::mutex> lk(dt->info_mu);
+        local_info = tbl->info;
+    }
+    ftq_status st = tbl->owner_ctx->vtbl->moe_table_evict_slot(
+        tbl->owner_ctx->impl, tbl->impl, slot, generation, out_report, &local_info);
+    sync_tbl_info_locked(dt, local_info);
+    return st;
 }
 
 FTQ_API ftq_status ftq_moe_table_get_info(const ftq_moe_table *tbl, uint32_t part, ftq_moe_table_info *out_info) {
@@ -326,14 +381,19 @@ FTQ_API ftq_status ftq_moe_table_get_info(const ftq_moe_table *tbl, uint32_t par
         return FTQ_ERROR_ABI_MISMATCH;
     }
     if (part >= tbl->info.n_parts) return FTQ_ERROR_INVALID_ARG;
+    auto *dt = as_dispatch_tbl_const(tbl);
     ftq_moe_table_info_init(out_info);
     if (tbl->owner_ctx->vtbl->moe_table_get_info) {
+        std::lock_guard<std::mutex> lk(dt->info_mu);
         ftq_status st = tbl->owner_ctx->vtbl->moe_table_get_info(tbl->owner_ctx->impl, tbl->impl, part, out_info);
         if (st == FTQ_OK) out_info->struct_size = (uint32_t)sizeof(ftq_moe_table_info);
         return st;
     }
     if (part != 0u) return FTQ_ERROR_UNSUPPORTED;
-    std::memcpy(out_info, &tbl->info, sizeof(ftq_moe_table_info));
+    {
+        std::lock_guard<std::mutex> lk(dt->info_mu);
+        std::memcpy(out_info, &tbl->info, sizeof(ftq_moe_table_info));
+    }
     out_info->struct_size = (uint32_t)sizeof(ftq_moe_table_info);
     return FTQ_OK;
 }
@@ -348,7 +408,7 @@ FTQ_API void ftq_moe_table_destroy(ftq_moe_table *tbl) {
     }
     tbl->impl = nullptr;
     tbl->owner_ctx = nullptr;
-    delete tbl;
+    delete as_dispatch_tbl(tbl);
 }
 
 FTQ_API ftq_status ftq_op_check(const ftq_ctx *ctx, const ftq_op_check_arg *arg, ftq_op_requirements *out_req) {
