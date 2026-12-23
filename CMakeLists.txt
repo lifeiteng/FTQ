@@ -327,24 +327,34 @@ if(FTQ_BUILD_TESTS)
         ftq_add_test_suite_obj(ftq_test_metal_obj tests/metal/test_metal_runner.cpp tests/test_metal_interop.mm tests/metal/test_metal_moe_dynamic.mm tests/metal/test_metal_passthrough.mm)
         set_source_files_properties(tests/test_metal_interop.mm tests/metal/test_metal_moe_dynamic.mm tests/metal/test_metal_passthrough.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         ftq_add_ctest_suite(test_ftq_metal ftq_test_metal_suite ftq_test_metal_obj ftq_metal "-framework Foundation" "-framework Metal")
+        add_executable(test_ftq_metal_passthrough tests/metal/test_metal_passthrough_main.cpp tests/metal/test_metal_passthrough.mm)
+        ftq_apply_warn_flags(test_ftq_metal_passthrough)
+        target_include_directories(test_ftq_metal_passthrough PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/common
+        )
+        target_link_libraries(test_ftq_metal_passthrough PRIVATE ${FTQ_LINK_TARGET} ftq_metal "-framework Foundation" "-framework Metal" Threads::Threads)
+        add_test(NAME test_ftq_metal_passthrough COMMAND test_ftq_metal_passthrough)
         list(APPEND FTQ_TEST_OBJECTS $<TARGET_OBJECTS:ftq_test_metal_obj>)
         target_compile_definitions(test_ftq PRIVATE FTQ_WITH_METAL=1)
         target_link_libraries(test_ftq PRIVATE ftq_metal "-framework Foundation" "-framework Metal")
     endif()
     if(TARGET ftq_cuda)
         ftq_add_test_suite_obj(ftq_test_cuda_core_obj tests/cuda/test_cuda_core.cu)
+        ftq_add_test_suite_obj(ftq_test_cuda_passthrough_obj tests/cuda/test_cuda_passthrough.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_matrix_obj tests/cuda/test_cuda_gemm_matrix.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_f32_obj tests/cuda/test_cuda_gemm_f32.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_i8_obj tests/cuda/test_cuda_gemm_i8.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_moe_obj tests/cuda/test_cuda_moe.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_moe_grouped_obj tests/cuda/test_cuda_moe_grouped.cu)
         foreach(cuda_obj IN ITEMS
-                ftq_test_cuda_core_obj ftq_test_cuda_gemm_matrix_obj
+                ftq_test_cuda_core_obj ftq_test_cuda_passthrough_obj ftq_test_cuda_gemm_matrix_obj
                 ftq_test_cuda_gemm_f32_obj ftq_test_cuda_gemm_i8_obj ftq_test_cuda_moe_obj
                 ftq_test_cuda_moe_grouped_obj)
             target_link_libraries(${cuda_obj} PRIVATE ftq_cuda)
         endforeach()
         ftq_add_ctest_suite(test_ftq_cuda_core ftq_test_cuda_core ftq_test_cuda_core_obj ftq_cuda)
+        ftq_add_ctest_suite(test_ftq_cuda_passthrough ftq_test_cuda_passthrough ftq_test_cuda_passthrough_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_matrix ftq_test_cuda_gemm_matrix ftq_test_cuda_gemm_matrix_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_f32 ftq_test_cuda_gemm_f32 ftq_test_cuda_gemm_f32_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_i8 ftq_test_cuda_gemm_i8 ftq_test_cuda_gemm_i8_obj ftq_cuda)
@@ -406,11 +416,16 @@ if(FTQ_BUILD_TESTS)
     set_tests_properties(test_ftq_cpu_codec PROPERTIES LABELS "cpu;smoke;full")
     set_tests_properties(test_ftq_cpu_security PROPERTIES LABELS "cpu;full")
     set_tests_properties(test_ftq_cpu_wire PROPERTIES LABELS "cpu;smoke;full")
-    set_tests_properties(test_ftq_cpu_passthrough PROPERTIES LABELS "cpu;smoke;full")
+    set_tests_properties(test_ftq_cpu_passthrough PROPERTIES LABELS "cpu;passthrough;smoke;full")
 
     if(TARGET ftq_cuda)
         set_tests_properties(test_ftq_cuda_core PROPERTIES
             LABELS "cuda;smoke;full"
+            ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+            RESOURCE_LOCK gpu
+        )
+        set_tests_properties(test_ftq_cuda_passthrough PROPERTIES
+            LABELS "cuda;passthrough;smoke;full"
             ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID"
             RESOURCE_LOCK gpu
         )
@@ -430,6 +445,10 @@ if(FTQ_BUILD_TESTS)
     if(TARGET ftq_metal)
         set_tests_properties(test_ftq_metal PROPERTIES
             LABELS "metal;full"
+            RESOURCE_LOCK gpu
+        )
+        set_tests_properties(test_ftq_metal_passthrough PROPERTIES
+            LABELS "metal;passthrough;smoke;full"
             RESOURCE_LOCK gpu
         )
         add_test(NAME test_ftq_metal_smoke COMMAND test_ftq_metal)

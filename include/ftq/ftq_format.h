@@ -556,37 +556,7 @@ static inline ftq_status ftq_encode_sizes_upper_bound(const ftq_format *fmt, ftq
     if (status != FTQ_OK) return status;
     if (!out_sizes) return FTQ_ERROR_INVALID_ARG;
     if ((fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
-        uint64_t row_bytes = (fmt->lut_kind == FTQ_PT_E4M3_FP8)
-            ? (uint64_t)fmt->cols
-            : (uint64_t)(fmt->cols / 2u);
-        if ((uint64_t)fmt->rows != 0u && row_bytes > UINT64_MAX / (uint64_t)fmt->rows)
-            return FTQ_ERROR_BAD_SHAPE;
-        uint64_t payload_bytes = (uint64_t)fmt->rows * row_bytes;
-        if (payload_bytes > (uint64_t)SIZE_MAX || row_bytes > (uint64_t)PTRDIFF_MAX)
-            return FTQ_ERROR_BAD_SHAPE;
-        uint64_t eff_br = (fmt->lut_id == 0u) ? (uint64_t)fmt->rows : (uint64_t)fmt->lut_id;
-        uint64_t eff_bc = (fmt->lut_version == 0u) ? (uint64_t)fmt->cols : (uint64_t)fmt->lut_version;
-        uint64_t scale_rows = (eff_br > 0u) ? (1u + ((uint64_t)fmt->rows - 1u) / eff_br) : 0u;
-        uint64_t scale_cols = (eff_bc > 0u) ? (1u + ((uint64_t)fmt->cols - 1u) / eff_bc) : 0u;
-        uint64_t elem_b = (fmt->scale_kind == FTQ_SCALE_FP32) ? 4u
-                        : (fmt->scale_kind == FTQ_SCALE_FP16) ? 2u
-                        : ((fmt->scale_kind == FTQ_SCALE_E8M0 || fmt->scale_kind == FTQ_SCALE_FP8_E4M3) ? 1u : 0u);
-        if (elem_b == 0u) return FTQ_ERROR_UNSUPPORTED;
-        if (scale_rows != 0u && scale_cols > UINT64_MAX / scale_rows) return FTQ_ERROR_BAD_SHAPE;
-        uint64_t n_scales = scale_rows * scale_cols;
-        if (n_scales > UINT64_MAX / elem_b) return FTQ_ERROR_BAD_SHAPE;
-        uint64_t scales_bytes = n_scales * elem_b;
-        if (scale_cols > (uint64_t)PTRDIFF_MAX / elem_b || scales_bytes > (uint64_t)SIZE_MAX)
-            return FTQ_ERROR_BAD_SHAPE;
-        out_sizes->payload_bytes = payload_bytes;
-        out_sizes->scales_bytes = scales_bytes;
-        out_sizes->lut_bytes = 0u;
-        out_sizes->signs_in_bytes = 0u;
-        out_sizes->signs_out_bytes = 0u;
-        out_sizes->row_meta_entries = 0u;
-        out_sizes->padded_rows = fmt->rows;
-        out_sizes->padded_cols = fmt->cols;
-        return FTQ_OK;
+        return ftq_encode_sizes(fmt, NULL, out_sizes);
     }
     ftq_format worst = *fmt;
     if (worst.flags & FTQ_FLAG_VAR_RATE) worst.rate_q3 = FTQ_RATE_Q3_MAX;

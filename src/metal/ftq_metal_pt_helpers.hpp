@@ -11,6 +11,8 @@
 #include "ftq_internal.hpp"
 
 #include <algorithm>
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -20,8 +22,12 @@
 
 namespace ftq_metal_internal {
 
-/* Policy gate for approximate NVFP4-I8 W8A8 sidecar (default OFF until both Section 6 gates pass). */
-static constexpr bool kMetalPtEnableNvfp4ApproxW8A8 = false;
+/* Policy C data-adaptive bind-time weight-error gate for NVFP4-I8 W8A8 (dense & static MoE only;
+ * dynamic FTQ_MOE_TABLE_OPT_PT_W8A8 remains disallowed for NVFP4 to avoid quarantining outlier experts). */
+static constexpr bool   kMetalPtEnableNvfp4ApproxW8A8 = true;
+static constexpr double kMetalPtNvfp4MaxTensorRelL2   = 0.012;
+static constexpr double kMetalPtNvfp4MaxRowRelL2      = 0.025;
+static constexpr uint32_t kMaxMetalPtCols             = UINT32_MAX - 63u;
 
 static constexpr float kMetalPtE2M1F32[16] = {
     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
@@ -103,8 +109,38 @@ static inline uint32_t metal_pt_scale_cols(const ftq_format &fmt) {
     return bc ? uint32_t((uint64_t(fmt.cols) + bc - 1u) / bc) : 0u;
 }
 
+static inline bool metal_pt_align_up_checked(uint32_t v, uint32_t a, uint32_t *out) {
+    if (a == 0u || !out) return false;
+    const uint64_t rounded = ((uint64_t(v) + uint64_t(a - 1u)) / uint64_t(a)) * uint64_t(a);
+    if (rounded > uint64_t(UINT32_MAX)) return false;
+    *out = uint32_t(rounded);
+    return true;
+}
+
 static inline uint32_t metal_pt_align_up(uint32_t v, uint32_t a) {
-    return uint32_t(((uint64_t(v) + a - 1u) / a) * a);
+    uint32_t out = 0u;
+    return metal_pt_align_up_checked(v, a, &out) ? out : UINT32_MAX;
+}
+
+/* Shared checked 64-bit sidecar geometry for dense, static MoE, and dynamic MoE. */
+static inline bool metal_pt_sidecar_bytes_per_slot(uint32_t rows, uint32_t cols, uint8_t pt_kind,
+                                                   uint32_t *out_bytes) {
+    if (!out_bytes || rows == 0u || cols == 0u || cols > kMaxMetalPtCols) return false;
+    uint64_t row_sidecar = 0u;
+    if (pt_kind == FTQ_PT_E2M1_MXFP4) {
+        const uint64_t n_sb = (uint64_t(cols) + 31ull) / 32ull;
+        row_sidecar = (n_sb + 1ull) >> 1u;
+    } else if (pt_kind == FTQ_PT_E2M1_NVFP4_MUL || pt_kind == FTQ_PT_E2M1_NVFP4_DIV) {
+        row_sidecar = (uint64_t(cols) + 15ull) / 16ull;
+    } else {
+        return false;
+    }
+    uint64_t total = 0u;
+    if (!ftq_internal::safe_mul_u64(uint64_t(rows), row_sidecar, &total) || total > uint64_t(UINT32_MAX)) {
+        return false;
+    }
+    *out_bytes = uint32_t(total);
+    return true;
 }
 
 static inline float metal_pt_load_scale_f32(const void *scales, uint64_t idx, uint8_t scale_kind) {
@@ -207,21 +243,22 @@ static inline bool metal_pt_mxfp4_row_exact_i8(const uint8_t *row_payload, uint3
 
     for (uint32_t b = 0u; b < n_sblocks; ++b) {
         const uint32_t c0 = b * 32u;
-        const uint32_t c1 = std::min<uint32_t>(c0 + 32u, cols);
+        const uint32_t c1 = c0 + std::min<uint32_t>(32u, cols - c0);
+        const uint8_t e = row_scales[b];
+        const float sc_f = metal_pt_decode_e8m0(e);
         bool nz = false;
         for (uint32_t c = c0; c < c1; ++c) {
             const uint8_t byte = row_payload[c >> 1u];
             const uint8_t code = (c & 1u) ? (byte >> 4u) : (byte & 0x0Fu);
             if ((code & 7u) != 0u) {
                 nz = true;
-                break;
+                /* Enforce Layer-2 F32 finiteness on every non-zero element (e.g. e=254, +-6 overflows to +-Inf). */
+                if (e == 0xFFu || !std::isfinite(kMetalPtE2M1F32[code] * sc_f)) return false;
             }
         }
         if (nz) {
             blk_nonzero[b] = 1u;
             all_zero = false;
-            const uint8_t e = row_scales[b];
-            if (e == 0xFFu) return false;
             if (int(e) > e_max) e_max = int(e);
         }
     }
@@ -230,7 +267,7 @@ static inline bool metal_pt_mxfp4_row_exact_i8(const uint8_t *row_payload, uint3
     if (all_zero) {
         if (out_emax) *out_emax = 0;
         if (out_shifts_packed) {
-            const uint32_t sh_bytes = (n_sblocks + 1u) >> 1u;
+            const uint32_t sh_bytes = uint32_t((uint64_t(n_sblocks) + 1ull) >> 1u);
             std::memset(out_shifts_packed, 0x77, sh_bytes);
         }
         return true;
@@ -239,7 +276,7 @@ static inline bool metal_pt_mxfp4_row_exact_i8(const uint8_t *row_payload, uint3
     if (out_emax) *out_emax = e_max;
 
     if (out_shifts_packed) {
-        const uint32_t sh_bytes = (n_sblocks + 1u) >> 1u;
+        const uint32_t sh_bytes = uint32_t((uint64_t(n_sblocks) + 1ull) >> 1u);
         std::memset(out_shifts_packed, 0, sh_bytes);
     }
 
@@ -250,7 +287,7 @@ static inline bool metal_pt_mxfp4_row_exact_i8(const uint8_t *row_payload, uint3
             if (d > 6u) return false;
             const uint32_t mask = (1u << d) - 1u;
             const uint32_t c0 = b * 32u;
-            const uint32_t c1 = std::min<uint32_t>(c0 + 32u, cols);
+            const uint32_t c1 = c0 + std::min<uint32_t>(32u, cols - c0);
             for (uint32_t c = c0; c < c1; ++c) {
                 const uint8_t byte = row_payload[c >> 1u];
                 const uint8_t code = (c & 1u) ? (byte >> 4u) : (byte & 0x0Fu);
@@ -265,6 +302,43 @@ static inline bool metal_pt_mxfp4_row_exact_i8(const uint8_t *row_payload, uint3
         }
     }
     return true;
+}
+
+/* Fast O(scales) conservative Layer-6 decode(I8) safety proof:
+ * returns  1 if provably finite for all possible payload codes (no payload scan needed),
+ *         -1 if scales are extreme enough that a lazy payload scan is required on I8 check/decode. */
+static inline int8_t metal_pt_compute_decode_i8_safe_fast(const ftq_format &fmt, const void *scales) {
+    const uint8_t pt_kind = ftq_format_pt_kind(&fmt);
+    const uint64_t n = uint64_t(metal_pt_scale_rows(fmt)) * uint64_t(metal_pt_scale_cols(fmt));
+    if (pt_kind == FTQ_PT_E2M1_MXFP4) {
+        const auto *sp = static_cast<const uint8_t *>(scales);
+        for (uint64_t i = 0u; i < n; ++i) {
+            if (sp[i] > 252u) return -1; /* 6 * 2^125 < FLT_MAX; e >= 253 may overflow depending on payload */
+        }
+        return 1;
+    }
+    if (pt_kind == FTQ_PT_E2M1_NVFP4_MUL || pt_kind == FTQ_PT_E2M1_NVFP4_DIV) {
+        const bool is_div = (pt_kind == FTQ_PT_E2M1_NVFP4_DIV);
+        const auto *sp = static_cast<const uint8_t *>(scales);
+        for (uint64_t i = 0u; i < n; ++i) {
+            /* Worst-case E2M1 code is 0x7 (+6.0). Check left-to-right Layer-2 F32 finiteness. */
+            if (!std::isfinite(metal_pt_nvfp4_dequant_elem(0x7u, sp[i], fmt.fine_delta, is_div))) {
+                return -1;
+            }
+        }
+        return 1;
+    }
+    if (pt_kind == FTQ_PT_E4M3_FP8) {
+        constexpr double kMaxSafeFp8Scale = double(FLT_MAX) / 448.0;
+        for (uint64_t i = 0u; i < n; ++i) {
+            const float bs = metal_pt_load_scale_f32(scales, i, fmt.scale_kind);
+            if (!std::isfinite(bs) || std::fabs(double(bs)) > kMaxSafeFp8Scale) {
+                return -1;
+            }
+        }
+        return 1;
+    }
+    return 0;
 }
 
 /* Bind-time Layer-6 decode(I8) safety predicate (v3 Section 3.3 Layer 6). */
@@ -338,11 +412,13 @@ static inline bool metal_pt_build_mxfp4_sidecar(const ftq_format &fmt, const uin
     if (ftq_format_pt_kind(&fmt) != FTQ_PT_E2M1_MXFP4) return false;
     const uint32_t rows = fmt.rows;
     const uint32_t cols = fmt.cols;
-    const uint32_t n_sblocks = (cols + 31u) / 32u;
-    const uint32_t sh_row_bytes = (n_sblocks + 1u) >> 1u;
+    uint32_t total_sidecar = 0u;
+    if (!metal_pt_sidecar_bytes_per_slot(rows, cols, FTQ_PT_E2M1_MXFP4, &total_sidecar)) return false;
+    const uint32_t n_sblocks = uint32_t((uint64_t(cols) + 31ull) / 32ull);
+    const uint32_t sh_row_bytes = uint32_t((uint64_t(n_sblocks) + 1ull) >> 1u);
     const uint32_t row_bytes = cols >> 1u;
 
-    out_shifts->assign(size_t(rows) * size_t(sh_row_bytes), 0u);
+    out_shifts->assign(size_t(total_sidecar), 0u);
     out_row_scales->assign(rows, 0.0f);
 
     for (uint32_t r = 0u; r < rows; ++r) {
@@ -361,7 +437,9 @@ static inline bool metal_pt_build_mxfp4_sidecar(const ftq_format &fmt, const uin
     return true;
 }
 
-/* Cold bind-time NVFP4-I8 f64 refit sidecar builder (v3 Section 4.3.D; hasTensor only, zero payload copy). */
+/* Cold bind-time NVFP4-I8 f64 refit sidecar builder with Policy C data-adaptive weight-error gate
+ * (weight_rel_l2 <= 0.012 && max_row_w_rel <= 0.025, computed in the existing f64 pass at zero extra
+ * memory traffic; hasTensor only, zero payload copy). */
 static inline bool metal_pt_build_nvfp4_sidecar(const ftq_format &fmt, const uint8_t *payload,
                                                 const uint8_t *scales,
                                                 std::vector<uint8_t> *out_mb,
@@ -375,14 +453,20 @@ static inline bool metal_pt_build_nvfp4_sidecar(const ftq_format &fmt, const uin
 
     const uint32_t rows = fmt.rows;
     const uint32_t cols = fmt.cols;
-    const uint32_t n_sblocks = (cols + 15u) / 16u;
+    uint32_t total_sidecar = 0u;
+    if (!metal_pt_sidecar_bytes_per_slot(rows, cols, pt_kind, &total_sidecar)) return false;
+    const uint32_t n_sblocks = uint32_t((uint64_t(cols) + 15ull) / 16ull);
     const uint32_t row_bytes = cols >> 1u;
 
-    out_mb->assign(size_t(rows) * size_t(n_sblocks), 0u);
+    out_mb->assign(size_t(total_sidecar), 0u);
     out_row_scales->assign(rows, 0.0f);
 
     std::vector<double> eff_bscale(n_sblocks, 0.0);
     std::vector<uint8_t> blk_nonzero(n_sblocks, 0u);
+    double total_w2 = 0.0;
+    double total_mse = 0.0;
+    const double max_row_rel2 = kMetalPtNvfp4MaxRowRelL2 * kMetalPtNvfp4MaxRowRelL2;
+    const double max_tensor_rel2 = kMetalPtNvfp4MaxTensorRelL2 * kMetalPtNvfp4MaxTensorRelL2;
 
     for (uint32_t r = 0u; r < rows; ++r) {
         const uint8_t *rp = payload + uint64_t(r) * row_bytes;
@@ -391,10 +475,11 @@ static inline bool metal_pt_build_nvfp4_sidecar(const ftq_format &fmt, const uin
 
         double row_amax = 0.0;
         double max_bscale = 0.0;
+        double row_w2 = 0.0;
         for (uint32_t b = 0u; b < n_sblocks; ++b) {
             const float sb = metal_pt_decode_e4m3(rs[b]);
             const uint32_t c0 = b * 16u;
-            const uint32_t c1 = std::min<uint32_t>(c0 + 16u, cols);
+            const uint32_t c1 = c0 + std::min<uint32_t>(16u, cols - c0);
             bool nz = false;
             if (sb != 0.0f) {
                 for (uint32_t c = c0; c < c1; ++c) {
@@ -416,6 +501,7 @@ static inline bool metal_pt_build_nvfp4_sidecar(const ftq_format &fmt, const uin
                             return false;
                         }
                         row_amax = std::fmax(row_amax, std::fabs(w_exact));
+                        row_w2 += w_exact * w_exact;
                     }
                 }
             }
@@ -483,7 +569,25 @@ static inline bool metal_pt_build_nvfp4_sidecar(const ftq_format &fmt, const uin
             out_row_scales->clear();
             return false;
         }
+        /* Policy C per-row & tensor Frobenius weight-error gate (exact in f64 with zero extra memory pass). */
+        const double eff_step = double(stored_sc) / 64.0;
+        double row_mse = row_w2 - 2.0 * eff_step * num + eff_step * eff_step * den;
+        if (row_mse < 0.0) row_mse = 0.0;
+        if (!std::isfinite(row_w2) || !std::isfinite(row_mse) ||
+            (row_w2 > 0.0 && row_mse > max_row_rel2 * row_w2)) {
+            out_mb->clear();
+            out_row_scales->clear();
+            return false;
+        }
+        total_w2 += row_w2;
+        total_mse += row_mse;
         (*out_row_scales)[r] = stored_sc;
+    }
+    if (!std::isfinite(total_w2) || !std::isfinite(total_mse) ||
+        (total_w2 > 0.0 && total_mse > max_tensor_rel2 * total_w2)) {
+        out_mb->clear();
+        out_row_scales->clear();
+        return false;
     }
     return true;
 }

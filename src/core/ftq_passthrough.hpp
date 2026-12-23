@@ -45,11 +45,23 @@ static inline float pt_decode_e2m1(uint8_t nibble) {
     return kPtE2M1F32[nibble & 0x0Fu];
 }
 
+/* Safe block-end calculation without 32-bit wraparound for any c0 < cols and block_size >= 1. */
+static inline uint32_t pt_block_end(uint32_t c0, uint32_t block_size, uint32_t cols) {
+    if (c0 >= cols) return cols;
+    const uint32_t rem = cols - c0;
+    return c0 + ((rem < block_size) ? rem : block_size);
+}
+
+/* Total NVFP4 E4M3FN block scale decoder: invalid codes (>= 0x7F) map deterministically to +0.0f. */
+static inline float pt_decode_nvfp4_scale(uint8_t s) {
+    return (s >= 0x7Fu) ? 0.0f : kPtE4M3ToF32[s];
+}
+
 /* Normative Layer-2 NVFP4 element decode: strict left-to-right IEEE F32. */
 static inline float pt_nvfp4_dequant_elem(uint8_t code, uint8_t scale_e4m3,
                                           float global_scale, bool is_div) {
     const float w = kPtE2M1F32[code & 0x0Fu];
-    const float bs = kPtE4M3ToF32[scale_e4m3];
+    const float bs = pt_decode_nvfp4_scale(scale_e4m3);
     const float scaled = w * bs;
     return is_div ? (scaled / global_scale) : (scaled * global_scale);
 }
@@ -88,8 +100,13 @@ ftq_status pt_validate_fp8_payload_nan(const ftq_format &fmt, const uint8_t *pay
  * for NVFP4, checks every folded block scale is finite and non-zero for non-zero inputs). */
 bool pt_fp16_safe(const ftq_tensor *t);
 
-/* True iff Layer-6 ftq_decode(FTQ_DTYPE_I8) succeeds on every row without non-finite Layer-2 values. */
+/* True iff Layer-6 ftq_decode(FTQ_DTYPE_I8) succeeds on [row_begin, row_end) without non-finite Layer-2 values. */
+bool pt_decode_i8_safe_range(const ftq_tensor *t, uint32_t row_begin, uint32_t row_end);
 bool pt_decode_i8_safe(const ftq_tensor *t);
+
+/* Shared range-aware decode validator used by both ftq_op_check and pt_decode_cpu. */
+ftq_status pt_validate_decode_op(const ftq_tensor *t, const ftq_decode_op *op,
+                                 uint32_t *out_r0, uint32_t *out_r1);
 
 /* Shared absmax INT8 row quantizer with tiny-amax (2^-149) exact significand extraction
  * and non-finite rejection (FTQ_ERROR_UNSUPPORTED). */

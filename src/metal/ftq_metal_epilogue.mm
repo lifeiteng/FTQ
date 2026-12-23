@@ -3149,9 +3149,6 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
     br::TensorView wa{}, wg{};
     if (!ctx || !mtl_cmd_buf || !br::tensor_view(ctx, w, &wa)) return FTQ_ERROR_INVALID_ARG;
     if ((wa.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    const uint32_t allowed_prec = wa.is_pt ? (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8)
-                                           : (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
-    if ((gemm_flags & ~allowed_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
     ftq_status vs = validate_epilogue_header(epilogue, false);
     if (vs != FTQ_OK) return vs;
 
@@ -3175,6 +3172,14 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
         if (!br::tensor_view(ctx, w_gate, &wg)) return FTQ_ERROR_INVALID_ARG;
         if ((wg.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
         if (wg.fmt.rows != wa.fmt.rows || wg.fmt.cols != wa.fmt.cols) return FTQ_ERROR_BAD_SHAPE;
+    }
+    const bool any_pt = wa.is_pt || (dual && wg.is_pt);
+    const uint32_t allowed_prec = any_pt ? (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8)
+                                         : (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
+    if ((gemm_flags & ~allowed_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (any_pt && (gemm_flags & FTQ_PREC_STRICT_I8) != 0u) {
+        if ((gemm_flags & FTQ_PREC_ALLOW_W8A8) == 0u) return FTQ_ERROR_INVALID_ARG;
+        if (!wa.is_pt || (dual && !wg.is_pt)) return FTQ_ERROR_UNSUPPORTED;
     }
 
     if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
@@ -3609,11 +3614,7 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
     const uint32_t prec_flags = desc->prec_flags;
     br::MoeTableView ta{}, tg{};
     if (!ctx || !cmd_obj || !br::moe_table_view(ctx, tbl, &ta)) return FTQ_ERROR_INVALID_ARG;
-    const uint32_t allowed_prec = ta.is_pt ? (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8)
-                                           : (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
-    if ((flags & ~FTQ_MOE_SKIP_MISSING) != 0u || (prec_flags & ~allowed_prec) != 0u) {
-        return FTQ_ERROR_UNSUPPORTED;
-    }
+    if ((flags & ~FTQ_MOE_SKIP_MISSING) != 0u) return FTQ_ERROR_UNSUPPORTED;
     ftq_status vs = validate_epilogue_header(epilogue, true);
     if (vs != FTQ_OK) return vs;
 
@@ -3655,6 +3656,14 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
     } else {
         if (!br::moe_table_view(ctx, tbl_gate, &tg)) return FTQ_ERROR_INVALID_ARG;
         if (tg.max_slots != ta.max_slots || tg.rows != ta.rows || tg.cols != ta.cols) return FTQ_ERROR_BAD_SHAPE;
+    }
+    const bool any_pt = ta.is_pt || (dual && tg.is_pt);
+    const uint32_t allowed_prec = any_pt ? (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8)
+                                         : (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
+    if ((prec_flags & ~allowed_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (any_pt && (prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
+        if ((prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) return FTQ_ERROR_INVALID_ARG;
+        if (!ta.is_pt || (dual && !tg.is_pt)) return FTQ_ERROR_UNSUPPORTED;
     }
 
     const uint32_t n_tokens = desc->n_tokens;

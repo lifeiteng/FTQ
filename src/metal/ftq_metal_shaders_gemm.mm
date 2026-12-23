@@ -1828,6 +1828,7 @@ kernel void pt_decode_i8(device const uchar *payload [[buffer(0)]],
 
     threadgroup int  tg_int[8];
     threadgroup uint tg_u32[8];
+    threadgroup uint tg_amax[8]; /* Separate TG array avoids WAR race when MXFP4 falls through to absmax */
 
     if (cfg.pt_kind == 0x10u) { /* MXFP4 exact-I8 path up to e_max <= 254 */
         uint n_sblocks = cfg.scale_cols;
@@ -1838,17 +1839,23 @@ kernel void pt_decode_i8(device const uchar *payload [[buffer(0)]],
         int local_emax = -1;
         for (uint b = tid; b < n_sblocks; b += 256u) {
             uint c0 = b * 32u;
-            uint c1 = min(c0 + 32u, cfg.cols);
+            uint c1 = c0 + min(32u, cfg.cols - c0);
+            uchar e = rs[b];
+            float sc_f = pt_decode_e8m0_f32(e);
             bool nz = false;
+            bool nonfinite = false;
             for (uint c = c0; c < c1; ++c) {
                 uchar byte = rp[c >> 1u];
                 uchar code = (c & 1u) ? (byte >> 4u) : (byte & 0x0Fu);
-                if ((code & 7u) != 0u) { nz = true; break; }
+                if ((code & 7u) != 0u) {
+                    nz = true;
+                    if (e == 0xFFu || !isfinite(kPtE2M1F32[code] * sc_f)) { nonfinite = true; break; }
+                }
             }
-            if (nz) {
-                uchar e = rs[b];
-                if (e == 0xFFu) local_emax = 300;
-                else local_emax = max(local_emax, int(e));
+            if (nonfinite) {
+                local_emax = 300;
+            } else if (nz) {
+                local_emax = max(local_emax, int(e));
             }
         }
         int sm = simd_max(local_emax);
@@ -1923,10 +1930,10 @@ kernel void pt_decode_i8(device const uchar *payload [[buffer(0)]],
         local_amax = max(local_amax, wb & 0x7FFFFFFFu);
     }
     uint sg_am = simd_max(local_amax);
-    if (lane == 0u) tg_u32[sg] = sg_am;
+    if (lane == 0u) tg_amax[sg] = sg_am;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint amax_u = tg_u32[0];
-    for (uint i = 1u; i < 8u; ++i) amax_u = max(amax_u, tg_u32[i]);
+    uint amax_u = tg_amax[0];
+    for (uint i = 1u; i < 8u; ++i) amax_u = max(amax_u, tg_amax[i]);
 
     if (amax_u == 0u) {
         if (tid == 0u) dst_scales_u32[r] = 0u;
@@ -1981,6 +1988,28 @@ kernel void pt_get_rows_f32(device const uchar *payload [[buffer(0)]],
     dst_u32[ulong(out_r) * cfg.aux + c] = bits;
 }
 
+// In-encoder F16 1D copy (for borrowed compute encoders on F16 GEMV overlap).
+kernel void f16_copy_1d(device const ushort *src [[buffer(0)]],
+                        device ushort *dst [[buffer(1)]],
+                        constant uint &n [[buffer(2)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid < n) dst[gid] = src[gid];
+}
+
+// In-encoder MoE input X staging copy (preserves x_tok_s / x_slot_s when staging overlapping X into scratch).
+kernel void f32_copy_moe_x(device const uchar *src_x [[buffer(0)]],
+                           device float *dst_x [[buffer(1)]],
+                           constant MetalMoeArgs &ma [[buffer(2)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    uint c = gid.x;
+    uint row_idx = gid.y; // 0 .. n_tokens * n_x_slots - 1
+    if (c >= ma.valid_cols || row_idx >= ma.n_pairs) return;
+    uint t = row_idx / ma.n_x_slots;
+    uint xs = row_idx - t * ma.n_x_slots;
+    device const float *srow = (device const float *)(src_x + ulong(t) * ma.x_tok_s + ulong(xs) * ma.x_slot_s);
+    dst_x[ulong(row_idx) * ulong(ma.valid_cols) + c] = srow[c];
+}
+
 // Dense M=1 F32 GEMV: 4 SGs (128 threads), 1 SG per output row (4 rows per TG).
 kernel void pt_gemv_f32(device const uchar *payload [[buffer(0)]],
                         device const uchar *scales [[buffer(1)]],
@@ -1993,8 +2022,8 @@ kernel void pt_gemv_f32(device const uchar *payload [[buffer(0)]],
     uint r = group * 4u + sg;
     if (r >= cfg.rows) return;
     float acc = 0.0f;
-    for (uint c = lane; c < cfg.cols; c += 32u) {
-        float w = pt_decode_elem_f32(payload, scales, r, c, cfg.cols, cfg.pt_kind, cfg.scale_kind,
+    for (ulong c = lane; c < ulong(cfg.cols); c += 32ull) {
+        float w = pt_decode_elem_f32(payload, scales, r, uint(c), cfg.cols, cfg.pt_kind, cfg.scale_kind,
                                      cfg.eff_br, cfg.eff_bc, cfg.scale_cols, cfg.global_scale);
         acc = fma(w, x[c], acc);
     }
@@ -2014,8 +2043,8 @@ kernel void pt_gemv_f16_io(device const uchar *payload [[buffer(0)]],
     uint r = group * 4u + sg;
     if (r >= cfg.rows) return;
     float acc = 0.0f;
-    for (uint c = lane; c < cfg.cols; c += 32u) {
-        float w = pt_decode_elem_f32(payload, scales, r, c, cfg.cols, cfg.pt_kind, cfg.scale_kind,
+    for (ulong c = lane; c < ulong(cfg.cols); c += 32ull) {
+        float w = pt_decode_elem_f32(payload, scales, r, uint(c), cfg.cols, cfg.pt_kind, cfg.scale_kind,
                                      cfg.eff_br, cfg.eff_bc, cfg.scale_cols, cfg.global_scale);
         acc = fma(w, float(x[c]), acc);
     }
@@ -2039,8 +2068,8 @@ kernel void pt_gemm_f32_batched(device const uchar *payload [[buffer(0)]],
     if (r >= cfg.rows || m0 >= cfg.batch) return;
     uint bm = min(8u, cfg.batch - m0);
     float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    for (uint c = lane; c < cfg.cols; c += 32u) {
-        float w = pt_decode_elem_f32(payload, scales, r, c, cfg.cols, cfg.pt_kind, cfg.scale_kind,
+    for (ulong c = lane; c < ulong(cfg.cols); c += 32ull) {
+        float w = pt_decode_elem_f32(payload, scales, r, uint(c), cfg.cols, cfg.pt_kind, cfg.scale_kind,
                                      cfg.eff_br, cfg.eff_bc, cfg.scale_cols, cfg.global_scale);
         #pragma unroll
         for (uint b = 0u; b < 8u; ++b) {
@@ -2264,8 +2293,8 @@ kernel void pt_moe_gemv_f32(device const uchar *blob_bytes [[buffer(0)]],
     uint eff_bc = (sl.block_cols == 0u) ? sl.cols : sl.block_cols;
 
     float acc = 0.0f;
-    for (uint c = lane; c < sl.cols; c += 32u) {
-        float w = pt_decode_elem_f32(payload, scales, r, c, sl.cols, sl.pt_kind, sl.scale_kind,
+    for (ulong c = lane; c < ulong(sl.cols); c += 32ull) {
+        float w = pt_decode_elem_f32(payload, scales, r, uint(c), sl.cols, sl.pt_kind, sl.scale_kind,
                                      eff_br, eff_bc, sl.scale_cols, sl.global_scale);
         acc = fma(w, xrow[c], acc);
     }
@@ -2318,8 +2347,8 @@ kernel void pt_moe_weighted_reduce_f32(device const uchar *blob_bytes [[buffer(0
         uint eff_bc = (sl.block_cols == 0u) ? sl.cols : sl.block_cols;
 
         float acc = 0.0f;
-        for (uint c = lane; c < sl.cols; c += 32u) {
-            float w = pt_decode_elem_f32(payload, scales, r, c, sl.cols, sl.pt_kind, sl.scale_kind,
+        for (ulong c = lane; c < ulong(sl.cols); c += 32ull) {
+            float w = pt_decode_elem_f32(payload, scales, r, uint(c), sl.cols, sl.pt_kind, sl.scale_kind,
                                          eff_br, eff_bc, sl.scale_cols, sl.global_scale);
             acc = fma(w, xrow[c], acc);
         }
@@ -3233,7 +3262,7 @@ inline void pt_gemm_f16_tensor_k32_impl(device const uchar *payload,
     uint n_col = tid & 63u;
     uint m_off = tid >> 6u; // 0 or 1
     uint r_abs = n_base + n_col;
-    uint s_row_off = (r_abs < cfg.rows) ? (r_abs / cfg.eff_br) * cfg.scale_cols : 0u;
+    ulong s_row_off = (r_abs < cfg.rows) ? ulong(r_abs / cfg.eff_br) * ulong(cfg.scale_cols) : 0ull;
 
     matmul2d<matmul2d_descriptor(32, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply),
              execution_simdgroups<4>> mm_mul;

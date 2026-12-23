@@ -171,6 +171,7 @@ static ftq_status build_static_pt_moe_part(
         if (st != FTQ_OK) return st;
 
         if (e == 0u) {
+            if (tv.fmt.cols > kMaxMetalPtCols) return FTQ_ERROR_BAD_SHAPE;
             tbl->rows = tv.fmt.rows;
             tbl->cols = tv.fmt.cols;
             tbl->pr_max = tv.fmt.rows;
@@ -182,18 +183,27 @@ static ftq_status build_static_pt_moe_part(
             tbl->weight_class = locked_cls;
             if (c->hasTensor) {
                 if (tbl->pt_kind == FTQ_PT_E2M1_MXFP4) {
-                    try_exact_i8 = true;
-                    const uint32_t n_sb = (tbl->cols + 31u) / 32u;
-                    sidecar_bytes_per_slot = tbl->rows * ((n_sb + 1u) >> 1u);
+                    if (metal_pt_sidecar_bytes_per_slot(tbl->rows, tbl->cols, tbl->pt_kind, &sidecar_bytes_per_slot)) {
+                        try_exact_i8 = true;
+                    }
                 } else if ((tbl->pt_kind == FTQ_PT_E2M1_NVFP4_MUL || tbl->pt_kind == FTQ_PT_E2M1_NVFP4_DIV) &&
                            kMetalPtEnableNvfp4ApproxW8A8) {
-                    try_approx_w8a8 = true;
-                    sidecar_bytes_per_slot = tbl->rows * ((tbl->cols + 15u) / 16u);
+                    if (metal_pt_sidecar_bytes_per_slot(tbl->rows, tbl->cols, tbl->pt_kind, &sidecar_bytes_per_slot)) {
+                        try_approx_w8a8 = true;
+                    }
                 }
             }
             if (try_exact_i8 || try_approx_w8a8) {
-                h_sidecar_pool.resize(size_t(n_slots) * size_t(sidecar_bytes_per_slot), 0u);
-                h_sidecar_rscales.resize(size_t(n_slots) * size_t(tbl->rows), 0.0f);
+                size_t pool_bytes = 0u, rsc_elems = 0u;
+                if (!ftq_internal::safe_mul_size(size_t(n_slots), size_t(sidecar_bytes_per_slot), &pool_bytes) ||
+                    !ftq_internal::safe_mul_size(size_t(n_slots), size_t(tbl->rows), &rsc_elems)) {
+                    try_exact_i8 = false;
+                    try_approx_w8a8 = false;
+                    sidecar_bytes_per_slot = 0u;
+                } else {
+                    h_sidecar_pool.resize(pool_bytes, 0u);
+                    h_sidecar_rscales.resize(rsc_elems, 0.0f);
+                }
             }
         }
 
@@ -205,9 +215,10 @@ static ftq_status build_static_pt_moe_part(
         if (try_exact_i8) {
             std::vector<uint8_t> sh;
             std::vector<float> rs;
-            if (metal_pt_build_mxfp4_sidecar(tv.fmt, tv.payload, static_cast<const uint8_t *>(tv.scales), &sh, &rs)) {
-                std::memcpy(h_sidecar_pool.data() + size_t(e) * sidecar_bytes_per_slot, sh.data(), sh.size());
-                std::memcpy(h_sidecar_rscales.data() + size_t(e) * tbl->rows, rs.data(), rs.size() * sizeof(float));
+            if (metal_pt_build_mxfp4_sidecar(tv.fmt, tv.payload, static_cast<const uint8_t *>(tv.scales), &sh, &rs) &&
+                sh.size() <= size_t(sidecar_bytes_per_slot) && rs.size() == size_t(tbl->rows)) {
+                std::memcpy(h_sidecar_pool.data() + size_t(e) * size_t(sidecar_bytes_per_slot), sh.data(), sh.size());
+                std::memcpy(h_sidecar_rscales.data() + size_t(e) * size_t(tbl->rows), rs.data(), rs.size() * sizeof(float));
                 slot_w8 = 1u;
             } else {
                 try_exact_i8 = false;
@@ -217,9 +228,10 @@ static ftq_status build_static_pt_moe_part(
         } else if (try_approx_w8a8) {
             std::vector<uint8_t> mb;
             std::vector<float> rs;
-            if (metal_pt_build_nvfp4_sidecar(tv.fmt, tv.payload, static_cast<const uint8_t *>(tv.scales), &mb, &rs)) {
-                std::memcpy(h_sidecar_pool.data() + size_t(e) * sidecar_bytes_per_slot, mb.data(), mb.size());
-                std::memcpy(h_sidecar_rscales.data() + size_t(e) * tbl->rows, rs.data(), rs.size() * sizeof(float));
+            if (metal_pt_build_nvfp4_sidecar(tv.fmt, tv.payload, static_cast<const uint8_t *>(tv.scales), &mb, &rs) &&
+                mb.size() <= size_t(sidecar_bytes_per_slot) && rs.size() == size_t(tbl->rows)) {
+                std::memcpy(h_sidecar_pool.data() + size_t(e) * size_t(sidecar_bytes_per_slot), mb.data(), mb.size());
+                std::memcpy(h_sidecar_rscales.data() + size_t(e) * size_t(tbl->rows), rs.data(), rs.size() * sizeof(float));
                 slot_w8 = 1u;
             } else {
                 try_approx_w8a8 = false;
@@ -685,28 +697,17 @@ static ftq_status build_dynamic_pt_moe_part(
                                           weight_class->rate_q3, weight_class->lut_kind, weight_class->scale_kind,
                                           weight_class->lut_id, weight_class->lut_version);
     if (st != FTQ_OK) return st;
+    if (weight_class->cols > kMaxMetalPtCols) return FTQ_ERROR_BAD_SHAPE;
 
     const uint8_t pt_kind = weight_class->lut_kind;
     uint32_t sidecar_bytes_per_slot = 0u;
     if (opt_pt_w8a8) {
         if (!c->hasTensor) return FTQ_ERROR_UNSUPPORTED;
-        if (pt_kind == FTQ_PT_E2M1_MXFP4) {
-            const uint32_t n_sb = (weight_class->cols + 31u) / 32u;
-            uint64_t sb = 0u;
-            if (!ftq_internal::safe_mul_u64(weight_class->rows, (n_sb + 1u) >> 1u, &sb) || sb > UINT32_MAX) {
-                return FTQ_ERROR_BAD_SHAPE;
-            }
-            sidecar_bytes_per_slot = uint32_t(sb);
-        } else if ((pt_kind == FTQ_PT_E2M1_NVFP4_MUL || pt_kind == FTQ_PT_E2M1_NVFP4_DIV) &&
-                   kMetalPtEnableNvfp4ApproxW8A8) {
-            const uint32_t n_sb = (weight_class->cols + 15u) / 16u;
-            uint64_t sb = 0u;
-            if (!ftq_internal::safe_mul_u64(weight_class->rows, n_sb, &sb) || sb > UINT32_MAX) {
-                return FTQ_ERROR_BAD_SHAPE;
-            }
-            sidecar_bytes_per_slot = uint32_t(sb);
-        } else {
-            return FTQ_ERROR_UNSUPPORTED;
+        /* Dynamic FTQ_MOE_TABLE_OPT_PT_W8A8 supports exact MXFP4 only; NVFP4 stays FP16/F32 on dynamic tables
+         * so outlier dynamic experts are never unexpectedly quarantined by the Policy C adaptive weight gate. */
+        if (pt_kind != FTQ_PT_E2M1_MXFP4) return FTQ_ERROR_UNSUPPORTED;
+        if (!metal_pt_sidecar_bytes_per_slot(weight_class->rows, weight_class->cols, pt_kind, &sidecar_bytes_per_slot)) {
+            return FTQ_ERROR_BAD_SHAPE;
         }
     }
 
@@ -748,10 +749,11 @@ static ftq_status build_dynamic_pt_moe_part(
         tbl->weight_class.struct_size = (uint32_t)sizeof(ftq_moe_class_desc);
         tbl->blob_buf = buf;
         tbl->pt_slot_fp16_safe.assign(max_slots, 1u);
-        tbl->all_fp16_mma_safe = true;
+        tbl->pt_slot_valid_host.assign(max_slots, 0u);
+        tbl->all_fp16_mma_safe.store(true, std::memory_order_release);
         tbl->pt_all_exact_i8 = opt_pt_w8a8 && (pt_kind == FTQ_PT_E2M1_MXFP4);
-        tbl->pt_all_approx_w8a8 = opt_pt_w8a8 && (pt_kind != FTQ_PT_E2M1_MXFP4);
-        tbl->all_w8a8_eligible = tbl->pt_all_exact_i8 || (tbl->pt_all_approx_w8a8 && kMetalPtEnableNvfp4ApproxW8A8);
+        tbl->pt_all_approx_w8a8 = false;
+        tbl->all_w8a8_eligible = tbl->pt_all_exact_i8;
 
         tbl->slots_buf = allocate(c, total_slots_bytes);
         tbl->slot_valid_buf = allocate(c, max_slots);
@@ -989,17 +991,16 @@ struct ValidatedPartSlot {
     std::vector<float> pt_sidecar_rscales;
 };
 
-static void recompute_pt_dynamic_fp16_safe(ftq_metal_moe_part *part) {
+static void recompute_pt_dynamic_fp16_safe_locked(ftq_metal_moe_part *part) {
     if (!part || !part->is_pt || !part->is_dynamic) return;
-    const auto *valid = static_cast<const uint8_t *>(part->slot_valid_buf.contents);
     bool safe = true;
     for (uint32_t s = 0u; s < part->max_slots; ++s) {
-        if (valid && valid[s] && !part->pt_slot_fp16_safe[s]) {
+        if (part->pt_slot_valid_host[s] && !part->pt_slot_fp16_safe[s]) {
             safe = false;
             break;
         }
     }
-    part->all_fp16_mma_safe = safe;
+    part->all_fp16_mma_safe.store(safe, std::memory_order_release);
 }
 
 static void invalidate_part_slot(ftq_metal_moe_part *part, uint32_t slot) {
@@ -1010,8 +1011,10 @@ static void invalidate_part_slot(ftq_metal_moe_part *part, uint32_t slot) {
     if (part->is_pt) {
         auto *slots = static_cast<MetalMoePtSlot *>(part->slots_buf.contents);
         if (slots) slots[slot].valid = 0u;
+        std::lock_guard<std::mutex> g(part->pt_fp16_mu);
+        if (slot < part->pt_slot_valid_host.size()) part->pt_slot_valid_host[slot] = 0u;
         if (slot < part->pt_slot_fp16_safe.size()) part->pt_slot_fp16_safe[slot] = 1u;
-        recompute_pt_dynamic_fp16_safe(part);
+        recompute_pt_dynamic_fp16_safe_locked(part);
     } else {
         auto *slots = static_cast<MetalMoeSlot *>(part->slots_buf.contents);
         if (slots) slots[slot].valid = 0u;
@@ -1063,14 +1066,9 @@ ftq_status validate_dynamic_part_slot(
         if (part->opt_pt_w8a8) {
             if (part->pt_kind == FTQ_PT_E2M1_MXFP4) {
                 if (!metal_pt_build_mxfp4_sidecar(lay.fmt, payload_ptr, scales_ptr,
-                                                  &out_val->pt_sidecar, &out_val->pt_sidecar_rscales)) {
-                    return FTQ_ERROR_UNSUPPORTED;
-                }
-                out_val->pt_w8a8_ready = true;
-            } else if ((part->pt_kind == FTQ_PT_E2M1_NVFP4_MUL || part->pt_kind == FTQ_PT_E2M1_NVFP4_DIV) &&
-                       kMetalPtEnableNvfp4ApproxW8A8) {
-                if (!metal_pt_build_nvfp4_sidecar(lay.fmt, payload_ptr, scales_ptr,
-                                                  &out_val->pt_sidecar, &out_val->pt_sidecar_rscales)) {
+                                                  &out_val->pt_sidecar, &out_val->pt_sidecar_rscales) ||
+                    out_val->pt_sidecar.size() > size_t(part->pt_sidecar_bytes_per_slot) ||
+                    out_val->pt_sidecar_rscales.size() != size_t(part->rows)) {
                     return FTQ_ERROR_UNSUPPORTED;
                 }
                 out_val->pt_w8a8_ready = true;
@@ -1151,11 +1149,15 @@ void commit_dynamic_part_slot(ftq_metal_moe_part *part, uint32_t slot, const Val
         slots[slot].scales_off_bytes = uint64_t(val.byte_offset + size_t(val.lay.scales_offset));
         slots[slot].global_scale = val.resolved_delta;
         slots[slot].w8a8_eligible = val.pt_w8a8_ready ? 1u : 0u;
-        part->pt_slot_fp16_safe[slot] = val.pt_fp16_safe ? 1u : 0u;
+        {
+            std::lock_guard<std::mutex> g(part->pt_fp16_mu);
+            part->pt_slot_fp16_safe[slot] = val.pt_fp16_safe ? 1u : 0u;
+            part->pt_slot_valid_host[slot] = 1u;
+            recompute_pt_dynamic_fp16_safe_locked(part);
+        }
         std::atomic_thread_fence(std::memory_order_release);
         slots[slot].valid = 1u;
         if (valid_dst) valid_dst[slot] = 1u;
-        recompute_pt_dynamic_fp16_safe(part);
         return;
     }
 
@@ -1194,7 +1196,7 @@ void fill_part_info(const ftq_metal_moe_table *b, uint32_t part_idx, ftq_moe_tab
     if (p->shared_rot_out)    caps |= FTQ_MOE_CAP_SHARED_ROT_OUT;
     if (!p->has_rot_out)      caps |= FTQ_MOE_CAP_WEIGHTED_REDUCE;
     if (b->is_dynamic)        caps |= FTQ_MOE_CAP_DYNAMIC;
-    if (p->all_fp16_mma_safe && !p->has_rot_out && (p->rows & 1u) == 0u && p->rows >= 2u) {
+    if (p->all_fp16_mma_safe.load(std::memory_order_acquire) && !p->has_rot_out && (p->rows & 1u) == 0u && p->rows >= 2u) {
         caps |= FTQ_MOE_CAP_PACKED_GLU_PREFILL;
     }
     out_info->caps = caps;
@@ -1273,9 +1275,11 @@ ftq_status metal_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc 
                                       ? (desc->host_headers64 + (size_t(p) * size_t(desc->n_slots)) * 64u)
                                       : nullptr;
             const ftq_moe_class_desc *exp_cls = nullptr;
-            if (pd.cls.rows != 0u) {
-                if (pd.cls.struct_size != (uint32_t)sizeof(ftq_moe_class_desc)) return FTQ_ERROR_ABI_MISMATCH;
-                if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u) return FTQ_ERROR_UNSUPPORTED;
+            if (pd.cls.struct_size != (uint32_t)sizeof(ftq_moe_class_desc)) return FTQ_ERROR_ABI_MISMATCH;
+            if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u) return FTQ_ERROR_UNSUPPORTED;
+            const bool is_wildcard = (pd.cls.rows == 0u && pd.cls.cols == 0u && pd.cls.flags == 0u);
+            if (!is_wildcard) {
+                if (pd.cls.rows == 0u || pd.cls.cols == 0u) return FTQ_ERROR_BAD_SHAPE;
                 exp_cls = &pd.cls;
             }
             ftq_status st = build_static_moe_part(c, desc->n_slots, hdrs, (__bridge void *)bpart,

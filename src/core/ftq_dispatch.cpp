@@ -223,7 +223,8 @@ FTQ_API ftq_status ftq_moe_table_create(ftq_ctx *ctx, const ftq_moe_table_desc *
     if (st != FTQ_OK) return st;
     if (desc->mode != FTQ_MOE_TABLE_STATIC && desc->mode != FTQ_MOE_TABLE_DYNAMIC) return FTQ_ERROR_UNSUPPORTED;
     if ((desc->flags & ~FTQ_MOE_TABLE_OPT_PT_W8A8) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if (!ctx->vtbl->supports_passthrough && (desc->flags & FTQ_MOE_TABLE_OPT_PT_W8A8) != 0u) {
+    if ((desc->flags & FTQ_MOE_TABLE_OPT_PT_W8A8) != 0u &&
+        (!ctx->vtbl->supports_passthrough || desc->mode != FTQ_MOE_TABLE_DYNAMIC)) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     if (desc->n_slots == 0u || desc->n_parts == 0u || desc->n_parts > FTQ_MAX_BUNDLE_PARTS || !desc->parts) {

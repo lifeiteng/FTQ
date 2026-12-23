@@ -2836,11 +2836,9 @@ ftq_status cpu_op_check_impl(const ftq_op_check_arg *arg, ftq_op_requirements *o
             }
             if (op->domain > FTQ_DOMAIN_STORED) return reject(FTQ_ERROR_UNSUPPORTED);
             if (ftq_format_is_passthrough(&wd->tensor.fmt)) {
-                if (op->flags != 0u) return reject(FTQ_ERROR_UNSUPPORTED);
-                if (op->dst_dtype == FTQ_DTYPE_I8 &&
-                    (op->domain != FTQ_DOMAIN_STORED || !pt_decode_i8_safe(&wd->tensor))) {
-                    return reject(FTQ_ERROR_UNSUPPORTED);
-                }
+                uint32_t r0 = 0u, r1 = 0u;
+                st = pt_validate_decode_op(&wd->tensor, op, &r0, &r1);
+                if (st != FTQ_OK) return reject(st);
                 out_req->supported = 1u;
                 out_req->reject_reason = FTQ_OK;
                 out_req->selected_path = FTQ_PATH_PASSTHROUGH_F32;

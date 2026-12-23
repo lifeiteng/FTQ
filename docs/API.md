@@ -9,6 +9,8 @@
 - `const char *ftq_strerror(ftq_status status)` — Human-readable error string for `FTQ_OK` and `FTQ_ERROR_*` codes.
 - `ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec)` — Decomposes any `rate_q3 ∈ [8, 64]` (`1.000..8.000 bpw` @ `0.125` step) into `(nc, fine_bits, coarse_words, fine_words, tile_bytes, default_delta)`.
 - `void ftq_format_init(ftq_format *fmt, uint32_t rows, uint32_t cols, uint16_t rate_q3)`
+- `ftq_status ftq_pt_class_validate(uint32_t rows, uint32_t cols, uint32_t flags, uint16_t rate_q3, uint8_t pt_kind, uint8_t scale_kind, uint16_t block_rows, uint16_t block_cols)` — Validates a pass-through class tuple without inspecting `fine_delta` (used by MoE class validation and `ftq_format_validate`).
+- Pass-through inline helpers in `ftq_format.h`: `ftq_format_is_passthrough`, `ftq_format_pt_kind`, `ftq_format_pt_block_rows`, `ftq_format_pt_block_cols`, `ftq_format_pt_global_scale`, `ftq_format_init_mxfp4`, `ftq_format_init_nvfp4_mul`, `ftq_format_init_nvfp4_div`, `ftq_format_init_mxfp8`, `ftq_format_init_fp8`, and `ftq_moe_class_desc_init_passthrough`.
 - `ftq_status ftq_format_validate(const ftq_format *fmt)`
 - `ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_rates_q3, ftq_buffer_sizes *out_sizes)` — A NULL schedule uses the nominal rate for every tile row, matching the encoder. Supply the actual schedule for exact variable-rate sizes.
 - `ftq_encode_sizes_upper_bound(fmt, out_sizes)` — Header-only allocation helper. For an unknown variable-rate schedule, reserves payload capacity at 8 bpw for every tile row. Static sizes are unchanged.
@@ -24,9 +26,10 @@
 - **Stateless per-call commands (`ftq_cmd`)**: `ftq_cmd_cpu(pfor, pfor_ctx, n_workers, scratch)`, `ftq_cmd_cuda(...)`, `ftq_cmd_metal(...)`, `ftq_cmd_vulkan(...)`, `ftq_cmd_webgpu(...)`.
 - **Cold weight & MoE table binding**:
   - `ftq_weight_bind(ctx, &desc, &w)` (or inline `ftq_weight_bind_blob`), `ftq_weight_get_info(w, &info)`, `ftq_weight_destroy(w)`.
-  - `ftq_moe_table_create(ctx, &desc, &tbl)` (`FTQ_MOE_TABLE_STATIC` or multi-chunk `FTQ_MOE_TABLE_DYNAMIC`), `ftq_moe_table_update_slot`, `ftq_moe_table_evict_slot`, `ftq_moe_table_get_info(tbl, part, &info)`, `ftq_moe_table_destroy(tbl)`, and projection handle `ftq_proj(tbl, part)`.
+  - Pass-through weight capability bits (`ftq_weight_info.caps`): `FTQ_WEIGHT_CAP_PASSTHROUGH (1u << 3)`, `FTQ_WEIGHT_CAP_PT_EXACT_I8 (1u << 4)` (lossless MXFP4 3-bit right-shift INT8 grid eligible), and `FTQ_WEIGHT_CAP_PT_APPROX_W8A8 (1u << 5)` (NVFP4 u8-multiplier approximate INT8 sidecar ready; on Metal gated by the bind-time Policy C weight-error check below).
+  - `ftq_moe_table_create(ctx, &desc, &tbl)` (`FTQ_MOE_TABLE_STATIC` or multi-chunk `FTQ_MOE_TABLE_DYNAMIC`; additive flag `FTQ_MOE_TABLE_OPT_PT_W8A8 (1u << 0)` opts dynamic Metal exact-`MXFP4` pass-through parts into upfront W8A8 sidecar pool preallocation and slot quarantine on non-conforming slots — rejected with `FTQ_ERROR_UNSUPPORTED` on CPU, static tables, non-PT-capable backends, and dynamic `NVFP4`), `ftq_moe_table_update_slot`, `ftq_moe_table_evict_slot`, `ftq_moe_table_get_info(tbl, part, &info)`, `ftq_moe_table_destroy(tbl)`, and projection handle `ftq_proj(tbl, part)`.
 - **Cold operation check & scratch sizing**:
-  - `ftq_op_check(ctx, &arg, &req)` — Validates support using the same internal dispatch predicate, reports `selected_path` (`FTQ_PATH_*`), `capturable`, `extra_launches`, and exact `scratch_bytes` / `scratch_align`.
+  - `ftq_op_check(ctx, &arg, &req)` — Validates support using the same internal dispatch predicate, reports `selected_path` (`FTQ_PATH_*`, including `FTQ_PATH_PASSTHROUGH_F32 (8u)`, `FTQ_PATH_PASSTHROUGH_FP16_MMA (9u)`, `FTQ_PATH_PASSTHROUGH_W8A8_MMA (10u)`, and reserved `FTQ_PATH_PASSTHROUGH_NATIVE (11u)`), `capturable`, `extra_launches`, and exact `scratch_bytes` / `scratch_align`.
 
 ### 7 Unified Compute Verbs + CPU View Fast Path
 1. `ftq_linear(ctx, cmd, w, op)` — Dense GEMV/GEMM (`FTQ_DTYPE_F32 | F16 | I8 | BLOCK_I8` inputs, `FTQ_DTYPE_F32 | F16` outputs, `prec_flags` `FTQ_PREC_F32` / `FTQ_PREC_ALLOW_FP16` / `FTQ_PREC_ALLOW_W8A8` / `FTQ_PREC_STRICT_I8`, optional `[row_begin, row_end)` slice, CPU scattered pointers, and optional `ftq_epilogue`).
@@ -124,6 +127,68 @@ All GPU backends share the unified `ftq_weight`, `ftq_moe_table`, `ftq_op_check`
 ## 3. C++17, Python & Rust Bindings
 - **C++17 (`include/ftq/ftq.hpp`)**: Header-only RAII wrappers `ftq::Context`, `ftq::Weight`, `ftq::MoeTable`, `ftq::OwnedTensor`, `ftq::ThreadPool`, `ftq::Workspace`, and `ftq::Error`.
 - **Python (`bindings/python/ftq`)**: `ftq.encode(W, bpw=..., row_tile=..., lut_kind=..., custom_lut=...)`, `ftq.encode_torch(W_torch, bpw=..., row_tile=..., custom_lut=...)` (optional `torch>=2.10` extra; PyTorch + Triton CUDA / MPS GPU encoder supporting FP32/BF16/FP16/FP8/MXFP4/NVFP4), `t.decode()`, `t.get_rows(row_ids, dtype="f32"|"f16")`, `t.gemv(x)`, `t.dequant_i8(padded=...)`, `ftq.SafetensorsWriter` (including `shared_signs_in`, `shared_signs_out`, `rotation_group` deduplication) / `ftq.FtqBlobWriter` / unified `ftq.open_reader(path)`, and reference `ftq.nn.FTQLinear`. Automatically releases the Python GIL during C calls.
+  - **Pass-through wrappers (`lut=None`)**:
+    - `ftq.wrap_mxfp4(weight_packed, scales_e8m0, *, cols=None)` — Zero-copy wrapper for packed E2M1 (`uint8`/`int8`) + E8M0 `(1, 32)` scales.
+    - `ftq.wrap_nvfp4(weight_packed, scales_e4m3, global_scale, *, scale_mode, cols=None)` — Zero-copy wrapper for packed E2M1 + FP8 E4M3 `(1, 16)` scales + finite positive `global_scale`; `scale_mode` is required and must be `"mul"` or `"div"`.
+    - `ftq.wrap_fp8(weight_e4m3, scales, *, block_size=(128, 128), scale_kind="auto")` — Zero-copy wrapper for `float8_e4m3fn` (`uint8`) with FP32, FP16, or E8M0 scales.
+    - `ftq.wrap_mxfp8(weight_e4m3, scales_e8m0)` — Shorthand for `wrap_fp8(..., block_size=(1, 32), scale_kind=FTQ_SCALE_E8M0)`.
+    - `ftq.open_safetensors_raw(path)` — Opens raw upstream `.safetensors` shards (no `ftq.manifest`) via `RawSafetensorsReader` (`get_tensor(name, *, zero_copy=True)`) returning zero-copy NumPy views suitable for `wrap_*`.
+    - `FtqReader.get_tensor(name=None, zero_copy=False)` — Supports `zero_copy=True` to raise on component misalignment instead of copying. `with_scales()` rejects pass-through tensors with `ValueError`.
   - `FTQLinear` checkpoints retain the original FTQ blob and optional bias. Legacy INT8-only checkpoints require the matching padded layout and rotation flags. A single CPU input uses native GEMV. Batch and GPU calls decode the logical matrix to FP32 and cache it by default (4 bytes per logical weight). Pass `cache_decoded=False` to release that matrix after each call. The cache is excluded from checkpoints.
   - FP4 inputs require one scale per packed block, with matching leading dimensions. The block size is 32 for MXFP4 and 16 for NVFP4. `blob_size_for_format` requires integer dimensions in the positive uint32 range.
-- **Rust (`bindings/rust/ftq` & `ftq-sys`)**: `Context::cpu(...)`, `Weight`, `OwnedTensor::encode_f32(...)`, `OwnedTensor::to_blob()` (`Vec<u64>`, 8-byte aligned), `TensorView::from_blob_u64(...)`, `view.decode_f32(...)`, `view.decode_f16(...)`, `view.dequant_i8(decode_flags)`, `view.gemv_f32(...)`.
+- **Rust (`bindings/rust/ftq` & `ftq-sys`)**: `Context::cpu(...)`, `Weight`, `OwnedTensor::encode_f32(...)`, `OwnedTensor::to_blob()` (`Vec<u64>`, 8-byte aligned), `TensorView::from_blob_u64(...)`, `view.decode_f32(...)`, `view.decode_f16(...)`, `view.dequant_i8(decode_flags)`, `view.gemv_f32(...)`. Pass-through parity in `ftq-sys` exports `FTQ_FLAG_PASSTHROUGH`, `FTQ_HAS_PASSTHROUGH`, `FTQ_SCALE_E8M0`, `FTQ_SCALE_FP8_E4M3`, `FTQ_PT_*`, `FTQ_WEIGHT_CAP_PASSTHROUGH`, `FTQ_WEIGHT_CAP_PT_*`, `FTQ_MOE_TABLE_OPT_PT_W8A8`, `FTQ_PATH_PASSTHROUGH_*`, and the `ftq_format_*` / `ftq_moe_class_desc_init_passthrough` helpers, with `lut == NULL` support in `ftq`.
+
+---
+
+## 4. Native FP4 / FP8 Pass-Through Contract & Phase 1 Matrix
+
+Wire and container rules are specified in [FORMAT.md](FORMAT.md#7-native-fp4--fp8-pass-through-layout-ftq_flag_passthrough). `ftq_encode_f32` and `ftq_workspace_size(FTQ_OP_ENCODE, ...)` reject `FTQ_FLAG_PASSTHROUGH` with `FTQ_ERROR_UNSUPPORTED`.
+
+### 4.1 Six-Layer Numerical Contract
+1. **Layer 1 (Wire / Storage)**: Bit-exact preservation of native E2M1/E4M3FN payloads, block scales, and exact IEEE F32 `global_scale` (`MUL` or `DIV`) bits.
+2. **Layer 2 (Normative F32 Decode)**: Strict left-to-right IEEE F32 reconstruction (`MXFP4`: `E2M1 * E8M0`; `NVFP4_MUL`: `(E2M1 * E4M3) * g`; `NVFP4_DIV`: `(E2M1 * E4M3) / g`; `FP8`: `E4M3 * scale`). Extreme exponents may overflow to IEEE `±Inf`.
+3. **Layer 3 (F16 Decode)**: IEEE round-to-nearest-even from Layer-2 F32 decode.
+4. **Layer 4 (`FTQ_PREC_F32`)**: Computes directly in FP32 from Layer-2 decoded weights (including batched FP32 Metal kernel for `batch > 8`). Forbids FP16 activation downcasting and approximate INT8 sidecars.
+5. **Layer 5 (`FTQ_PREC_ALLOW_FP16`)**: Authorizes FP16 MMA only when bind-time `pt_fp16_safe` is true (always true for MXFP4 and validated FP8; for NVFP4, checks every folded scale is finite and non-zero for non-zero inputs). Uses `scale_dot` per-block flush on Metal to avoid intermediate overflow.
+6. **Layer 6 (`ftq_decode` to `FTQ_DTYPE_I8`)**: Strictly requires `FTQ_DOMAIN_STORED` and is independent of Metal W8A8 sidecars.
+   - **MXFP4 exact-I8**: Exact lossless integer decode up to `e_max <= 254` (when every non-zero element is Layer-2 F32 finite — e.g. `e_max == 254` with `±6` overflows to `±Inf` and returns `FTQ_ERROR_UNSUPPORTED` — and every non-zero block satisfies `d = e_max - e_b <= 6` and exact divisibility). `e_max == 0` emits exact subnormal `2^-131` bits (`0x00040000u`).
+   - **Layer-2 non-finite rejection**: Rows not taking the exact MXFP4 path that contain `±Inf` fail with `FTQ_ERROR_UNSUPPORTED` (checked synchronously on CPU for the requested `[tile_row_begin, tile_row_end)` range, and conservatively checked in `O(scales)` at bind time with lazy payload check + atomic cache on Metal when `max_scale * 448.0 > FLT_MAX`, so `ftq_op_check` and `ftq_decode` reject before dispatch).
+   - **Tiny-amax subnormal handling**: When `amax > 0.0` and `(float)(amax / 127.0) == 0.0f` (e.g., `amax = 2^-149`), both CPU and Metal write `dst_scales[r] = 0x00000001u` (`2^-149`, stored as raw `uint32_t` bits on Metal to avoid FTZ) and extract exact signed subnormal significands directly into `q_i8` with zero division.
+
+### 4.2 Normative `FTQ_PREC_*` Dispatch Table (Shared by `ftq_op_check` & Execution)
+
+| `prec_flags` | Pass-Through Dispatch Behavior |
+|---|---|
+| `FTQ_PREC_F32` (`0`) | Exact Layer-4 F32 |
+| `FTQ_PREC_ALLOW_FP16` | Safe FP16 MMA when `pt_fp16_safe && pipeline_ok`, else F32 |
+| `FTQ_PREC_ALLOW_W8A8` | Eligible W8A8 (`FTQ_WEIGHT_CAP_PT_EXACT_I8`, or `FTQ_WEIGHT_CAP_PT_APPROX_W8A8` when enabled by policy), **else F32** (`ALLOW_W8A8` never implies FP16) |
+| `FTQ_PREC_ALLOW_W8A8 \| FTQ_PREC_ALLOW_FP16` | Eligible W8A8, else safe FP16 MMA (`pt_fp16_safe`), else F32 |
+| `FTQ_PREC_STRICT_I8` alone | `FTQ_ERROR_INVALID_ARG` |
+| `FTQ_PREC_STRICT_I8 \| FTQ_PREC_ALLOW_W8A8` | Accepted **only** for lossless native INT8 (`FTQ_WEIGHT_CAP_PT_EXACT_I8` MXFP4); rejects FP8, non-exact MXFP4, and approximate NVFP4 with `FTQ_ERROR_UNSUPPORTED` |
+| Unknown / inapplicable flags (incl. `KEEP_ROTATED`, `PADDED`) | `FTQ_ERROR_UNSUPPORTED` |
+
+### 4.3 Phase 1 Backend Capability Matrix
+
+| Operation / Feature | CPU | Apple Metal | CUDA / Vulkan / WebGPU |
+|---|---|---|---|
+| `ftq_weight_bind` (blob & sections) | Full (zero-copy or `FTQ_BIND_COPY`) | Full (shared `MTLBuffer` zero-copy for blob & sections, or `FTQ_BIND_COPY`) | `FTQ_ERROR_UNSUPPORTED` (central gate + first-line guards) |
+| `ftq_linear` `F32 → F32` | Full (`beta`, slices, scattered, `GLU_*`, `EXT_UP`, `PACKED_GATE_UP`, `BIAS_*`) | Full (`beta == 0`, full rows, non-scattered, `GLU_*`, `PACKED_GATE_UP`, `EXT_UP`, `BIAS_*`; batched FP32 for `batch > 8`; `TM=32 × TN=64` FP16 `matmul2d` with `scale_dot` flush) | `FTQ_ERROR_UNSUPPORTED` |
+| `ftq_linear` `F16 → F16` | Full | `batch == 1`, `epilogue == NULL` | `FTQ_ERROR_UNSUPPORTED` |
+| `ftq_linear` `I8` / `BLOCK_I8` inputs | Supported | `FTQ_ERROR_UNSUPPORTED` | `FTQ_ERROR_UNSUPPORTED` |
+| Metal W8A8 sidecars (`hasTensor` only) | N/A | Zero-payload-copy `MXFP4-I8` (`e_max <= 252`, `pad_k_i8 = align_up(cols, 64) <= 133120`); **`NVFP4-I8` Policy C adaptive bind-time gate** (`kMetalPtEnableNvfp4ApproxW8A8 = true`, `kMetalPtNvfp4MaxTensorRelL2 = 0.012`, `kMetalPtNvfp4MaxRowRelL2 = 0.025` in `src/metal/ftq_metal_pt_helpers.hpp`): enables `FTQ_WEIGHT_CAP_PT_APPROX_W8A8` under `FTQ_PREC_ALLOW_W8A8` for **dense & static MoE** only when `weight_rel_l2 <= 0.012 && max_row_w_rel <= 0.025` (computed inside the existing `f64` refit loop at zero extra memory pass); outlier tensors automatically stay on FP16/F32, and dynamic `FTQ_MOE_TABLE_OPT_PT_W8A8` remains disallowed for NVFP4 | N/A |
+| `ftq_moe_table` (static & dynamic, blob-backed) | Full (PT wildcard locks on slot 0; rejects `FTQ_MOE_TABLE_OPT_PT_W8A8` with `FTQ_ERROR_UNSUPPORTED`) | Full (80-byte `MetalMoePtSlot` with 3-way mirrors + layout-agnostic `slot_valid_buf` + `MTLBarrierScopeBuffers`; dynamic PT defaults to FP16/F32 unless `FTQ_MOE_TABLE_OPT_PT_W8A8` is set for exact `MXFP4`; dynamic `NVFP4` rejects `OPT_PT_W8A8` with `FTQ_ERROR_UNSUPPORTED`) | `FTQ_ERROR_UNSUPPORTED` |
+| `ftq_moe_routed` `OUT_SLOTS` | Full (`F32` / `F16` / `BLOCK_I8`) | `F32`, `beta == 0`, full rows, epilogue supported (no `EXT_UP`, no sticky `status`) | `FTQ_ERROR_UNSUPPORTED` |
+| `ftq_moe_routed` `WEIGHTED_REDUCE` | Full | `F32`, `beta == 0`, full rows, **no epilogue, no `FTQ_MOE_SKIP_MISSING`, no `FTQ_MOE_KEEP_ROT_OUT`, `y_slot_stride_bytes == 0`** | `FTQ_ERROR_UNSUPPORTED` |
+| `ftq_moe_grouped` | Full (no-scan view; per-expert class check) | `FTQ_ERROR_UNSUPPORTED` (`moe_grouped == nullptr` in `g_metal_vtable`) | `FTQ_ERROR_UNSUPPORTED` |
+| `ftq_decode` (`F32`, `F16`, `I8`) | Full (partial rows; Layer-6 checks) | Full tensor (`tile_row_begin == 0`, `tile_row_end == 0 \|\| rows`; `I8` requires `FTQ_DOMAIN_STORED` and `pt_decode_i8_safe`) | `FTQ_ERROR_UNSUPPORTED` |
+| `ftq_get_rows` | `F32`, `F16` (OOB zero-fill + `FTQ_GET_ROWS_STRICT_OOB`) | **`F32` only**, OOB zero-fill only (`FTQ_GET_ROWS_STRICT_OOB` and non-null `status` return `FTQ_ERROR_UNSUPPORTED`) | `FTQ_ERROR_UNSUPPORTED` |
+| `ftq_op_check` | Shared predicate with execution | Shared predicate with execution | Returns `FTQ_OK` (`supported = 0`, `reject_reason = FTQ_ERROR_UNSUPPORTED`) via handle-free `FTQ_OP_MOE_GROUPED`; handle-based ops cannot bind a PT handle on these backends |
+
+### 4.4 Standalone Pass-Through CTest Targets
+
+Fast standalone test suites carry the CTest label `passthrough` (also included in `smoke` and `full`):
+- `test_ftq_cpu_passthrough` (`tests/cpu/test_passthrough.cpp`, CPU)
+- `test_ftq_metal_passthrough` (`tests/metal/test_metal_passthrough_main.cpp` + `tests/metal/test_metal_passthrough.mm`, Metal, `RESOURCE_LOCK gpu`)
+- `test_ftq_cuda_passthrough` (`tests/cuda/test_cuda_passthrough.cu`, CUDA fail-closed guard suite, built when `ftq_cuda` target is enabled, `RESOURCE_LOCK gpu`)
+
+Run them with `ctest --test-dir <build_dir> -L passthrough --output-on-failure`.

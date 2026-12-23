@@ -70,8 +70,10 @@ _ST_DTYPE_SIZES = {
     "I64": 8, "U64": 8, "F64": 8,
 }
 _DTYPE_TO_NP = {
+    "BOOL": np.dtype("?"),
     "U8": np.dtype("<u1"),
     "I8": np.dtype("<i1"),
+    "F8_E5M2": np.dtype("<u1"),
     "F8_E4M3": np.dtype("<u1"),
     "F8_E8M0": np.dtype("<u1"),
     "U16": np.dtype("<u2"),
@@ -420,11 +422,95 @@ class SafetensorsWriter:
             raw_align = _ST_DTYPE_SIZES[st_dtype]
             queue_chunk(raw_name, st_dtype, raw_shape, raw_bytes, req_align=raw_align)
 
-        # Emit strictly contiguous data_offsets in alignment-descending order (8 -> 4 -> 2 -> 1).
-        pending_chunks.sort(key=lambda item: (item[0], item[1], item[2]))
+        # Schedule strictly contiguous data_offsets while honoring required alignment
+        # (8 -> 4 -> 2 -> 1), inserting compatible 2B/1B chunks as zero-gap spacers
+        # after any odd-length 4B chunk (e.g. ROW_TILE payloads) so later 4B/8B chunks
+        # remain naturally aligned.
+        buckets_aligned: Dict[int, List[tuple]] = {8: [], 4: [], 2: [], 1: []}
+        buckets_unaligned: Dict[int, List[tuple]] = {8: [], 4: [], 2: [], 1: []}
+        for item in pending_chunks:
+            align_rank, mod_rank = item[0], item[1]
+            req = {0: 8, 1: 4, 2: 2}.get(align_rank, 1)
+            if mod_rank == 0:
+                buckets_aligned[req].append(item)
+            else:
+                buckets_unaligned[req].append(item)
+
+        def _pop_exact_spacer(req_align: int, cur_off: int, allowed_reqs: Tuple[int, ...]) -> Optional[tuple]:
+            for sr in allowed_reqs:
+                if sr > 1 and (cur_off % sr) != 0:
+                    continue
+                for pool in (buckets_aligned[sr], buckets_unaligned[sr]):
+                    for idx, cand in enumerate(pool):
+                        if (cur_off + len(cand[6])) % req_align == 0:
+                            return pool.pop(idx)
+            return None
+
+        def _pop_any_spacer(cur_off: int, allowed_reqs: Tuple[int, ...]) -> Optional[tuple]:
+            for sr in allowed_reqs:
+                if sr > 1 and (cur_off % sr) != 0:
+                    continue
+                for pool in (buckets_aligned[sr], buckets_unaligned[sr]):
+                    if pool:
+                        return pool.pop(0)
+            return None
+
+        scheduled: List[tuple] = []
+        cursor = 0
+
+        def _emit(item: tuple) -> None:
+            nonlocal cursor
+            scheduled.append(item)
+            cursor += len(item[6])
+
+        # 1. Drain 8B-aligned-length chunks first, then any unusual unaligned 8B chunks.
+        while buckets_aligned[8]:
+            _emit(buckets_aligned[8].pop(0))
+        while buckets_unaligned[8]:
+            if (cursor % 8) != 0:
+                sp = _pop_exact_spacer(8, cursor, (4, 2, 1)) or _pop_any_spacer(cursor, (4, 2, 1))
+                if sp is not None:
+                    _emit(sp)
+                    continue
+            _emit(buckets_unaligned[8].pop(0))
+
+        # 2. Drain 4B-aligned-length chunks while cursor % 4 == 0.
+        while buckets_aligned[4]:
+            if (cursor % 4) != 0:
+                sp = _pop_exact_spacer(4, cursor, (2, 1)) or _pop_any_spacer(cursor, (2, 1))
+                if sp is not None:
+                    _emit(sp)
+                    continue
+            _emit(buckets_aligned[4].pop(0))
+
+        # 3. Drain non-4B-multiple 4B chunks, using 2B/1B chunks as zero-gap spacers to realign.
+        while buckets_unaligned[4]:
+            if (cursor % 4) != 0:
+                sp = _pop_exact_spacer(4, cursor, (2, 1)) or _pop_any_spacer(cursor, (2, 1))
+                if sp is not None:
+                    _emit(sp)
+                    continue
+            _emit(buckets_unaligned[4].pop(0))
+
+        # 4. Drain remaining 2B chunks, realigning with 1B spacers if needed.
+        for pool in (buckets_aligned[2], buckets_unaligned[2]):
+            while pool:
+                if (cursor % 2) != 0:
+                    sp = _pop_exact_spacer(2, cursor, (1,)) or _pop_any_spacer(cursor, (1,))
+                    if sp is not None:
+                        _emit(sp)
+                        continue
+                _emit(pool.pop(0))
+
+        # 5. Drain remaining 1B chunks in insertion order.
+        for item in buckets_aligned[1]:
+            _emit(item)
+        for item in buckets_unaligned[1]:
+            _emit(item)
+
         chunks: List[bytes] = []
         offset = 0
-        for _, _, _, key, dtype_str, shape, raw_bytes in pending_chunks:
+        for _, _, _, key, dtype_str, shape, raw_bytes in scheduled:
             start = offset
             end = start + len(raw_bytes)
             chunks.append(raw_bytes)
@@ -1022,7 +1108,9 @@ class RawSafetensorsReader:
                     f"tensor {name!r} is misaligned for zero_copy=True "
                     f"(addr=0x{raw.ctypes.data:x}, required align={align})"
                 )
-            return np.array(raw, copy=True).view(np_dt).reshape(shape)
+            arr = np.array(raw, copy=True).view(np_dt).reshape(shape)
+            arr.flags.writeable = False
+            return arr
         return raw.view(np_dt).reshape(shape)
 
     def close(self) -> None:

@@ -135,6 +135,20 @@ bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &lut, const TileRowRate 
     return true;
 }
 
+bool metal_pt_is_decode_i8_safe(const ftq_metal_tensor *w) {
+    if (!w || !w->pt.is_pt) return false;
+    int8_t st = w->pt.pt_decode_i8_safe_state.load(std::memory_order_acquire);
+    if (st >= 0) return st != 0;
+    if (!w->payload || !w->payload.contents || !w->pt.raw_scales || !w->pt.raw_scales.contents) {
+        return false;
+    }
+    const auto *pl = static_cast<const uint8_t *>(w->payload.contents) + w->payload_offset_bytes;
+    const auto *sc = static_cast<const uint8_t *>(w->pt.raw_scales.contents) + w->pt.scales_offset_bytes;
+    const bool ok = metal_pt_compute_decode_i8_safe(w->fmt, pl, sc);
+    w->pt.pt_decode_i8_safe_state.store(ok ? 1 : 0, std::memory_order_release);
+    return ok;
+}
+
 bool resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
                         const void *custom_lut, uint16_t out[FTQ_LUT_MAX_ENTRIES],
                         uint32_t *out_entries) {
@@ -555,6 +569,8 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
         c->ptDecodeF16 = pipeline(c.get(), c->librarySafe, @"pt_decode_f16");
         c->ptDecodeI8 = pipeline(c.get(), c->librarySafe, @"pt_decode_i8");
         c->ptGetRowsF32 = pipeline(c.get(), c->librarySafe, @"pt_get_rows_f32");
+        c->f16Copy1d = pipeline(c.get(), c->librarySafe, @"f16_copy_1d");
+        c->f32CopyMoeX = pipeline(c.get(), c->librarySafe, @"f32_copy_moe_x");
         c->ptGemvF32 = pipeline(c.get(), c->librarySafe, @"pt_gemv_f32");
         c->ptGemvF16Io = pipeline(c.get(), c->librarySafe, @"pt_gemv_f16_io");
         c->ptGemmF32Batched = pipeline(c.get(), c->librarySafe, @"pt_gemm_f32_batched");
@@ -594,6 +610,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             !c->moePrepSortedF16 || !c->moeZeroMissingF32 || !c->moeGroupedF16Mma || !c->moeFwhtPostSortedF32 ||
             !c->decodeRow128F32 || !c->decodeRow128F16 || !c->getRowsRow128F32 || !c->getRowsTile16F32 ||
             !c->ptDecodeF32 || !c->ptDecodeF16 || !c->ptDecodeI8 || !c->ptGetRowsF32 ||
+            !c->f16Copy1d || !c->f32CopyMoeX ||
             !c->ptGemvF32 || !c->ptGemvF16Io || !c->ptGemmF32Batched ||
             !c->ptMoeRouteMapTiles || !c->ptMoeHistPairs || !c->ptMoeScatterPairs ||
             !c->ptMoeZeroMissingF32 || !c->ptMoePrepSortedF16 || !c->ptMoePrepSortedI8 ||
@@ -644,8 +661,10 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
 }
 
 static ftq_status populate_pt_tensor(ftq_metal_ctx *c, ftq_metal_tensor *w, const ftq_tensor &tv,
-                                     Buffer zero_copy_buf, size_t payload_off, size_t scales_off) {
+                                     Buffer zc_payload_buf, size_t payload_off,
+                                     Buffer zc_scales_buf, size_t scales_off) {
     ftq_buffer_sizes sz{};
+    if (tv.fmt.cols > kMaxMetalPtCols) return FTQ_ERROR_BAD_SHAPE;
     ftq_status st = ftq_encode_sizes(&tv.fmt, nullptr, &sz);
     if (st != FTQ_OK) return st;
 
@@ -666,10 +685,10 @@ static ftq_status populate_pt_tensor(ftq_metal_ctx *c, ftq_metal_tensor *w, cons
     pm.global_scale = ftq_format_pt_global_scale(&tv.fmt);
     pm.scales_bytes = size_t(sz.scales_bytes);
 
-    if (zero_copy_buf != nil) {
-        w->payload = zero_copy_buf;
+    if (zc_payload_buf != nil && zc_scales_buf != nil) {
+        w->payload = zc_payload_buf;
         w->payload_offset_bytes = payload_off;
-        pm.raw_scales = zero_copy_buf;
+        pm.raw_scales = zc_scales_buf;
         pm.scales_offset_bytes = scales_off;
     } else {
         w->payload = allocate(c, size_t(sz.payload_bytes), tv.payload);
@@ -680,7 +699,8 @@ static ftq_status populate_pt_tensor(ftq_metal_ctx *c, ftq_metal_tensor *w, cons
     }
 
     pm.pt_fp16_safe = metal_pt_compute_fp16_safe(tv.fmt, tv.scales);
-    pm.pt_decode_i8_safe = metal_pt_compute_decode_i8_safe(tv.fmt, tv.payload, tv.scales);
+    /* Strictly O(scales) conservative proof at bind time; extreme-scale tensors scan lazily on I8 query/decode. */
+    pm.pt_decode_i8_safe_state.store(metal_pt_compute_decode_i8_safe_fast(tv.fmt, tv.scales), std::memory_order_release);
     pm.pt_exact_i8 = false;
     pm.pt_approx_w8a8 = false;
 
@@ -731,7 +751,7 @@ static ftq_status create_metal_tensor_from_host(ftq_metal_ctx *c, const ftq_tens
             if (!w) return FTQ_ERROR_OUT_OF_MEMORY;
             w->owner = c;
             w->fmt = t->fmt;
-            st = populate_pt_tensor(c, w.get(), *t, nil, 0u, 0u);
+            st = populate_pt_tensor(c, w.get(), *t, nil, 0u, nil, 0u);
             if (st != FTQ_OK) return st;
             *out = w.release();
             return FTQ_OK;
@@ -791,11 +811,13 @@ static ftq_status create_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const u
         if (!base)
             return FTQ_ERROR_UNSUPPORTED;
         const uint8_t *bp = base + byte_offset;
-        const uint8_t *hdr64 = hdr64_opt ? hdr64_opt : bp;
+        if (hdr64_opt && std::memcmp(hdr64_opt, bp, FTQ1_WIRE_HEADER_SIZE) != 0) {
+            return FTQ_ERROR_CORRUPT;
+        }
 
         ftq_tensor tv{};
         ftq_blob_layout lay{};
-        ftq_status st = ftq_internal::parse_blob_header_bounded(hdr64, blob_bytes, &lay, /*allow_passthrough=*/true);
+        ftq_status st = ftq_internal::parse_blob_header_bounded(bp, blob_bytes, &lay, /*allow_passthrough=*/true);
         if (st != FTQ_OK)
             return st;
 
@@ -827,6 +849,7 @@ static ftq_status create_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const u
             w->fmt = tv.fmt;
             st = populate_pt_tensor(c, w.get(), tv, buf,
                                     byte_offset + size_t(lay.payload_offset),
+                                    buf,
                                     byte_offset + size_t(lay.scales_offset));
             if (st != FTQ_OK) return st;
             *out = w.release();
@@ -1077,12 +1100,6 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
     }
     if (op->is_scattered != 0u || op->beta != 0.0f) return reject(FTQ_ERROR_UNSUPPORTED);
     if (w->is_row_tile) return reject(FTQ_ERROR_UNSUPPORTED);
-    if (!w->pt.is_pt && (op->prec_flags & ~(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8)) != 0u) {
-        return reject(FTQ_ERROR_UNSUPPORTED);
-    }
-    if (w->pt.is_pt && (op->prec_flags & ~(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8)) != 0u) {
-        return reject(FTQ_ERROR_UNSUPPORTED);
-    }
     if (op->x_dtype != FTQ_DTYPE_I8 && op->act_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
     if (op->x_dtype != FTQ_DTYPE_BLOCK_I8 && op->act_block_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
     if (op->x_scales.handle != 0u && op->x_dtype != FTQ_DTYPE_I8) return reject(FTQ_ERROR_INVALID_ARG);
@@ -1115,15 +1132,21 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
             w_gate = static_cast<const ftq_metal_tensor *>(op->epilogue->w_gate->impl);
             if (w_gate->owner != c) return reject(FTQ_ERROR_INVALID_ARG);
             if (w_gate->is_row_tile) return reject(FTQ_ERROR_UNSUPPORTED);
-            if (!w_gate->pt.is_pt && (op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-                return reject(((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) ? FTQ_ERROR_INVALID_ARG : FTQ_ERROR_UNSUPPORTED);
-            }
+            if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return reject(FTQ_ERROR_BAD_SHAPE);
         }
     }
 
     const bool any_pt = w->pt.is_pt || (w_gate && w_gate->pt.is_pt);
-    if (any_pt && !w->pt.is_pt && (op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-        return reject(((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) ? FTQ_ERROR_INVALID_ARG : FTQ_ERROR_UNSUPPORTED);
+    const uint32_t allowed_prec = any_pt ? (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8)
+                                         : (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8);
+    if ((op->prec_flags & ~allowed_prec) != 0u) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (any_pt && (op->prec_flags & FTQ_PREC_STRICT_I8) != 0u &&
+        ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
+    if (any_pt && (!w->pt.is_pt || (w_gate && !w_gate->pt.is_pt)) &&
+        (op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
     }
 
     if (op->row_begin != 0u || (op->row_end != 0u && op->row_end != out_rows)) {
@@ -1169,32 +1192,53 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
     }
 
     MetalPtExecPlan pt_plan{};
-    if (w->pt.is_pt) {
-        const bool is_nvfp4 = (w->pt.pt_kind == FTQ_PT_E2M1_NVFP4_MUL || w->pt.pt_kind == FTQ_PT_E2M1_NVFP4_DIV);
-        const bool fp16_pipe_ok = c->hasTensor && (is_nvfp4 ? (c->ptGemmF16TensorNvfp4K16 != nil)
-                                                            : (c->ptGemmF16TensorK32 != nil));
-        const bool w8a8_pipe_ok = c->hasTensor && (c->f32StridedPadFwhtScaleI8Batch != nil) &&
-                                  ((w->pt.pt_kind == FTQ_PT_E2M1_MXFP4) ? (c->ptGemmW8A8Mxfp4Tensor != nil)
-                                                                        : (c->ptGemmW8A8Nvfp4Tensor != nil));
-        const bool w8a8_k_ok = (metal_pt_align_up(w->fmt.cols, 64u) <= kMaxMetalW8A8K);
-        bool gate_fp16_ok = true, gate_exact_i8 = true, gate_approx_w8 = true;
-        if (w_gate) {
-            gate_fp16_ok = w_gate->pt.is_pt ? w_gate->pt.pt_fp16_safe : w_gate->fp16_mma_safe;
-            gate_exact_i8 = w_gate->pt.is_pt ? w_gate->pt.pt_exact_i8 : false;
-            gate_approx_w8 = w_gate->pt.is_pt ? w_gate->pt.pt_approx_w8a8 : false;
-        }
+    uint32_t exec_prec_flags = op->prec_flags;
+    if (any_pt) {
+        auto pt_tensor_caps = [&](const ftq_metal_tensor *tw, bool &fp16_pipe, bool &w8_pipe, bool &fp16_safe,
+                                  bool &exact_i8, bool &approx_w8, bool &k_ok) {
+            uint32_t pk_f16 = 0u, pk_i8 = 0u;
+            const bool f16_dims_ok = metal_pt_align_up_checked(tw->fmt.cols, 32u, &pk_f16) &&
+                                     pk_f16 <= uint32_t(INT32_MAX) && tw->fmt.rows <= uint32_t(INT32_MAX);
+            const bool i8_dims_ok = metal_pt_align_up_checked(tw->fmt.cols, 64u, &pk_i8) &&
+                                    pk_i8 <= kMaxMetalW8A8K && tw->fmt.rows <= uint32_t(INT32_MAX);
+            if (tw->pt.is_pt) {
+                const bool is_nvfp4 = (tw->pt.pt_kind == FTQ_PT_E2M1_NVFP4_MUL || tw->pt.pt_kind == FTQ_PT_E2M1_NVFP4_DIV);
+                fp16_pipe = c->hasTensor && f16_dims_ok &&
+                            (is_nvfp4 ? (c->ptGemmF16TensorNvfp4K16 != nil) : (c->ptGemmF16TensorK32 != nil));
+                w8_pipe = c->hasTensor && (c->f32StridedPadFwhtScaleI8Batch != nil) &&
+                          ((tw->pt.pt_kind == FTQ_PT_E2M1_MXFP4) ? (c->ptGemmW8A8Mxfp4Tensor != nil)
+                                                                 : (c->ptGemmW8A8Nvfp4Tensor != nil));
+                fp16_safe = tw->pt.pt_fp16_safe;
+                exact_i8 = tw->pt.pt_exact_i8;
+                approx_w8 = tw->pt.pt_approx_w8a8;
+                k_ok = i8_dims_ok;
+            } else {
+                fp16_pipe = f16_dims_ok;
+                w8_pipe = c->hasTensor && tw->w8a8_eligible;
+                fp16_safe = tw->fp16_mma_safe;
+                exact_i8 = false;
+                approx_w8 = tw->w8a8_eligible;
+                k_ok = (tw->pc <= kMaxMetalW8A8K);
+            }
+        };
+        bool fp16_p0 = false, w8_p0 = false, fp16_s0 = false, ex0 = false, ap0 = false, kok0 = false;
+        pt_tensor_caps(w, fp16_p0, w8_p0, fp16_s0, ex0, ap0, kok0);
+        bool fp16_p1 = true, w8_p1 = true, fp16_s1 = true, ex1 = true, ap1 = true, kok1 = true;
+        if (w_gate) pt_tensor_caps(w_gate, fp16_p1, w8_p1, fp16_s1, ex1, ap1, kok1);
         ftq_status pst = metal_pt_resolve_plan(
             op->prec_flags,
             !f16_gemv && (op->batch >= 16u),
             !f16_gemv && (op->batch > 8u),
-            w->pt.pt_fp16_safe && gate_fp16_ok,
-            !f16_gemv && fp16_pipe_ok,
-            w->pt.pt_exact_i8 && gate_exact_i8,
-            w->pt.pt_approx_w8a8 && gate_approx_w8,
-            !f16_gemv && w8a8_pipe_ok,
-            w8a8_k_ok,
+            fp16_s0 && fp16_s1,
+            !f16_gemv && fp16_p0 && fp16_p1,
+            ex0 && ex1,
+            (ap0 || ex0) && (ap1 || ex1) && !(ex0 && ex1),
+            !f16_gemv && w8_p0 && w8_p1,
+            kok0 && kok1,
             &pt_plan);
         if (pst != FTQ_OK) return reject(pst);
+        if (pt_plan.kind == MetalPtExecKind::F32) exec_prec_flags = FTQ_PREC_F32;
+        else if (pt_plan.kind == MetalPtExecKind::Fp16Mma) exec_prec_flags = FTQ_PREC_ALLOW_FP16;
     }
 
     if (out_req) {
@@ -1203,7 +1247,7 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
         out_req->supported = 1u;
         out_req->reject_reason = FTQ_OK;
         out_req->capturable = 0u;
-        if (w->pt.is_pt) {
+        if (any_pt) {
             out_req->selected_path = pt_plan.selected_path;
         } else if (f16_gemv) {
             out_req->selected_path = ((op->prec_flags & FTQ_PREC_ALLOW_FP16) && w->gemv_f16_fast != nil &&
@@ -1301,13 +1345,13 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
             mut_c, w, w_gate, scope.cmd, op->batch,
             bx, (size_t)op->x.offset, (ptrdiff_t)op->x_row_stride_bytes,
             by, (size_t)op->y.offset, (ptrdiff_t)op->y_row_stride_bytes,
-            op->prec_flags, op->epilogue);
+            exec_prec_flags, op->epilogue);
     } else {
         st = metal_encode_gemm_f32(
             mut_c, w, scope.cmd, op->batch,
             bx, (size_t)op->x.offset, (ptrdiff_t)op->x_row_stride_bytes,
             by, (size_t)op->y.offset, (ptrdiff_t)op->y_row_stride_bytes,
-            op->prec_flags);
+            exec_prec_flags);
     }
     return scope.end(st);
 }
@@ -1330,12 +1374,6 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
     };
 
     if (op->x_dtype != FTQ_DTYPE_F32 || op->y_dtype != FTQ_DTYPE_F32) return reject(FTQ_ERROR_UNSUPPORTED);
-    if (!tbl->is_pt && (op->prec_flags & ~(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8)) != 0u) {
-        return reject(FTQ_ERROR_UNSUPPORTED);
-    }
-    if (tbl->is_pt && (op->prec_flags & ~(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8)) != 0u) {
-        return reject(FTQ_ERROR_UNSUPPORTED);
-    }
     if (op->act_block_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
     if (op->beta != 0.0f) return reject(FTQ_ERROR_UNSUPPORTED);
     if ((op->flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT | FTQ_MOE_MISSING_IS_ERROR)) != 0u) {
@@ -1346,6 +1384,22 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
     }
     if (op->output_mode != FTQ_MOE_OUT_SLOTS && op->output_mode != FTQ_MOE_OUT_WEIGHTED_REDUCE) {
         return reject(FTQ_ERROR_UNSUPPORTED);
+    }
+    /* Shared routing & stride validation before PT/trellis dispatch (Codex B1). */
+    if ((op->expert_to_slot.handle != 0u) != (op->n_logical_experts != 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
+    if (op->expert_to_slot.handle == 0u &&
+        (op->expert_to_slot.offset != 0u || op->expert_to_slot.size != 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
+    if ((op->ids_slot_stride_bytes % sizeof(int32_t)) != 0ull ||
+        (op->ids_token_stride_bytes % sizeof(int32_t)) != 0ull ||
+        (op->x_slot_stride_bytes % sizeof(float)) != 0ull ||
+        (op->x_token_stride_bytes % sizeof(float)) != 0ull ||
+        (op->y_slot_stride_bytes % sizeof(float)) != 0ull ||
+        (op->y_token_stride_bytes % sizeof(float)) != 0ull) {
+        return reject(FTQ_ERROR_BAD_ALIGNMENT);
     }
 
     const ftq_metal_moe_part *tbl_gate = nullptr;
@@ -1390,8 +1444,24 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
                 const auto *bg = static_cast<const ftq_metal_moe_table *>(gp.table->impl);
                 if (bg->owner != c || gp.part >= bg->n_parts) return reject(FTQ_ERROR_INVALID_ARG);
                 tbl_gate = bg->parts[gp.part].get();
+                if (tbl_gate->max_slots != tbl->max_slots || tbl_gate->rows != tbl->rows || tbl_gate->cols != tbl->cols) {
+                    return reject(FTQ_ERROR_BAD_SHAPE);
+                }
             }
         }
+    }
+
+    const bool any_pt = tbl->is_pt || (tbl_gate && tbl_gate->is_pt);
+    const uint32_t allowed_prec = any_pt ? (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8)
+                                         : (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8);
+    if ((op->prec_flags & ~allowed_prec) != 0u) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (any_pt && (op->prec_flags & FTQ_PREC_STRICT_I8) != 0u &&
+        ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u)) {
+        return reject(FTQ_ERROR_INVALID_ARG);
+    }
+    if (any_pt && (!tbl->is_pt || (tbl_gate && !tbl_gate->is_pt)) &&
+        (op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
+        return reject(FTQ_ERROR_UNSUPPORTED);
     }
 
     if (op->row_begin != 0u || (op->row_end != 0u && op->row_end != out_rows)) {
@@ -1470,34 +1540,57 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
     }
 
     MetalPtExecPlan moe_pt_plan{};
-    if (tbl->is_pt) {
+    uint32_t exec_moe_prec_flags = op->prec_flags;
+    if (any_pt) {
         uint64_t np64 = uint64_t(op->n_tokens) * uint64_t(op->top_k);
         uint32_t np = (np64 > UINT32_MAX) ? UINT32_MAX : uint32_t(np64);
         const bool is_wr = (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE);
         const bool grouped_batch = !is_wr && (np > tbl->max_slots || op->n_tokens >= 16u);
-        const bool is_nvfp4 = (tbl->pt_kind == FTQ_PT_E2M1_NVFP4_MUL || tbl->pt_kind == FTQ_PT_E2M1_NVFP4_DIV);
-        const bool fp16_pipe_ok = !is_wr && c->hasTensor &&
-                                  (is_nvfp4 ? (c->ptMoeGroupedF16TensorNvfp4K16 != nil)
-                                            : (c->ptMoeGroupedF16TensorK32 != nil));
-        const bool w8a8_pipe_ok = !is_wr && c->hasTensor && (c->ptMoePrepSortedI8 != nil) &&
-                                  ((tbl->pt_kind == FTQ_PT_E2M1_MXFP4) ? (c->ptMoeGroupedW8A8Mxfp4Tensor != nil)
-                                                                       : (c->ptMoeGroupedW8A8Nvfp4Tensor != nil));
-        const bool w8a8_k_ok = (metal_pt_align_up(tbl->cols, 64u) <= kMaxMetalW8A8K);
-        const bool gate_exact = (!tbl_gate || (tbl_gate->is_pt && tbl_gate->pt_all_exact_i8));
-        const bool gate_approx = (!tbl_gate || (tbl_gate->is_pt && tbl_gate->pt_all_approx_w8a8));
-        const bool gate_fp16 = (!tbl_gate || tbl_gate->all_fp16_mma_safe);
+        auto pt_moe_caps = [&](const ftq_metal_moe_part *tp, bool &fp16_pipe, bool &w8_pipe, bool &fp16_safe,
+                               bool &exact_i8, bool &approx_w8, bool &k_ok) {
+            uint32_t pk_f16 = 0u, pk_i8 = 0u;
+            const bool f16_dims_ok = metal_pt_align_up_checked(tp->cols, 32u, &pk_f16) &&
+                                     pk_f16 <= uint32_t(INT32_MAX) && tp->rows <= uint32_t(INT32_MAX);
+            const bool i8_dims_ok = metal_pt_align_up_checked(tp->cols, 64u, &pk_i8) &&
+                                    pk_i8 <= kMaxMetalW8A8K && tp->rows <= uint32_t(INT32_MAX);
+            fp16_safe = tp->all_fp16_mma_safe.load(std::memory_order_acquire);
+            if (tp->is_pt) {
+                const bool is_nvfp4 = (tp->pt_kind == FTQ_PT_E2M1_NVFP4_MUL || tp->pt_kind == FTQ_PT_E2M1_NVFP4_DIV);
+                fp16_pipe = !is_wr && c->hasTensor && f16_dims_ok &&
+                            (is_nvfp4 ? (c->ptMoeGroupedF16TensorNvfp4K16 != nil)
+                                      : (c->ptMoeGroupedF16TensorK32 != nil));
+                w8_pipe = !is_wr && c->hasTensor && (c->ptMoePrepSortedI8 != nil) &&
+                          ((tp->pt_kind == FTQ_PT_E2M1_MXFP4) ? (c->ptMoeGroupedW8A8Mxfp4Tensor != nil)
+                                                              : (c->ptMoeGroupedW8A8Nvfp4Tensor != nil));
+                exact_i8 = tp->pt_all_exact_i8;
+                approx_w8 = tp->pt_all_approx_w8a8;
+                k_ok = i8_dims_ok;
+            } else {
+                fp16_pipe = !is_wr && f16_dims_ok;
+                w8_pipe = !is_wr && c->hasTensor && tp->all_w8a8_eligible;
+                exact_i8 = false;
+                approx_w8 = tp->all_w8a8_eligible;
+                k_ok = (tp->pc_max <= kMaxMetalW8A8K);
+            }
+        };
+        bool fp16_p0 = false, w8_p0 = false, fp16_s0 = false, ex0 = false, ap0 = false, kok0 = false;
+        pt_moe_caps(tbl, fp16_p0, w8_p0, fp16_s0, ex0, ap0, kok0);
+        bool fp16_p1 = true, w8_p1 = true, fp16_s1 = true, ex1 = true, ap1 = true, kok1 = true;
+        if (tbl_gate) pt_moe_caps(tbl_gate, fp16_p1, w8_p1, fp16_s1, ex1, ap1, kok1);
         ftq_status pst = metal_pt_resolve_plan(
             op->prec_flags,
             grouped_batch,
             grouped_batch,
-            tbl->all_fp16_mma_safe && gate_fp16,
-            fp16_pipe_ok,
-            tbl->pt_all_exact_i8 && gate_exact,
-            tbl->pt_all_approx_w8a8 && gate_approx,
-            w8a8_pipe_ok,
-            w8a8_k_ok,
+            fp16_s0 && fp16_s1,
+            fp16_p0 && fp16_p1,
+            ex0 && ex1,
+            (ap0 || ex0) && (ap1 || ex1) && !(ex0 && ex1),
+            w8_p0 && w8_p1,
+            kok0 && kok1,
             &moe_pt_plan);
         if (pst != FTQ_OK) return reject(pst);
+        if (moe_pt_plan.kind == MetalPtExecKind::F32) exec_moe_prec_flags = FTQ_PREC_F32;
+        else if (moe_pt_plan.kind == MetalPtExecKind::Fp16Mma) exec_moe_prec_flags = FTQ_PREC_ALLOW_FP16;
     }
 
     if (out_req) {
@@ -1507,7 +1600,7 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
         out_req->capturable = 0u;
         if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
             out_req->selected_path = FTQ_PATH_WEIGHTED_REDUCE;
-        } else if (tbl->is_pt) {
+        } else if (any_pt) {
             out_req->selected_path = moe_pt_plan.selected_path;
         } else {
             uint64_t np64 = uint64_t(op->n_tokens) * uint64_t(op->top_k);
@@ -1573,7 +1666,7 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
     MetalMoeDesc desc{};
     desc.struct_size = sizeof(MetalMoeDesc);
     desc.flags = op->flags;
-    desc.prec_flags = op->prec_flags;
+    desc.prec_flags = exec_moe_prec_flags;
     desc.n_tokens = op->n_tokens;
     desc.top_k = op->top_k;
     desc.n_x_slots = op->n_x_slots;
@@ -1679,9 +1772,15 @@ static ftq_status metal_op_check_cb(const void *ctx_impl, const ftq_op_check_arg
                 return FTQ_OK;
             }
             if (w->pt.is_pt) {
+                if (op->dst_dtype != FTQ_DTYPE_I8 &&
+                    (op->dst_scales.handle != 0u || op->dst_scales.offset != 0u || op->dst_scales.size != 0u)) {
+                    out_req->supported = 0u;
+                    out_req->reject_reason = FTQ_ERROR_INVALID_ARG;
+                    return FTQ_OK;
+                }
                 if (op->flags != 0u ||
                     (op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16 && op->dst_dtype != FTQ_DTYPE_I8) ||
-                    (op->dst_dtype == FTQ_DTYPE_I8 && (op->domain != FTQ_DOMAIN_STORED || !w->pt.pt_decode_i8_safe)) ||
+                    (op->dst_dtype == FTQ_DTYPE_I8 && (op->domain != FTQ_DOMAIN_STORED || !metal_pt_is_decode_i8_safe(w))) ||
                     op->tile_row_begin != 0u || (op->tile_row_end != 0u && op->tile_row_end != expected_tr)) {
                     out_req->supported = 0u;
                     out_req->reject_reason = FTQ_ERROR_UNSUPPORTED;
@@ -1949,7 +2048,7 @@ bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, MoeTa
     out->shared_rot_out = tbl->shared_rot_out;
     out->shared_signs_in_off = tbl->shared_signs_in_off;
     out->shared_signs_out_off = tbl->shared_signs_out_off;
-    out->all_fp16_mma_safe = tbl->all_fp16_mma_safe;
+    out->all_fp16_mma_safe = tbl->all_fp16_mma_safe.load(std::memory_order_acquire);
     out->all_w8a8_eligible = tbl->all_w8a8_eligible;
     out->is_pt = tbl->is_pt;
     out->single_builtin_lut = tbl->single_builtin_lut;
@@ -2000,7 +2099,7 @@ MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c, const ftq_metal_
         tbl->all_w8a8_eligible && (tbl->pc_max <= ftq_metal_internal::kMaxMetalW8A8K) &&
         (c->moePrepSortedI8 != nil);
     const bool use_fp16_grouped =
-        (!use_w8a8) && ((flags & FTQ_PREC_ALLOW_FP16) != 0u) && tbl->all_fp16_mma_safe;
+        (!use_w8a8) && ((flags & FTQ_PREC_ALLOW_FP16) != 0u) && tbl->all_fp16_mma_safe.load(std::memory_order_acquire);
     id<MTLComputePipelineState> grouped_pipe = nil;
     bool use_tensor_grouped = false;
     if (use_w8a8) {

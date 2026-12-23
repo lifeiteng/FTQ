@@ -1439,6 +1439,9 @@ class Tensor:
             signs_out=signs_out.ctypes.data if signs_out is not None else None,
             row_meta=row_meta.ctypes.data if row_meta is not None else None,
         )
+        if is_pt:
+            # Validate pass-through scale values (O(scales)) on wrap, add_tensor, and write.
+            _check(_lib().ftq_tensor_validate(ctypes.byref(tv)))
         pinned = tuple(a for a in (payload, scales, lut, signs_in, signs_out, row_meta, owner) if a is not None)
         return tv, pinned
 

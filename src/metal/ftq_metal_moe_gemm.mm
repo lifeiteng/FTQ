@@ -61,21 +61,24 @@ static ftq_status encode_pt_moe_gemm_f32_impl(
     }
     const uint32_t n_pairs = uint32_t(n_pairs_sz);
 
+    uint32_t pad_k_f16 = 0u, pad_k_i8 = 0u;
+    const bool f16_dims_ok = metal_pt_align_up_checked(tbl->cols, 32u, &pad_k_f16) &&
+                             pad_k_f16 <= uint32_t(INT32_MAX) && tbl->rows <= uint32_t(INT32_MAX);
+    const bool w8a8_k_ok = metal_pt_align_up_checked(tbl->cols, 64u, &pad_k_i8) &&
+                           pad_k_i8 <= kMaxMetalW8A8K && tbl->rows <= uint32_t(INT32_MAX);
     const bool is_nvfp4 = (tbl->pt_kind == FTQ_PT_E2M1_NVFP4_MUL || tbl->pt_kind == FTQ_PT_E2M1_NVFP4_DIV);
-    const bool fp16_pipe_ok = c->hasTensor && (is_nvfp4 ? (c->ptMoeGroupedF16TensorNvfp4K16 != nil)
-                                                        : (c->ptMoeGroupedF16TensorK32 != nil));
+    const bool fp16_pipe_ok = c->hasTensor && f16_dims_ok &&
+                              (is_nvfp4 ? (c->ptMoeGroupedF16TensorNvfp4K16 != nil)
+                                        : (c->ptMoeGroupedF16TensorK32 != nil));
     const bool w8a8_pipe_ok = c->hasTensor && (c->ptMoePrepSortedI8 != nil) &&
                               ((tbl->pt_kind == FTQ_PT_E2M1_MXFP4) ? (c->ptMoeGroupedW8A8Mxfp4Tensor != nil)
                                                                    : (c->ptMoeGroupedW8A8Nvfp4Tensor != nil));
-    const uint32_t pad_k_f16 = metal_pt_align_up(tbl->cols, 32u);
-    const uint32_t pad_k_i8  = metal_pt_align_up(tbl->cols, 64u);
-    const bool w8a8_k_ok = (pad_k_i8 <= kMaxMetalW8A8K);
     const bool grouped_batch = (n_pairs > tbl->max_slots || n_tokens >= 16u);
 
     MetalPtExecPlan plan{};
     ftq_status pst = metal_pt_resolve_plan(
         prec_flags, grouped_batch, grouped_batch,
-        tbl->all_fp16_mma_safe, fp16_pipe_ok,
+        tbl->all_fp16_mma_safe.load(std::memory_order_acquire), fp16_pipe_ok,
         tbl->pt_all_exact_i8, tbl->pt_all_approx_w8a8,
         w8a8_pipe_ok, w8a8_k_ok, &plan);
     if (pst != FTQ_OK) return pst;
@@ -129,8 +132,43 @@ static ftq_status encode_pt_moe_gemm_f32_impl(
         ma.y_tok_s = y_tok_b;
         ma.pr_max = tbl->rows;
 
-        if ((plan.kind == MetalPtExecKind::W8A8Exact || plan.kind == MetalPtExecKind::W8A8Approx ||
-             plan.kind == MetalPtExecKind::Fp16Mma) && !overlap) {
+        /* Stage overlapping input X into scratch so ALL resolved paths (W8A8/FP16/F32) write directly to Y
+         * preserving STRICT_I8, y_token_stride_bytes, y_slot_stride_bytes, and SKIP_MISSING (Codex H3 / Carbon H2). */
+        Buffer x_tmp = nil;
+        uint32_t x_stage_rows = 0u;
+        if (overlap) {
+            size_t xr = 0u, xe = 0u, xb = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(n_tokens), size_t(n_x_slots), &xr) ||
+                xr > UINT32_MAX ||
+                !ftq_internal::safe_mul_size(xr, size_t(tbl->cols), &xe) ||
+                !ftq_internal::safe_mul_size(xe, sizeof(float), &xb)) {
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+            x_stage_rows = uint32_t(xr);
+            x_tmp = checkout_scratch(c, cmd, xb);
+            if (!x_tmp) return FTQ_ERROR_OUT_OF_MEMORY;
+        }
+
+        auto stage_overlapping_x = [&](Encoder e, bool enc_conc, __strong Buffer *x_use, size_t &off_x_use, MetalMoeArgs &ma_io) {
+            if (!overlap) return;
+            MetalMoeArgs xcopy_ma = ma_io;
+            xcopy_ma.n_pairs = x_stage_rows;
+            [e setComputePipelineState:c->f32CopyMoeX];
+            [e setBuffer:bx offset:off_x atIndex:0];
+            [e setBuffer:x_tmp offset:0 atIndex:1];
+            [e setBytes:&xcopy_ma length:sizeof(xcopy_ma) atIndex:2];
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(tbl->cols) + 15ull) / 16ull),
+                                                NSUInteger((uint64_t(x_stage_rows) + 15ull) / 16ull), 1u)
+              threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+            stage_barrier(e, enc_conc, x_tmp);
+            *x_use = x_tmp;
+            off_x_use = 0u;
+            ma_io.x_slot_s = uint64_t(tbl->cols) * sizeof(float);
+            ma_io.x_tok_s = uint64_t(n_x_slots) * ma_io.x_slot_s;
+        };
+
+        if (plan.kind == MetalPtExecKind::W8A8Exact || plan.kind == MetalPtExecKind::W8A8Approx ||
+            plan.kind == MetalPtExecKind::Fp16Mma) {
             const bool use_w8a8 = (plan.kind == MetalPtExecKind::W8A8Exact || plan.kind == MetalPtExecKind::W8A8Approx);
             const uint32_t pad_k = use_w8a8 ? pad_k_i8 : pad_k_f16;
             const uint32_t tile_m = use_w8a8 ? 64u : 32u;
@@ -163,6 +201,10 @@ static ftq_status encode_pt_moe_gemm_f32_impl(
             bool enc_owned = true, enc_conc = false;
             Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
             if (!e) return FTQ_ERROR_BACKEND;
+
+            Buffer x_use = bx;
+            size_t off_x_use = off_x;
+            stage_overlapping_x(e, enc_conc, &x_use, off_x_use, ma);
 
             if (tbl->max_slots <= 256u && n_pairs <= 65536u) {
                 [e setComputePipelineState:c->ptMoeRouteMapTiles];
@@ -221,7 +263,7 @@ static ftq_status encode_pt_moe_gemm_f32_impl(
             [e setComputePipelineState:(use_w8a8 ? c->ptMoePrepSortedI8 : c->ptMoePrepSortedF16)];
             [e setBuffer:work offset:off_sorted atIndex:0];
             [e setBuffer:work offset:off_totals atIndex:1];
-            [e setBuffer:bx offset:off_x atIndex:2];
+            [e setBuffer:x_use offset:off_x_use atIndex:2];
             [e setBuffer:x_sorted offset:0 atIndex:3];
             [e setBuffer:work offset:off_xscales atIndex:4];
             [e setBytes:&ma length:sizeof(ma) atIndex:5];
@@ -278,44 +320,23 @@ static ftq_status encode_pt_moe_gemm_f32_impl(
             return FTQ_OK;
         }
 
-        /* Exact Layer-4 F32 routed GEMV fallback (handles M=1, FTQ_PREC_F32, and x/y overlap). */
-        Buffer y_tmp = nil;
-        if (overlap) {
-            size_t ye = 0u, yb = 0u;
-            if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->rows), &ye) ||
-                !ftq_internal::safe_mul_size(ye, sizeof(float), &yb)) {
-                return FTQ_ERROR_BAD_SHAPE;
-            }
-            y_tmp = checkout_scratch(c, cmd, yb);
-            if (!y_tmp) return FTQ_ERROR_OUT_OF_MEMORY;
-            ma.y_slot_s = uint64_t(tbl->rows) * sizeof(float);
-            ma.y_tok_s = uint64_t(top_k) * ma.y_slot_s;
-        }
+        /* Exact Layer-4 F32 routed GEMV (writes directly to Y using staged x_tmp on overlap). */
         bool enc_owned = true, enc_conc = false;
         Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
         if (!e) return FTQ_ERROR_BACKEND;
+        Buffer x_use = bx;
+        size_t off_x_use = off_x;
+        stage_overlapping_x(e, enc_conc, &x_use, off_x_use, ma);
         [e setComputePipelineState:c->ptMoeGemvF32];
         [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
         [e setBuffer:tbl->slots_buf offset:0 atIndex:1];
         [e setBuffer:bids offset:off_ids atIndex:2];
         [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
-        [e setBuffer:bx offset:off_x atIndex:4];
-        [e setBuffer:(y_tmp ? y_tmp : by) offset:(y_tmp ? 0u : off_y) atIndex:5];
+        [e setBuffer:x_use offset:off_x_use atIndex:4];
+        [e setBuffer:by offset:off_y atIndex:5];
         [e setBytes:&ma length:sizeof(ma) atIndex:6];
-        [e dispatchThreadgroups:MTLSizeMake((tbl->rows + 3u) / 4u, n_pairs, 1u)
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(tbl->rows) + 3ull) / 4ull), n_pairs, 1u)
           threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-        if (overlap) {
-            stage_barrier(e, enc_conc, y_tmp);
-            uint32_t dims[2] = {tbl->rows, n_pairs};
-            uint64_t strides[2] = {uint64_t(tbl->rows), y_slot_b / sizeof(float)};
-            [e setComputePipelineState:c->f32Copy2d];
-            [e setBuffer:y_tmp offset:0 atIndex:0];
-            [e setBuffer:by offset:off_y atIndex:1];
-            [e setBytes:dims length:sizeof(dims) atIndex:2];
-            [e setBytes:strides length:sizeof(strides) atIndex:3];
-            [e dispatchThreadgroups:MTLSizeMake((tbl->rows + 15u) / 16u, (n_pairs + 15u) / 16u, 1u)
-              threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
-        }
         if (enc_owned) [e endEncoding];
         return FTQ_OK;
     }
@@ -339,7 +360,18 @@ static ftq_status encode_moe_gemm_f32_impl(
     for (uint32_t i = sizeof(MetalMoeDesc); i < desc->struct_size; ++i) {
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
-    if (tbl && tbl->is_pt) {
+    if (!c || !tbl || tbl->owner != c || !mtl_cmd_buf) return FTQ_ERROR_INVALID_ARG;
+    if ((mtl_buf_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_ERROR_INVALID_ARG;
+    if (!mtl_buf_expert_to_slot && off_expert_to_slot != 0u) return FTQ_ERROR_INVALID_ARG;
+    if ((desc->ids_slot_stride_bytes % sizeof(int32_t)) != 0ull ||
+        (desc->ids_token_stride_bytes % sizeof(int32_t)) != 0ull ||
+        (desc->x_slot_stride_bytes % sizeof(float)) != 0ull ||
+        (desc->x_token_stride_bytes % sizeof(float)) != 0ull ||
+        (desc->y_slot_stride_bytes % sizeof(float)) != 0ull ||
+        (desc->y_token_stride_bytes % sizeof(float)) != 0ull) {
+        return FTQ_ERROR_BAD_ALIGNMENT;
+    }
+    if (tbl->is_pt) {
         return encode_pt_moe_gemm_f32_impl(
             c, tbl, (__bridge id<MTLCommandBuffer>)mtl_cmd_buf, desc,
             (__bridge id<MTLBuffer>)mtl_buf_ids, off_ids,
@@ -354,18 +386,7 @@ static ftq_status encode_moe_gemm_f32_impl(
         return FTQ_ERROR_UNSUPPORTED;
     }
     const bool keep_rot_out = (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
-    if (!c || !tbl || tbl->owner != c || !mtl_cmd_buf) return FTQ_ERROR_INVALID_ARG;
     if (keep_rot_out && (raw_out || !tbl->shared_rot_out)) return FTQ_ERROR_UNSUPPORTED;
-    if ((mtl_buf_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_ERROR_INVALID_ARG;
-    if (!mtl_buf_expert_to_slot && off_expert_to_slot != 0u) return FTQ_ERROR_INVALID_ARG;
-    if ((desc->ids_slot_stride_bytes % sizeof(int32_t)) != 0ull ||
-        (desc->ids_token_stride_bytes % sizeof(int32_t)) != 0ull ||
-        (desc->x_slot_stride_bytes % sizeof(float)) != 0ull ||
-        (desc->x_token_stride_bytes % sizeof(float)) != 0ull ||
-        (desc->y_slot_stride_bytes % sizeof(float)) != 0ull ||
-        (desc->y_token_stride_bytes % sizeof(float)) != 0ull) {
-        return FTQ_ERROR_BAD_ALIGNMENT;
-    }
 
     const uint32_t n_tokens = desc->n_tokens;
     const uint32_t top_k = desc->top_k;
@@ -909,6 +930,8 @@ ftq_status encode_pt_moe_weighted_reduce(
     uint64_t probs_slot_stride_bytes, uint64_t probs_token_stride_bytes, id<MTLBuffer> bres, size_t off_res,
     uint64_t residual_row_stride_bytes, id<MTLBuffer> by, size_t off_y, uint64_t y_row_stride_bytes) {
     if (!c || !tbl || !tbl->is_pt || tbl->owner != c || !cmd || !desc) return FTQ_ERROR_INVALID_ARG;
+    if ((be2s != nil) != (desc->n_logical_experts != 0u)) return FTQ_ERROR_INVALID_ARG;
+    if (!be2s && off_e2s != 0u) return FTQ_ERROR_INVALID_ARG;
     const uint32_t n_tokens = desc->n_tokens;
     const uint32_t top_k = desc->top_k;
     const uint32_t out_rows = tbl->rows;

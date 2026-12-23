@@ -74,7 +74,7 @@ static inline float load_fp_scale_elem(const uint8_t *base, uint8_t scale_kind, 
         return pt_decode_e8m0(base[idx]);
     }
     if (scale_kind == FTQ_SCALE_FP8_E4M3) {
-        return kPtE4M3ToF32[base[idx]];
+        return pt_decode_nvfp4_scale(base[idx]);
     }
     if (scale_kind == FTQ_SCALE_FP32) {
         float v;
@@ -100,55 +100,104 @@ static const int8_t kNeonE2M1X2Lut[16] = {
     0, -1, -2, -3, -4, -6, -8, -12
 };
 
-/* Accumulate dot(E2M1_x2[0..31], x[0..31]) for 16 packed bytes (32 elements). */
-static inline float neon_dot_e2m1_x2_32(const uint8_t *p16, const float *x32) {
+/* Accumulate dot(W_f32[0..31], x[0..31]) in double with pre-scaled exact Layer-2 MXFP4 weights
+ * (half_sc = 0.5f * 2^(e-127) is an exact power of 2 for e in [1..249]). */
+static inline double neon_dot_mxfp4_f64_32(const uint8_t *p16, float half_sc, const float *x32) {
     const int8x16_t tbl = vld1q_s8(kNeonE2M1X2Lut);
     const uint8x16_t raw = vld1q_u8(p16);
-    const int8x16_t w_lo = vqtbl1q_s8(tbl, vandq_u8(raw, vdupq_n_u8(0x0Fu)));
-    const int8x16_t w_hi = vqtbl1q_s8(tbl, vshrq_n_u8(raw, 4));
+    const uint8x16_t lo_n = vandq_u8(raw, vdupq_n_u8(0x0Fu));
+    const uint8x16_t hi_n = vshrq_n_u8(raw, 4);
+    const int8x16_t w_lo = vqtbl1q_s8(tbl, lo_n);
+    const int8x16_t w_hi = vqtbl1q_s8(tbl, hi_n);
+    const float32x4_t hs_v = vdupq_n_f32(half_sc);
 
-    const int16x8_t w_lo_0 = vmovl_s8(vget_low_s8(w_lo));
-    const int16x8_t w_lo_1 = vmovl_s8(vget_high_s8(w_lo));
-    const int16x8_t w_hi_0 = vmovl_s8(vget_low_s8(w_hi));
-    const int16x8_t w_hi_1 = vmovl_s8(vget_high_s8(w_hi));
+    const int16x8_t lo0 = vmovl_s8(vget_low_s8(w_lo));
+    const int16x8_t lo1 = vmovl_s8(vget_high_s8(w_lo));
+    const int16x8_t hi0 = vmovl_s8(vget_low_s8(w_hi));
+    const int16x8_t hi1 = vmovl_s8(vget_high_s8(w_hi));
 
-    const float32x4x2_t x0 = vld2q_f32(x32 + 0);
-    const float32x4x2_t x1 = vld2q_f32(x32 + 8);
-    const float32x4x2_t x2 = vld2q_f32(x32 + 16);
-    const float32x4x2_t x3 = vld2q_f32(x32 + 24);
-
-    float32x4_t acc0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_lo_0))), x0.val[0]);
-    acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_hi_0))), x0.val[1]);
-    acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_lo_0))), x1.val[0]);
-    acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_hi_0))), x1.val[1]);
-
-    float32x4_t acc1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_lo_1))), x2.val[0]);
-    acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_hi_1))), x2.val[1]);
-    acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_lo_1))), x3.val[0]);
-    acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_hi_1))), x3.val[1]);
-
-    return vaddvq_f32(vaddq_f32(acc0, acc1));
+    auto acc8 = [&](int16x8_t wl, int16x8_t wh, const float *xp) -> double {
+        const float32x4x2_t x0 = vld2q_f32(xp + 0);
+        const float32x4x2_t x1 = vld2q_f32(xp + 8);
+        const float32x4_t wl0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(wl))), hs_v);
+        const float32x4_t wh0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(wh))), hs_v);
+        const float32x4_t wl1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(wl))), hs_v);
+        const float32x4_t wh1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(wh))), hs_v);
+#if defined(__aarch64__)
+        float64x2_t a = vmulq_f64(vcvt_f64_f32(vget_low_f32(wl0)), vcvt_f64_f32(vget_low_f32(x0.val[0])));
+        a = vfmaq_f64(a, vcvt_f64_f32(vget_high_f32(wl0)), vcvt_f64_f32(vget_high_f32(x0.val[0])));
+        a = vfmaq_f64(a, vcvt_f64_f32(vget_low_f32(wh0)),  vcvt_f64_f32(vget_low_f32(x0.val[1])));
+        a = vfmaq_f64(a, vcvt_f64_f32(vget_high_f32(wh0)), vcvt_f64_f32(vget_high_f32(x0.val[1])));
+        a = vfmaq_f64(a, vcvt_f64_f32(vget_low_f32(wl1)),  vcvt_f64_f32(vget_low_f32(x1.val[0])));
+        a = vfmaq_f64(a, vcvt_f64_f32(vget_high_f32(wl1)), vcvt_f64_f32(vget_high_f32(x1.val[0])));
+        a = vfmaq_f64(a, vcvt_f64_f32(vget_low_f32(wh1)),  vcvt_f64_f32(vget_low_f32(x1.val[1])));
+        a = vfmaq_f64(a, vcvt_f64_f32(vget_high_f32(wh1)), vcvt_f64_f32(vget_high_f32(x1.val[1])));
+        return vaddvq_f64(a);
+#else
+        float alignas(16) buf[4][4];
+        vst1q_f32(buf[0], wl0); vst1q_f32(buf[1], wh0);
+        vst1q_f32(buf[2], wl1); vst1q_f32(buf[3], wh1);
+        double s = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            s += (double)buf[0][i] * (double)xp[2 * i + 0];
+            s += (double)buf[1][i] * (double)xp[2 * i + 1];
+            s += (double)buf[2][i] * (double)xp[2 * i + 8];
+            s += (double)buf[3][i] * (double)xp[2 * i + 9];
+        }
+        return s;
+#endif
+    };
+    return acc8(lo0, hi0, x32 + 0) + acc8(lo1, hi1, x32 + 16);
 }
 
-/* Accumulate dot(E2M1_x2[0..15], x[0..15]) for 8 packed bytes (16 elements). */
-static inline float neon_dot_e2m1_x2_16(const uint8_t *p8, const float *x16) {
+/* Accumulate dot(W_f32[0..15], x[0..15]) in double with strict left-to-right Layer-2 NVFP4 weights. */
+static inline double neon_dot_nvfp4_f64_16(const uint8_t *p8, float bs, float g, bool is_div, const float *x16) {
+#if defined(__aarch64__)
     const int8x16_t tbl = vld1q_s8(kNeonE2M1X2Lut);
     const uint8x8_t raw = vld1_u8(p8);
     const uint8x16_t raw_q = vcombine_u8(raw, vdup_n_u8(0u));
     const int8x16_t w_lo = vqtbl1q_s8(tbl, vandq_u8(raw_q, vdupq_n_u8(0x0Fu)));
     const int8x16_t w_hi = vqtbl1q_s8(tbl, vshrq_n_u8(raw_q, 4));
+    const float32x4_t half_v = vdupq_n_f32(0.5f);
+    const float32x4_t bs_v = vdupq_n_f32(bs);
+    const float32x4_t g_v = vdupq_n_f32(g);
 
-    const int16x8_t w_lo_0 = vmovl_s8(vget_low_s8(w_lo));
-    const int16x8_t w_hi_0 = vmovl_s8(vget_low_s8(w_hi));
+    const int16x8_t lo0 = vmovl_s8(vget_low_s8(w_lo));
+    const int16x8_t hi0 = vmovl_s8(vget_low_s8(w_hi));
+
+    auto deq = [&](int32x4_t wi) -> float32x4_t {
+        const float32x4_t e2m1 = vmulq_f32(vcvtq_f32_s32(wi), half_v);
+        const float32x4_t scaled = vmulq_f32(e2m1, bs_v);
+        return is_div ? vdivq_f32(scaled, g_v) : vmulq_f32(scaled, g_v);
+    };
+
+    const float32x4_t wl0 = deq(vmovl_s16(vget_low_s16(lo0)));
+    const float32x4_t wh0 = deq(vmovl_s16(vget_low_s16(hi0)));
+    const float32x4_t wl1 = deq(vmovl_s16(vget_high_s16(lo0)));
+    const float32x4_t wh1 = deq(vmovl_s16(vget_high_s16(hi0)));
 
     const float32x4x2_t x0 = vld2q_f32(x16 + 0);
     const float32x4x2_t x1 = vld2q_f32(x16 + 8);
-
-    float32x4_t acc = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_lo_0))), x0.val[0]);
-    acc = vfmaq_f32(acc, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_hi_0))), x0.val[1]);
-    acc = vfmaq_f32(acc, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_lo_0))), x1.val[0]);
-    acc = vfmaq_f32(acc, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_hi_0))), x1.val[1]);
-    return vaddvq_f32(acc);
+    float64x2_t a = vmulq_f64(vcvt_f64_f32(vget_low_f32(wl0)), vcvt_f64_f32(vget_low_f32(x0.val[0])));
+    a = vfmaq_f64(a, vcvt_f64_f32(vget_high_f32(wl0)), vcvt_f64_f32(vget_high_f32(x0.val[0])));
+    a = vfmaq_f64(a, vcvt_f64_f32(vget_low_f32(wh0)),  vcvt_f64_f32(vget_low_f32(x0.val[1])));
+    a = vfmaq_f64(a, vcvt_f64_f32(vget_high_f32(wh0)), vcvt_f64_f32(vget_high_f32(x0.val[1])));
+    a = vfmaq_f64(a, vcvt_f64_f32(vget_low_f32(wl1)),  vcvt_f64_f32(vget_low_f32(x1.val[0])));
+    a = vfmaq_f64(a, vcvt_f64_f32(vget_high_f32(wl1)), vcvt_f64_f32(vget_high_f32(x1.val[0])));
+    a = vfmaq_f64(a, vcvt_f64_f32(vget_low_f32(wh1)),  vcvt_f64_f32(vget_low_f32(x1.val[1])));
+    a = vfmaq_f64(a, vcvt_f64_f32(vget_high_f32(wh1)), vcvt_f64_f32(vget_high_f32(x1.val[1])));
+    return vaddvq_f64(a);
+#else
+    double s = 0.0;
+    for (uint32_t c = 0u; c < 16u; ++c) {
+        const uint8_t byte = p8[c >> 1];
+        const uint8_t nib = (c & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
+        const float scaled = kPtE2M1F32[nib] * bs;
+        const float wv = is_div ? (scaled / g) : (scaled * g);
+        s += (double)wv * (double)x16[c];
+    }
+    return s;
+#endif
 }
 
 /* Decode 32 E2M1 weights (16 bytes) via vqtbl1q_s8 into scaled F32 outputs (preserves -0.0f sign bit). */
@@ -204,16 +253,15 @@ static float pt_dot_row_f32(const ftq_tensor *t, uint32_t row, const float *x) {
         double acc = 0.0;
         for (uint32_t b = 0u; b < n_sb; ++b) {
             const uint32_t c0 = b * 32u;
-            const uint32_t c1 = (c0 + 32u < cols) ? (c0 + 32u) : cols;
+            const uint32_t c1 = pt_block_end(c0, 32u, cols);
             const uint8_t e = rs[b];
             const float sc = pt_decode_e8m0(e);
-            if (e > 0u && e < 250u && (c1 - c0) == 32u) {
 #if FTQ_PT_USE_NEON
-                const float dot_x2 = neon_dot_e2m1_x2_32(w_row + (c0 >> 1), x + c0);
-                acc += (double)dot_x2 * (0.5 * (double)sc);
+            if (e > 0u && e < 250u && (c1 - c0) == 32u) {
+                acc += neon_dot_mxfp4_f64_32(w_row + (c0 >> 1), 0.5f * sc, x + c0);
                 continue;
-#endif
             }
+#endif
             for (uint32_t c = c0; c < c1; ++c) {
                 const uint8_t byte = w_row[c >> 1];
                 const uint8_t nib = (c & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
@@ -231,25 +279,15 @@ static float pt_dot_row_f32(const ftq_tensor *t, uint32_t row, const float *x) {
         double acc = 0.0;
         for (uint32_t b = 0u; b < n_sb; ++b) {
             const uint32_t c0 = b * 16u;
-            const uint32_t c1 = (c0 + 16u < cols) ? (c0 + 16u) : cols;
+            const uint32_t c1 = pt_block_end(c0, 16u, cols);
             const uint8_t sb = rs[b];
-            const float bs = kPtE4M3ToF32[sb];
-            const double fs = is_div ? ((double)bs / (double)g) : ((double)bs * (double)g);
-            if (bs == 0.0f && std::isfinite(fs)) {
-                /* Still preserve 0 * Inf = NaN if x contains non-finite values */
-                bool x_ok = true;
-                for (uint32_t c = c0; c < c1; ++c) {
-                    if (!std::isfinite(x[c])) { x_ok = false; break; }
-                }
-                if (x_ok) continue;
-            }
-            if (std::isfinite(fs) && fs >= 1e-20 && fs <= 1e20 && (c1 - c0) == 16u) {
-#if FTQ_PT_USE_NEON
-                const float dot_x2 = neon_dot_e2m1_x2_16(w_row + (c0 >> 1), x + c0);
-                acc += (double)dot_x2 * (0.5 * fs);
+            const float bs = pt_decode_nvfp4_scale(sb);
+#if FTQ_PT_USE_NEON && defined(__aarch64__)
+            if ((c1 - c0) == 16u) {
+                acc += neon_dot_nvfp4_f64_16(w_row + (c0 >> 1), bs, g, is_div, x + c0);
                 continue;
-#endif
             }
+#endif
             for (uint32_t c = c0; c < c1; ++c) {
                 const uint8_t byte = w_row[c >> 1];
                 const uint8_t nib = (c & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
@@ -260,7 +298,7 @@ static float pt_dot_row_f32(const ftq_tensor *t, uint32_t row, const float *x) {
         return (float)acc;
     }
 
-    /* FTQ_PT_E4M3_FP8 */
+    /* FTQ_PT_E4M3_FP8: pre-scale weights to Layer-2 F32 before accumulating in double. */
     uint32_t br = 0u, bc = 0u;
     pt_effective_block_dims(t->fmt, &br, &bc);
     const uint32_t n_sb = (uint32_t)(((uint64_t)cols + bc - 1u) / bc);
@@ -269,26 +307,22 @@ static float pt_dot_row_f32(const ftq_tensor *t, uint32_t row, const float *x) {
     double acc = 0.0;
     for (uint32_t b = 0u; b < n_sb; ++b) {
         const uint32_t c0 = b * bc;
-        const uint32_t c1 = (c0 + bc < cols) ? (c0 + bc) : cols;
+        const uint32_t c1 = pt_block_end(c0, bc, cols);
         const float sc = load_fp_scale_elem(sc_base, t->fmt.scale_kind, s_row_off + b);
-        if (std::isfinite(sc) && sc >= 1e-20f && sc <= 1e20f) {
-            double bsum = 0.0;
-            uint32_t c = c0;
-            for (; c + 4u <= c1; c += 4u) {
-                bsum += (double)kPtE4M3ToF32[w_row[c + 0u]] * (double)x[c + 0u] +
-                        (double)kPtE4M3ToF32[w_row[c + 1u]] * (double)x[c + 1u] +
-                        (double)kPtE4M3ToF32[w_row[c + 2u]] * (double)x[c + 2u] +
-                        (double)kPtE4M3ToF32[w_row[c + 3u]] * (double)x[c + 3u];
-            }
-            for (; c < c1; ++c) {
-                bsum += (double)kPtE4M3ToF32[w_row[c]] * (double)x[c];
-            }
-            acc += bsum * (double)sc;
-        } else {
-            for (uint32_t c = c0; c < c1; ++c) {
-                const float wv = kPtE4M3ToF32[w_row[c]] * sc;
-                acc += (double)wv * (double)x[c];
-            }
+        uint32_t c = c0;
+        for (; (c1 - c) >= 4u; c += 4u) {
+            const float w0 = kPtE4M3ToF32[w_row[c + 0u]] * sc;
+            const float w1 = kPtE4M3ToF32[w_row[c + 1u]] * sc;
+            const float w2 = kPtE4M3ToF32[w_row[c + 2u]] * sc;
+            const float w3 = kPtE4M3ToF32[w_row[c + 3u]] * sc;
+            acc += (double)w0 * (double)x[c + 0u] +
+                   (double)w1 * (double)x[c + 1u] +
+                   (double)w2 * (double)x[c + 2u] +
+                   (double)w3 * (double)x[c + 3u];
+        }
+        for (; c < c1; ++c) {
+            const float wv = kPtE4M3ToF32[w_row[c]] * sc;
+            acc += (double)wv * (double)x[c];
         }
     }
     return (float)acc;
@@ -734,7 +768,7 @@ bool pt_fp16_safe(const ftq_tensor *t) {
     for (uint64_t i = 0u; i < n_elems; ++i) {
         const uint8_t sb = base[i];
         if (sb >= 0x7Fu) return false;
-        const float bs = kPtE4M3ToF32[sb];
+        const float bs = pt_decode_nvfp4_scale(sb);
         const float fs = is_div ? (float)((double)bs / g) : (float)((double)bs * g);
         if (!std::isfinite(fs)) return false;
         if (bs != 0.0f && !(fs > 0.0f)) return false;
@@ -749,7 +783,7 @@ bool pt_mxfp4_row_exact_i8(const uint8_t *row_payload, uint32_t cols,
     bool all_zero = true;
     for (uint32_t b = 0u; b < n_sblocks; ++b) {
         const uint32_t c0 = b * 32u;
-        const uint32_t c1 = (c0 + 32u < cols) ? (c0 + 32u) : cols;
+        const uint32_t c1 = pt_block_end(c0, 32u, cols);
         bool blk_zero = true;
         for (uint32_t c = c0; c < c1; ++c) {
             const uint8_t byte = row_payload[c >> 1];
@@ -772,7 +806,7 @@ bool pt_mxfp4_row_exact_i8(const uint8_t *row_payload, uint32_t cols,
 
     for (uint32_t b = 0u; b < n_sblocks; ++b) {
         const uint32_t c0 = b * 32u;
-        const uint32_t c1 = (c0 + 32u < cols) ? (c0 + 32u) : cols;
+        const uint32_t c1 = pt_block_end(c0, 32u, cols);
         bool blk_zero = true;
         for (uint32_t c = c0; c < c1; ++c) {
             const uint8_t byte = row_payload[c >> 1];
@@ -786,9 +820,13 @@ bool pt_mxfp4_row_exact_i8(const uint8_t *row_payload, uint32_t cols,
         const uint32_t d = (uint32_t)(e_max - (int)row_scales[b]);
         if (d > 6u) return false;
         const uint32_t mask = (1u << d) - 1u;
+        const float sc = pt_decode_e8m0(row_scales[b]);
         for (uint32_t c = c0; c < c1; ++c) {
             const uint8_t byte = row_payload[c >> 1];
             const uint8_t nib = (c & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
+            if ((nib & 7u) != 0u && !std::isfinite(kPtE2M1F32[nib] * sc)) {
+                return false;
+            }
             const uint32_t mag_s = (uint32_t)kPtE2M1MagX2[nib & 7u] << 3u;
             if ((mag_s & mask) != 0u) return false;
         }
@@ -796,16 +834,15 @@ bool pt_mxfp4_row_exact_i8(const uint8_t *row_payload, uint32_t cols,
     return true;
 }
 
-bool pt_decode_i8_safe(const ftq_tensor *t) {
-    if (!t) return false;
-    const uint32_t rows = t->fmt.rows;
+bool pt_decode_i8_safe_range(const ftq_tensor *t, uint32_t row_begin, uint32_t row_end) {
+    if (!t || row_begin >= row_end || row_end > t->fmt.rows) return false;
     const uint32_t cols = t->fmt.cols;
     const uint8_t pt_kind = t->fmt.lut_kind;
     if (pt_kind == FTQ_PT_E2M1_MXFP4) {
         const uint32_t row_b = cols >> 1;
         const uint32_t n_sb = (uint32_t)(((uint64_t)cols + 31u) / 32u);
         const uint8_t *sc_base = static_cast<const uint8_t *>(t->scales);
-        for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t r = row_begin; r < row_end; ++r) {
             const uint8_t *rp = t->payload + (size_t)r * row_b;
             const uint8_t *rs = sc_base + (size_t)r * n_sb;
             if (pt_mxfp4_row_exact_i8(rp, cols, rs, n_sb, nullptr, nullptr)) {
@@ -813,7 +850,7 @@ bool pt_decode_i8_safe(const ftq_tensor *t) {
             }
             for (uint32_t b = 0u; b < n_sb; ++b) {
                 const uint32_t c0 = b * 32u;
-                const uint32_t c1 = (c0 + 32u < cols) ? (c0 + 32u) : cols;
+                const uint32_t c1 = pt_block_end(c0, 32u, cols);
                 const float sc = pt_decode_e8m0(rs[b]);
                 for (uint32_t c = c0; c < c1; ++c) {
                     const uint8_t byte = rp[c >> 1];
@@ -830,12 +867,12 @@ bool pt_decode_i8_safe(const ftq_tensor *t) {
         const uint32_t row_b = cols >> 1;
         const uint32_t n_sb = (uint32_t)(((uint64_t)cols + 15u) / 16u);
         const uint8_t *sc_base = static_cast<const uint8_t *>(t->scales);
-        for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t r = row_begin; r < row_end; ++r) {
             const uint8_t *rp = t->payload + (size_t)r * row_b;
             const uint8_t *rs = sc_base + (size_t)r * n_sb;
             for (uint32_t b = 0u; b < n_sb; ++b) {
                 const uint32_t c0 = b * 16u;
-                const uint32_t c1 = (c0 + 16u < cols) ? (c0 + 16u) : cols;
+                const uint32_t c1 = pt_block_end(c0, 16u, cols);
                 const uint8_t sb = rs[b];
                 for (uint32_t c = c0; c < c1; ++c) {
                     const uint8_t byte = rp[c >> 1];
@@ -851,12 +888,12 @@ bool pt_decode_i8_safe(const ftq_tensor *t) {
     pt_effective_block_dims(t->fmt, &br, &bc);
     const uint32_t n_sb = (uint32_t)(((uint64_t)cols + bc - 1u) / bc);
     const uint8_t *sc_base = static_cast<const uint8_t *>(t->scales);
-    for (uint32_t r = 0u; r < rows; ++r) {
+    for (uint32_t r = row_begin; r < row_end; ++r) {
         const uint8_t *rp = t->payload + (size_t)r * cols;
         const size_t s_row_off = (size_t)(r / br) * n_sb;
         for (uint32_t b = 0u; b < n_sb; ++b) {
             const uint32_t c0 = b * bc;
-            const uint32_t c1 = (c0 + bc < cols) ? (c0 + bc) : cols;
+            const uint32_t c1 = pt_block_end(c0, bc, cols);
             const float sc = load_fp_scale_elem(sc_base, t->fmt.scale_kind, s_row_off + b);
             for (uint32_t c = c0; c < c1; ++c) {
                 if (!std::isfinite(kPtE4M3ToF32[rp[c]] * sc)) return false;
@@ -864,6 +901,34 @@ bool pt_decode_i8_safe(const ftq_tensor *t) {
         }
     }
     return true;
+}
+
+bool pt_decode_i8_safe(const ftq_tensor *t) {
+    return t ? pt_decode_i8_safe_range(t, 0u, t->fmt.rows) : false;
+}
+
+ftq_status pt_validate_decode_op(const ftq_tensor *t, const ftq_decode_op *op,
+                                 uint32_t *out_r0, uint32_t *out_r1) {
+    if (!t || !op) return FTQ_ERROR_INVALID_ARG;
+    ftq_status st = validate_ext_struct(op, op->struct_size, (uint32_t)sizeof(ftq_decode_op), 4096u);
+    if (st != FTQ_OK) return st;
+    if (op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16 && op->dst_dtype != FTQ_DTYPE_I8) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+    if (op->domain > FTQ_DOMAIN_STORED) return FTQ_ERROR_UNSUPPORTED;
+    /* Reject unknown flags as well as KEEP_ROTATED and PADDED for pass-through tensors. */
+    if (op->flags != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (op->dst_dtype == FTQ_DTYPE_I8 && op->domain != FTQ_DOMAIN_STORED) return FTQ_ERROR_UNSUPPORTED;
+
+    const uint32_t r0 = op->tile_row_begin;
+    const uint32_t r1 = (op->tile_row_end == 0u) ? t->fmt.rows : op->tile_row_end;
+    if (r0 >= r1 || r1 > t->fmt.rows) return FTQ_ERROR_INVALID_ARG;
+    if (op->dst_dtype == FTQ_DTYPE_I8 && !pt_decode_i8_safe_range(t, r0, r1)) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+    if (out_r0) *out_r0 = r0;
+    if (out_r1) *out_r1 = r1;
+    return FTQ_OK;
 }
 
 ftq_status pt_sym_i8_row_scale_and_quant(const float *w_row, uint32_t cols,
@@ -958,7 +1023,7 @@ void pt_decode_row_f32(const ftq_tensor *t, uint32_t row, float *dst) {
         const uint8_t *rs = sc_base + (size_t)row * n_sb;
         for (uint32_t b = 0u; b < n_sb; ++b) {
             const uint32_t c0 = b * 32u;
-            const uint32_t c1 = (c0 + 32u < cols) ? (c0 + 32u) : cols;
+            const uint32_t c1 = pt_block_end(c0, 32u, cols);
             const float sc = pt_decode_e8m0(rs[b]);
 #if FTQ_PT_USE_NEON
             if ((c1 - c0) == 32u) {
@@ -982,7 +1047,7 @@ void pt_decode_row_f32(const ftq_tensor *t, uint32_t row, float *dst) {
         const uint8_t *rs = sc_base + (size_t)row * n_sb;
         for (uint32_t b = 0u; b < n_sb; ++b) {
             const uint32_t c0 = b * 16u;
-            const uint32_t c1 = (c0 + 16u < cols) ? (c0 + 16u) : cols;
+            const uint32_t c1 = pt_block_end(c0, 16u, cols);
             const uint8_t sb = rs[b];
             for (uint32_t c = c0; c < c1; ++c) {
                 const uint8_t byte = rp[c >> 1];
@@ -1001,7 +1066,7 @@ void pt_decode_row_f32(const ftq_tensor *t, uint32_t row, float *dst) {
     const size_t s_row_off = (size_t)(row / br) * n_sb;
     for (uint32_t b = 0u; b < n_sb; ++b) {
         const uint32_t c0 = b * bc;
-        const uint32_t c1 = (c0 + bc < cols) ? (c0 + bc) : cols;
+        const uint32_t c1 = pt_block_end(c0, bc, cols);
         const float sc = load_fp_scale_elem(sc_base, t->fmt.scale_kind, s_row_off + b);
         for (uint32_t c = c0; c < c1; ++c) {
             dst[c] = kPtE4M3ToF32[rp[c]] * sc;
@@ -1080,7 +1145,7 @@ ftq_status pt_decode_row_i8(const ftq_tensor *t, uint32_t row,
             }
             for (uint32_t b = 0u; b < n_sb; ++b) {
                 const uint32_t c0 = b * 32u;
-                const uint32_t c1 = (c0 + 32u < cols) ? (c0 + 32u) : cols;
+                const uint32_t c1 = pt_block_end(c0, 32u, cols);
                 bool blk_zero = true;
                 for (uint32_t c = c0; c < c1; ++c) {
                     const uint8_t byte = rp[c >> 1];
@@ -1130,25 +1195,13 @@ ftq_status pt_gemv_f32_range(const ftq_tensor *t, const float *x, float *y_out,
 ftq_status pt_decode_cpu(const ftq_tensor *t, const ftq_decode_op *op,
                          const ftq_exec *exec, bool validate_tensor) {
     if (!t || !op) return FTQ_ERROR_INVALID_ARG;
-    ftq_status st = validate_ext_struct(op, op->struct_size, (uint32_t)sizeof(ftq_decode_op), 4096u);
-    if (st != FTQ_OK) return st;
-    if (op->dst_dtype != FTQ_DTYPE_F32 && op->dst_dtype != FTQ_DTYPE_F16 && op->dst_dtype != FTQ_DTYPE_I8) {
-        return FTQ_ERROR_UNSUPPORTED;
-    }
-    if (op->domain > FTQ_DOMAIN_STORED) return FTQ_ERROR_UNSUPPORTED;
-    /* Reject unknown flags as well as KEEP_ROTATED and PADDED for pass-through tensors. */
-    if (op->flags != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if (op->dst_dtype == FTQ_DTYPE_I8 && op->domain != FTQ_DOMAIN_STORED) return FTQ_ERROR_UNSUPPORTED;
-
     if (validate_tensor) {
-        st = ftq_tensor_validate(t);
-        if (st != FTQ_OK) return st;
+        ftq_status vst = ftq_tensor_validate(t);
+        if (vst != FTQ_OK) return vst;
     }
-
-    const uint32_t total_rows = t->fmt.rows;
-    const uint32_t r0 = op->tile_row_begin;
-    const uint32_t r1 = (op->tile_row_end == 0u) ? total_rows : op->tile_row_end;
-    if (r0 >= r1 || r1 > total_rows) return FTQ_ERROR_INVALID_ARG;
+    uint32_t r0 = 0u, r1 = 0u;
+    ftq_status st = pt_validate_decode_op(t, op, &r0, &r1);
+    if (st != FTQ_OK) return st;
     const uint32_t out_rows = r1 - r0;
     const uint32_t out_cols = t->fmt.cols;
     const size_t elem_sz = (op->dst_dtype == FTQ_DTYPE_F32) ? 4u : ((op->dst_dtype == FTQ_DTYPE_F16) ? 2u : 1u);
@@ -1164,7 +1217,7 @@ ftq_status pt_decode_cpu(const ftq_tensor *t, const ftq_decode_op *op,
         return FTQ_ERROR_BAD_SHAPE;
     }
     void *dst_ptr = nullptr;
-    st = resolve_cpu_buf(op->dst, dst_need, &dst_ptr);
+    st = resolve_cpu_buf_aligned(op->dst, dst_need, elem_sz, &dst_ptr);
     if (st != FTQ_OK || !dst_ptr) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
 
     float *scales_ptr = nullptr;
@@ -1172,7 +1225,7 @@ ftq_status pt_decode_cpu(const ftq_tensor *t, const ftq_decode_op *op,
         uint64_t sc_need = 0u;
         if (!safe_mul_u64((uint64_t)out_rows, sizeof(float), &sc_need)) return FTQ_ERROR_BAD_SHAPE;
         void *sp = nullptr;
-        st = resolve_cpu_buf(op->dst_scales, sc_need, &sp);
+        st = resolve_cpu_buf_aligned(op->dst_scales, sc_need, sizeof(float), &sp);
         if (st != FTQ_OK || !sp) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
         scales_ptr = static_cast<float *>(sp);
     }
@@ -1243,9 +1296,9 @@ ftq_status pt_get_rows_cpu(const ftq_tensor *t, const ftq_get_rows_op *op,
 
     const void *ids_ptr = nullptr;
     void *dst_ptr = nullptr;
-    st = resolve_cpu_buf_const(op->row_ids, ids_need, &ids_ptr);
+    st = resolve_cpu_buf_const_aligned(op->row_ids, ids_need, sizeof(int32_t), &ids_ptr);
     if (st != FTQ_OK || !ids_ptr) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
-    st = resolve_cpu_buf(op->dst, dst_need, &dst_ptr);
+    st = resolve_cpu_buf_aligned(op->dst, dst_need, elem_sz, &dst_ptr);
     if (st != FTQ_OK || !dst_ptr) return (st != FTQ_OK) ? st : FTQ_ERROR_INVALID_ARG;
 
     if (ranges_overlap(ids_ptr, ids_need, dst_ptr, dst_need) ||

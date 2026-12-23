@@ -167,7 +167,7 @@ struct PtMeta {
     uint32_t scale_cols = 0u;
     float    global_scale = 0.0f;
     bool     pt_fp16_safe = false;
-    bool     pt_decode_i8_safe = false;
+    mutable std::atomic<int8_t> pt_decode_i8_safe_state{-1}; /* -1 = lazy scan needed, 0 = false, 1 = true */
     bool     pt_exact_i8 = false;
     bool     pt_approx_w8a8 = false;
     size_t   scales_offset_bytes = 0u;
@@ -317,6 +317,7 @@ struct ftq_metal_ctx {
                                  f32StridedPadScaleF16Batch, moePrepSortedF16Norot, moeGemmF32PairsNorot, moeRouteMapTiles,
                                  decodeRow128F32, decodeRow128F16, getRowsRow128F32, getRowsTile16F32,
                                  ptDecodeF32, ptDecodeF16, ptDecodeI8, ptGetRowsF32,
+                                 f16Copy1d, f32CopyMoeX,
                                  ptGemvF32, ptGemvF16Io, ptGemmF32Batched,
                                  ptGemmF16TensorK32, ptGemmF16TensorFp8F1, ptGemmF16TensorFp8F4,
                                  ptGemmF16TensorMxfp4F1, ptGemmF16TensorNvfp4K16,
@@ -369,7 +370,8 @@ struct ftq_metal_tensor {
 struct ftq_metal_moe_part {
     const ftq_metal_ctx *owner;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
-    bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out, uniform_rate, all_fp16_mma_safe, all_w8a8_eligible;
+    bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out, uniform_rate, all_w8a8_eligible;
+    std::atomic<bool> all_fp16_mma_safe{false};
     bool single_builtin_lut;
     bool is_dynamic;
     bool is_pt;
@@ -390,7 +392,9 @@ struct ftq_metal_moe_part {
     size_t shared_signs_in_off, shared_signs_out_off;
     ftq_metal_internal::Buffer blob_buf, slots_buf, slot_valid_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool, lut_i8_pool;
     ftq_metal_internal::Buffer pt_sidecar_pool, pt_sidecar_row_scales_pool;
-    std::vector<uint8_t> pt_slot_fp16_safe; /* per-slot fp16_safe for dynamic PT parts */
+    mutable std::mutex pt_fp16_mu;
+    std::vector<uint8_t> pt_slot_fp16_safe;  /* per-slot fp16_safe for dynamic PT parts (guarded by pt_fp16_mu) */
+    std::vector<uint8_t> pt_slot_valid_host; /* per-slot valid mirror for dynamic PT parts (guarded by pt_fp16_mu) */
     ftq_metal_internal::Pipeline moe_gemv_uniform, moe_gemv_uniform_norot,
                                  moe_gemv_uniform_norot_r4_s4, moe_gemv_uniform_norot_r4_s8, moe_grouped_mma_uniform,
                                  moe_grouped_tensor_uniform, moe_grouped_w8a8_tensor_uniform;
@@ -522,6 +526,7 @@ FTQ_METAL_HIDDEN bool check_mtl_span(id<MTLBuffer> buf, id<MTLDevice> dev, size_
 FTQ_METAL_HIDDEN bool compute_2d_span(uint32_t nrows, uint32_t ncols, size_t elem_bytes, ptrdiff_t stride_bytes,
                                       size_t *out_span);
 FTQ_METAL_HIDDEN bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &lut, const TileRowRate *rates, uint32_t nr);
+FTQ_METAL_HIDDEN bool metal_pt_is_decode_i8_safe(const ftq_metal_tensor *w);
 FTQ_METAL_HIDDEN bool resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
                                          const void *custom_lut, uint16_t out[FTQ_LUT_MAX_ENTRIES],
                                          uint32_t *out_entries);

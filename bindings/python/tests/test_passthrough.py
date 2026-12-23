@@ -606,7 +606,101 @@ class PassThroughBindingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "zero_copy=True"):
                     r_mis.get_tensor("f32", zero_copy=True)
                 got_f32 = r_mis.get_tensor("f32", zero_copy=False)
+                self.assertFalse(got_f32.flags.writeable)
                 self.assertEqual(_f32_to_u32(float(got_f32[0])), gs_bits)
+
+    def test_round2_scale_validation_raw_dtypes_and_row_tile_alignment(self):
+        # 1. Invalid PT scales rejected at wrap time AND after post-wrap mutation before write (Codex M8)
+        w_mx = np.zeros((1, 16), dtype=np.uint8)
+        s_bad_e8m0 = np.array([[255]], dtype=np.uint8)
+        with self.assertRaises(ftq.FtqError) as ctx_err:
+            ftq.wrap_mxfp4(w_mx, s_bad_e8m0)
+        self.assertEqual(ctx_err.exception.code, ftq.FTQ_ERROR_CORRUPT)
+
+        s_bad_nv = np.array([[0x7F, 0x00]], dtype=np.uint8)
+        with self.assertRaises(ftq.FtqError) as ctx_err:
+            ftq.wrap_nvfp4(w_mx, s_bad_nv, 1.0, scale_mode="mul")
+        self.assertEqual(ctx_err.exception.code, ftq.FTQ_ERROR_CORRUPT)
+
+        s_bad_fp8 = np.array([[float("nan")]], dtype=np.float32)
+        with self.assertRaises(ftq.FtqError) as ctx_err:
+            ftq.wrap_fp8(np.zeros((1, 16), dtype=np.uint8), s_bad_fp8, block_size=(1, 128))
+        self.assertEqual(ctx_err.exception.code, ftq.FTQ_ERROR_CORRUPT)
+
+        # Post-wrap zero-copy mutation must be rejected by both add_tensor() and write()
+        s_ok = np.array([[127]], dtype=np.uint8)
+        t_mut = ftq.wrap_mxfp4(w_mx, s_ok)
+        s_ok[0, 0] = 255
+        with self.assertRaises(ftq.FtqError) as ctx_err:
+            ftq.SafetensorsWriter().add_tensor("mx_mut", t_mut)
+        self.assertEqual(ctx_err.exception.code, ftq.FTQ_ERROR_CORRUPT)
+
+        s_ok[0, 0] = 127
+        sw_mut = ftq.SafetensorsWriter()
+        sw_mut.add_tensor("mx_mut", t_mut)
+        s_ok[0, 0] = 255
+        with tempfile.TemporaryDirectory() as td:
+            p_mut = Path(td) / "mut.safetensors"
+            with self.assertRaises(ftq.FtqError) as ctx_err:
+                sw_mut.write(p_mut)
+            self.assertEqual(ctx_err.exception.code, ftq.FTQ_ERROR_CORRUPT)
+            self.assertFalse(p_mut.exists())
+
+            # 2. RawSafetensorsReader supports BOOL and F8_E5M2 dtypes (Codex L2 / Carbon L1)
+            bool_raw = np.array([True, False, True], dtype=np.bool_)
+            e5m2_raw = np.array([0x00, 0x3C, 0x7C], dtype=np.uint8)
+            p_dtypes = Path(td) / "bool_e5m2.safetensors"
+            _write_raw_safetensors(
+                p_dtypes,
+                {
+                    "flag": ("BOOL", [3], bool_raw.tobytes()),
+                    "fp8_e5m2": ("F8_E5M2", [3], e5m2_raw.tobytes()),
+                },
+            )
+            with ftq.open_safetensors_raw(p_dtypes) as r_dt:
+                got_bool = r_dt.get_tensor("flag")
+                got_e5m2 = r_dt.get_tensor("fp8_e5m2")
+                self.assertEqual(got_bool.dtype, np.dtype("?"))
+                self.assertEqual(got_e5m2.dtype, np.dtype("<u1"))
+                self.assertFalse(got_bool.flags.writeable)
+                self.assertFalse(got_e5m2.flags.writeable)
+                np.testing.assert_array_equal(got_bool, bool_raw)
+                np.testing.assert_array_equal(got_e5m2, e5m2_raw)
+                del got_bool, got_e5m2
+
+            # 3. Multiple odd-length (2 mod 4) ROW_TILE payloads remain 4B-aligned using 2B F16 spacers
+            rng = np.random.default_rng(4242)
+            w_row = rng.standard_normal((1, 128), dtype=np.float32)
+            t_rt0 = ftq.encode(w_row, rate_q3=9, row_tile=True, hadamard=False, quality=ftq.FTQ_QUALITY_FAST)
+            t_rt1 = ftq.encode(w_row, rate_q3=9, row_tile=True, hadamard=False, quality=ftq.FTQ_QUALITY_FAST)
+            self.assertEqual(t_rt0.payload.nbytes % 4, 2)
+            self.assertEqual(t_rt1.payload.nbytes % 4, 2)
+            p_rt = Path(td) / "row_tile_odd_pair.safetensors"
+            sw_rt = ftq.SafetensorsWriter()
+            sw_rt.add_tensor("rt0", t_rt0)
+            sw_rt.add_tensor("rt1", t_rt1)
+            sw_rt.add_raw_tensor("aux.f32", np.array([1.0, 2.0], dtype=np.float32))
+            sw_rt.add_raw_tensor("aux.f64", np.array([3.0], dtype=np.float64))
+            sw_rt.write(p_rt)
+
+            raw_rt = p_rt.read_bytes()
+            hdr_len = struct.unpack("<Q", raw_rt[:8])[0]
+            hdr_rt = json.loads(raw_rt[8 : 8 + hdr_len].decode("utf-8"))
+            self.assertEqual(hdr_rt["aux.f64"]["data_offsets"][0] % 8, 0)
+            self.assertEqual(hdr_rt["aux.f32"]["data_offsets"][0] % 4, 0)
+            self.assertEqual(hdr_rt["rt0.ftq.payload"]["data_offsets"][0] % 4, 0)
+            self.assertEqual(hdr_rt["rt1.ftq.payload"]["data_offsets"][0] % 4, 0)
+            self.assertEqual(hdr_rt["rt0.ftq.scales"]["data_offsets"][0] % 2, 0)
+            self.assertEqual(hdr_rt["rt1.ftq.scales"]["data_offsets"][0] % 2, 0)
+
+            with ftq.open_reader(p_rt) as r_rt:
+                for key, orig in (("rt0", t_rt0), ("rt1", t_rt1)):
+                    got = r_rt.get_tensor(key, zero_copy=True)
+                    self.assertTrue(np.shares_memory(got.payload, r_rt._view))
+                    self.assertTrue(np.shares_memory(got.scales, r_rt._view))
+                    np.testing.assert_array_equal(got.decode(), orig.decode())
+                    del got
+            gc.collect()
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
 #include "ftq/ftq.hpp"
 #include "../../src/core/ftq_internal.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -406,15 +407,19 @@ static int test_nvfp4_modes_and_wire_validation(ftq_ctx *ctx) {
 }
 
 static int test_layer6_decode_i8(ftq_ctx *ctx) {
-    /* MXFP4 exact-I8 for e_max in {0, 1, 252, 253, 254} */
+    /* MXFP4 exact-I8 for e_max in {0, 1, 252, 253, 254} with finite Layer-2 payloads */
     const uint8_t emaxs[] = { 0u, 1u, 252u, 253u, 254u };
     for (uint8_t emax : emaxs) {
         ftq_format fmt{};
         ftq_format_init_mxfp4(&fmt, 1u, 64u);
-        /* Block 0: code=0x7 (+6.0) & 0xF (-6.0), scale=emax. Block 1: code=0x6 (+4.0) & 0xE (-4.0), scale=emax (or emax-1 if >0). */
+        /* Choose payloads whose Layer-2 F32 values remain finite at e_max. */
+        const uint8_t b0_byte = (emax <= 252u) ? 0xF7u : ((emax == 253u) ? 0xB3u : 0xA2u);
+        const int8_t exp_b0 = (emax <= 252u) ? 96 : ((emax == 253u) ? 24 : 16);
+        const uint8_t b1_byte = (emax <= 252u) ? 0xE6u : 0xA2u;
+        const int8_t base_b1 = (emax <= 252u) ? 64 : 16;
         std::vector<uint8_t> pl(32u, 0u);
-        for (size_t i = 0; i < 16u; ++i) pl[i] = 0xF7u; /* even=+6, odd=-6 */
-        for (size_t i = 16u; i < 32u; ++i) pl[i] = 0xE6u; /* even=+4, odd=-4 */
+        for (size_t i = 0; i < 16u; ++i) pl[i] = b0_byte;
+        for (size_t i = 16u; i < 32u; ++i) pl[i] = b1_byte;
         uint8_t s1 = (emax > 0u) ? (uint8_t)(emax - 1u) : 0u;
         std::vector<uint8_t> sc = { emax, s1 };
         OwnedBlob blob = make_pt_blob(fmt, pl, sc);
@@ -444,8 +449,8 @@ static int test_layer6_decode_i8(ftq_ctx *ctx) {
         CHECK(ftq_decode(ctx, nullptr, w, &dop) == FTQ_OK, "MXFP4 exact-I8 STORED decode");
         const uint32_t exp_sc_bits = (emax == 0u) ? 0x00040000u : f32_bits((float)std::ldexp(1.0, (int)emax - 131));
         CHECK(f32_bits(row_sc) == exp_sc_bits, "MXFP4 exact-I8 scale bits");
-        CHECK(q[0] == 96 && q[1] == -96, "MXFP4 exact-I8 block 0 values");
-        const int8_t exp_b1 = (emax > 0u) ? 32 : 64;
+        CHECK(q[0] == exp_b0 && q[1] == -exp_b0, "MXFP4 exact-I8 block 0 values");
+        const int8_t exp_b1 = (emax > 0u) ? (int8_t)(base_b1 >> 1) : base_b1;
         CHECK(q[32] == exp_b1 && q[33] == -exp_b1, "MXFP4 exact-I8 block 1 values");
 
         ftq_op_check_arg carg{};
@@ -455,6 +460,35 @@ static int test_layer6_decode_i8(ftq_ctx *ctx) {
         ftq_op_requirements req{};
         ftq_op_requirements_init(&req);
         CHECK(ftq_op_check(ctx, &carg, &req) == FTQ_OK && req.supported == 1u, "op_check exact-I8 supported");
+        ftq_weight_destroy(w);
+    }
+
+    /* Exact-grid MXFP4 with Layer-2 +-Inf (e_max=254, 0xF7 = +-6 * 2^127 = +-Inf) must reject */
+    {
+        ftq_format fmt{};
+        ftq_format_init_mxfp4(&fmt, 1u, 64u);
+        std::vector<uint8_t> pl(32u, 0xF7u);
+        std::vector<uint8_t> sc = { 254u, 254u };
+        OwnedBlob blob = make_pt_blob(fmt, pl, sc);
+        ftq_weight *w = nullptr;
+        CHECK(ftq_weight_bind_blob(ctx, ftq_buf_ptr(blob.bytes.data(), blob.bytes.size()), nullptr, 1u, FTQ_BIND_DEFAULT, &w) == FTQ_OK, "bind MXFP4 exact-grid Inf");
+        std::vector<int8_t> q(64u);
+        float row_sc = 0.0f;
+        ftq_decode_op dop{};
+        ftq_decode_op_init(&dop);
+        dop.dst_dtype = FTQ_DTYPE_I8;
+        dop.domain = FTQ_DOMAIN_STORED;
+        dop.dst = ftq_buf_ptr(q.data(), q.size());
+        dop.dst_scales = ftq_buf_ptr(&row_sc, sizeof(float));
+        CHECK(ftq_decode(ctx, nullptr, w, &dop) == FTQ_ERROR_UNSUPPORTED, "exact-grid Layer-2 Inf MXFP4 decode(I8) must reject");
+        ftq_op_check_arg carg{};
+        ftq_op_check_arg_init(&carg, FTQ_OP_DECODE);
+        carg.weight = w;
+        carg.op_desc = &dop;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        CHECK(ftq_op_check(ctx, &carg, &req) == FTQ_OK && req.supported == 0u && req.reject_reason == FTQ_ERROR_UNSUPPORTED,
+              "op_check must reject exact-grid Layer-2 Inf decode(I8)");
         ftq_weight_destroy(w);
     }
 
@@ -1020,7 +1054,7 @@ static int test_moe_and_precision_matrix(ftq_ctx *ctx) {
         CHECK(std::fabs(y[16] - 2.5f * y[0]) <= 1e-5f * std::fabs(y[16]), "grouped MoE distinct global_scale");
     }
 
-    /* Dynamic MoE with FTQ_MOE_TABLE_OPT_PT_W8A8 flag accepted on CPU */
+    /* CPU rejects FTQ_MOE_TABLE_OPT_PT_W8A8 on dynamic and static MoE tables (Codex M6) */
     {
         ftq_moe_part_desc dpd{};
         ftq_moe_part_desc_init(&dpd);
@@ -1033,11 +1067,286 @@ static int test_moe_and_precision_matrix(ftq_ctx *ctx) {
         dtd.flags = FTQ_MOE_TABLE_OPT_PT_W8A8;
         dtd.parts = &dpd;
         dtd.chunks = &ch;
-        CHECK(ftq_moe_table_create(ctx, &dtd, &tbl) == FTQ_OK, "dynamic MoE OPT_PT_W8A8");
-        ftq_moe_table_destroy(tbl);
+        CHECK(ftq_moe_table_create(ctx, &dtd, &tbl) == FTQ_ERROR_UNSUPPORTED, "CPU dynamic MoE must reject OPT_PT_W8A8");
+
+        ftq_moe_table_desc std_opt = td;
+        std_opt.flags = FTQ_MOE_TABLE_OPT_PT_W8A8;
+        CHECK(ftq_moe_table_create(ctx, &std_opt, &tbl) == FTQ_ERROR_UNSUPPORTED, "CPU static MoE must reject OPT_PT_W8A8");
 
         dtd.flags = (1u << 7);
         CHECK(ftq_moe_table_create(ctx, &dtd, &tbl) == FTQ_ERROR_UNSUPPORTED, "dynamic MoE unknown flag");
+    }
+    return 0;
+}
+
+static int test_round2_regressions(ftq_ctx *ctx) {
+    /* 1. Codex B3: 32-bit block-end arithmetic boundary check (no giant allocation). */
+    {
+        auto block_end_u32 = [](uint32_t c0, uint32_t blk, uint32_t cols) -> uint32_t {
+            if (c0 >= cols) return cols;
+            const uint32_t rem = cols - c0;
+            return c0 + ((rem < blk) ? rem : blk);
+        };
+        const uint32_t cols_even = 0xFFFFFFFEu;
+        const uint32_t c0_mx = 0xFFFFFFE0u;
+        CHECK(block_end_u32(c0_mx, 32u, cols_even) == cols_even, "B3 MXFP4 tail end no wrap");
+        CHECK(block_end_u32(c0_mx, 32u, cols_even) - c0_mx == 30u, "B3 MXFP4 tail rem=30");
+        const uint32_t cols_odd = 0xFFFFFFFFu;
+        CHECK(block_end_u32(0xFFFFFFFCu, 128u, cols_odd) == cols_odd, "B3 FP8 tail end no wrap");
+        CHECK(block_end_u32(0xFFFFFFFCu, 128u, cols_odd) - 0xFFFFFFFCu == 3u, "B3 FP8 tail rem=3");
+    }
+
+    /* 2. Codex H4 + Carbon H1: CPU FTQ_PREC_F32 must not overflow on unscaled intermediate dots. */
+    {
+        /* Counterexample A: MXFP4 1x32, nibble=0x2 (+1.0), E8M0=126 (0.5), x[0]=2^127 -> exact 2^126 */
+        ftq_format fmx{};
+        ftq_format_init_mxfp4(&fmx, 1u, 32u);
+        std::vector<uint8_t> pl(16u, 0x00u);
+        pl[0] = 0x02u; /* col 0 = +1.0, rest 0 */
+        std::vector<uint8_t> sc = { 126u }; /* 0.5 */
+        OwnedBlob bmx = make_pt_blob(fmx, pl, sc);
+        ftq_weight *wmx = nullptr;
+        CHECK(ftq_weight_bind_blob(ctx, ftq_buf_ptr(bmx.bytes.data(), bmx.bytes.size()), nullptr, 1u, FTQ_BIND_DEFAULT, &wmx) == FTQ_OK, "H4 bind MXFP4 A");
+        std::vector<float> x(32u, 0.0f);
+        x[0] = (float)std::ldexp(1.0, 127);
+        float y = 0.0f;
+        ftq_linear_op lop{};
+        ftq_linear_op_init(&lop);
+        lop.batch = 1u;
+        lop.x = ftq_buf_ptr(x.data(), x.size() * 4u);
+        lop.y = ftq_buf_ptr(&y, 4u);
+        CHECK(ftq_linear(ctx, nullptr, wmx, &lop) == FTQ_OK, "H4 linear MXFP4 A");
+        CHECK(std::isfinite(y) && f32_bits(y) == f32_bits((float)std::ldexp(1.0, 126)), "H4 MXFP4 exact 2^126");
+        ftq_weight_destroy(wmx);
+
+        /* Counterexample B: MXFP4 1x32, all nibbles=0x7 (+6.0), E8M0=47 (2^-80), x=1e37 -> finite */
+        std::vector<uint8_t> pl2(16u, 0x77u);
+        std::vector<uint8_t> sc2 = { 47u };
+        OwnedBlob bmx2 = make_pt_blob(fmx, pl2, sc2);
+        CHECK(ftq_weight_bind_blob(ctx, ftq_buf_ptr(bmx2.bytes.data(), bmx2.bytes.size()), nullptr, 1u, FTQ_BIND_DEFAULT, &wmx) == FTQ_OK, "H4 bind MXFP4 B");
+        std::fill(x.begin(), x.end(), 1e37f);
+        CHECK(ftq_linear(ctx, nullptr, wmx, &lop) == FTQ_OK, "H4 linear MXFP4 B");
+        const float ref_b = (float)(32.0 * (double)(6.0f * (float)std::ldexp(1.0, -80)) * (double)1e37f);
+        CHECK(std::isfinite(y) && std::fabs(y - ref_b) <= 1e-6f * std::fabs(ref_b), "H4 MXFP4 finite match");
+        ftq_weight_destroy(wmx);
+
+        /* Counterexample C: NVFP4_MUL 1x16, all +6.0, E4M3=1.0 (0x38), g=2^-80, x=1e37 -> finite */
+        ftq_format fnv{};
+        ftq_format_init_nvfp4_mul(&fnv, 1u, 16u, (float)std::ldexp(1.0, -80));
+        OwnedBlob bnv = make_pt_blob(fnv, std::vector<uint8_t>(8u, 0x77u), std::vector<uint8_t>{ 0x38u });
+        ftq_weight *wnv = nullptr;
+        CHECK(ftq_weight_bind_blob(ctx, ftq_buf_ptr(bnv.bytes.data(), bnv.bytes.size()), nullptr, 1u, FTQ_BIND_DEFAULT, &wnv) == FTQ_OK, "H4 bind NVFP4");
+        std::vector<float> x16(16u, 1e37f);
+        lop.x = ftq_buf_ptr(x16.data(), x16.size() * 4u);
+        CHECK(ftq_linear(ctx, nullptr, wnv, &lop) == FTQ_OK, "H4 linear NVFP4");
+        const float ref_c = (float)(16.0 * (double)((6.0f * 1.0f) * (float)std::ldexp(1.0, -80)) * (double)1e37f);
+        CHECK(std::isfinite(y) && std::fabs(y - ref_c) <= 1e-6f * std::fabs(ref_c), "H4 NVFP4 finite match");
+        ftq_weight_destroy(wnv);
+    }
+
+    /* 3. Codex H10: explicit static trellis class rejects mismatched slot s==1 */
+    {
+        OwnedBlob tr0 = make_trellis_blob(16u, 32u, FTQ_BPW_3_000);
+        OwnedBlob tr1 = make_trellis_blob(16u, 32u, FTQ_BPW_4_000);
+        std::vector<uint8_t> arena;
+        arena.insert(arena.end(), tr0.bytes.begin(), tr0.bytes.end());
+        arena.insert(arena.end(), tr1.bytes.begin(), tr1.bytes.end());
+        ftq_moe_part_desc pd{};
+        ftq_moe_part_desc_init(&pd);
+        pd.base = ftq_buf_ptr(arena.data(), arena.size());
+        CHECK(ftq_moe_class_desc_from_header(tr0.bytes.data(), &pd.cls) == FTQ_OK, "H10 cls from header");
+        ftq_moe_table_desc td{};
+        ftq_moe_table_desc_init(&td);
+        td.mode = FTQ_MOE_TABLE_STATIC;
+        td.n_slots = 2u; td.n_parts = 1u; td.parts = &pd;
+        ftq_moe_table *tbl = nullptr;
+        CHECK(ftq_moe_table_create(ctx, &td, &tbl) == FTQ_ERROR_INVALID_ARG, "H10 explicit trellis slot 1 mismatch rejected");
+    }
+
+    /* 4. Codex M2: range-aware decode(I8) op_check vs exec (row 0 finite, row 1 +Inf) */
+    {
+        ftq_format f8{};
+        ftq_format_init_mxfp8(&f8, 2u, 32u);
+        std::vector<uint8_t> pl(64u, 0x38u);
+        for (uint32_t c = 0u; c < 32u; ++c) pl[32u + c] = 0x7Eu; /* 448.0 */
+        std::vector<uint8_t> sc = { 127u, 254u }; /* row 0 finite, row 1 +Inf */
+        OwnedBlob b8 = make_pt_blob(f8, pl, sc);
+        ftq_weight *w8 = nullptr;
+        CHECK(ftq_weight_bind_blob(ctx, ftq_buf_ptr(b8.bytes.data(), b8.bytes.size()), nullptr, 1u, FTQ_BIND_DEFAULT, &w8) == FTQ_OK, "M2 bind FP8");
+        std::vector<int8_t> q(64u);
+        float scs[2] = {};
+        ftq_decode_op dop{};
+        ftq_decode_op_init(&dop);
+        dop.dst_dtype = FTQ_DTYPE_I8;
+        dop.domain = FTQ_DOMAIN_STORED;
+        dop.dst = ftq_buf_ptr(q.data(), q.size());
+        dop.dst_scales = ftq_buf_ptr(scs, sizeof(scs));
+
+        auto check_and_exec = [&](uint32_t r0, uint32_t r1, ftq_status exp_st) -> int {
+            dop.tile_row_begin = r0;
+            dop.tile_row_end = r1;
+            ftq_op_check_arg carg{};
+            ftq_op_check_arg_init(&carg, FTQ_OP_DECODE);
+            carg.weight = w8;
+            carg.op_desc = &dop;
+            ftq_op_requirements req{};
+            ftq_op_requirements_init(&req);
+            CHECK(ftq_op_check(ctx, &carg, &req) == FTQ_OK, "M2 op_check call");
+            CHECK(req.supported == (exp_st == FTQ_OK ? 1u : 0u), "M2 op_check supported");
+            CHECK(req.reject_reason == exp_st, "M2 op_check reject_reason");
+            CHECK(ftq_decode(ctx, nullptr, w8, &dop) == exp_st, "M2 exec status");
+            return 0;
+        };
+        if (check_and_exec(0u, 1u, FTQ_OK) != 0) return 1;
+        if (check_and_exec(0u, 2u, FTQ_ERROR_UNSUPPORTED) != 0) return 1;
+        if (check_and_exec(1u, 2u, FTQ_ERROR_UNSUPPORTED) != 0) return 1;
+        if (check_and_exec(2u, 3u, FTQ_ERROR_INVALID_ARG) != 0) return 1;
+        ftq_weight_destroy(w8);
+    }
+
+    /* 5. Codex M3: misaligned offset=1 rejected in PT decode/get_rows */
+    {
+        ftq_format f4{};
+        ftq_format_init_mxfp4(&f4, 2u, 32u);
+        OwnedBlob b4 = make_pt_blob(f4, std::vector<uint8_t>(32u, 0x22u), std::vector<uint8_t>(2u, 127u));
+        ftq_weight *w4 = nullptr;
+        CHECK(ftq_weight_bind_blob(ctx, ftq_buf_ptr(b4.bytes.data(), b4.bytes.size()), nullptr, 1u, FTQ_BIND_DEFAULT, &w4) == FTQ_OK, "M3 bind");
+        alignas(64) std::vector<uint8_t> raw(1024u, 0u);
+        ftq_decode_op dop{};
+        ftq_decode_op_init(&dop);
+        dop.dst_dtype = FTQ_DTYPE_F32;
+        dop.dst = ftq_buf_slice((uint64_t)(uintptr_t)raw.data(), 1u, 2u * 32u * 4u);
+        CHECK(ftq_decode(ctx, nullptr, w4, &dop) == FTQ_ERROR_BAD_ALIGNMENT, "M3 decode dst unaligned");
+        dop.dst_dtype = FTQ_DTYPE_I8;
+        dop.domain = FTQ_DOMAIN_STORED;
+        dop.dst = ftq_buf_slice((uint64_t)(uintptr_t)raw.data(), 0u, 2u * 32u);
+        dop.dst_scales = ftq_buf_slice((uint64_t)(uintptr_t)raw.data(), 257u, 8u);
+        CHECK(ftq_decode(ctx, nullptr, w4, &dop) == FTQ_ERROR_BAD_ALIGNMENT, "M3 decode dst_scales unaligned");
+        ftq_get_rows_op go{};
+        ftq_get_rows_op_init(&go);
+        go.n_rows = 1u;
+        go.dst_dtype = FTQ_DTYPE_F32;
+        go.row_ids = ftq_buf_slice((uint64_t)(uintptr_t)raw.data(), 1u, 4u);
+        go.dst = ftq_buf_slice((uint64_t)(uintptr_t)raw.data(), 64u, 32u * 4u);
+        CHECK(ftq_get_rows(ctx, nullptr, w4, &go) == FTQ_ERROR_BAD_ALIGNMENT, "M3 get_rows row_ids unaligned");
+        go.row_ids = ftq_buf_slice((uint64_t)(uintptr_t)raw.data(), 0u, 4u);
+        go.dst = ftq_buf_slice((uint64_t)(uintptr_t)raw.data(), 65u, 32u * 4u);
+        CHECK(ftq_get_rows(ctx, nullptr, w4, &go) == FTQ_ERROR_BAD_ALIGNMENT, "M3 get_rows dst unaligned");
+        ftq_weight_destroy(w4);
+    }
+
+    /* 6. Codex M4: no-scan grouped NVFP4 maps invalid scale 0xB8 to +0.0f (not -1.0f) */
+    {
+        ftq_format fnv{};
+        ftq_format_init_nvfp4_mul(&fnv, 1u, 16u, 1.0f);
+        OwnedBlob bad_sc = make_pt_blob_raw_crc(fnv, std::vector<uint8_t>(8u, 0x22u), std::vector<uint8_t>{ 0xB8u });
+        uint64_t ptrs[1] = { (uint64_t)(uintptr_t)bad_sc.bytes.data() };
+        uint32_t starts[2] = { 0u, 1u };
+        uint32_t etok[1] = { 0u }, edst[1] = { 0u };
+        std::vector<float> x(16u, 1.0f);
+        float y = -123.0f;
+        ftq_moe_grouped_op gop{};
+        ftq_moe_grouped_op_init(&gop);
+        gop.max_groups = 1u; gop.max_entries = 1u; gop.host_n_groups = 1u;
+        gop.x_rows = 1u; gop.y_rows = 1u;
+        gop.route_mem_domain = FTQ_ROUTE_DOMAIN_HOST_CSR;
+        ftq_moe_class_desc_init_passthrough(&gop.weight_class, 1u, 16u, FTQ_PT_E2M1_NVFP4_MUL, FTQ_SCALE_FP8_E4M3, 1u, 16u);
+        gop.group_ptrs = ftq_buf_ptr(ptrs, sizeof(ptrs));
+        gop.group_starts = ftq_buf_ptr(starts, sizeof(starts));
+        gop.entry_tok = ftq_buf_ptr(etok, sizeof(etok));
+        gop.entry_dst = ftq_buf_ptr(edst, sizeof(edst));
+        gop.x = ftq_buf_ptr(x.data(), x.size() * 4u);
+        gop.y = ftq_buf_ptr(&y, 4u);
+        CHECK(ftq_moe_grouped(ctx, nullptr, &gop) == FTQ_OK, "M4 grouped no-scan runs");
+        CHECK(f32_bits(y) == 0u, "M4 invalid NVFP4 scale 0xB8 mapped to 0.0f");
+    }
+
+    /* 7. Codex M7 + Carbon M4: weight_class validation, PT wildcard lock, gate_ptrs validation, dynamic PACKED_GLU cap */
+    {
+        ftq_format fmul{}, fdiv{};
+        ftq_format_init_nvfp4_mul(&fmul, 16u, 32u, 1.0f);
+        ftq_format_init_nvfp4_div(&fdiv, 16u, 32u, 1.0f);
+        OwnedBlob bm = make_pt_blob(fmul, std::vector<uint8_t>(256u, 0x22u), std::vector<uint8_t>(32u, 0x38u));
+        OwnedBlob bd = make_pt_blob(fdiv, std::vector<uint8_t>(256u, 0x22u), std::vector<uint8_t>(32u, 0x38u));
+        uint64_t ptrs[2] = { (uint64_t)(uintptr_t)bm.bytes.data(), (uint64_t)(uintptr_t)bd.bytes.data() };
+        uint32_t starts[3] = { 0u, 1u, 2u }, etok[2] = { 0u, 0u }, edst[2] = { 0u, 1u };
+        std::vector<float> x(32u, 1.0f), y(32u, 0.0f);
+        ftq_moe_grouped_op gop{};
+        ftq_moe_grouped_op_init(&gop);
+        gop.max_groups = 2u; gop.max_entries = 2u; gop.host_n_groups = 2u;
+        gop.x_rows = 1u; gop.y_rows = 2u;
+        gop.route_mem_domain = FTQ_ROUTE_DOMAIN_HOST_CSR;
+        gop.group_ptrs = ftq_buf_ptr(ptrs, sizeof(ptrs));
+        gop.group_starts = ftq_buf_ptr(starts, sizeof(starts));
+        gop.entry_tok = ftq_buf_ptr(etok, sizeof(etok));
+        gop.entry_dst = ftq_buf_ptr(edst, sizeof(edst));
+        gop.x = ftq_buf_ptr(x.data(), x.size() * 4u);
+        gop.y = ftq_buf_ptr(y.data(), y.size() * 4u);
+
+        /* Bad struct_size, reserved, partial wildcard */
+        gop.weight_class.struct_size = 8u;
+        CHECK(ftq_moe_grouped(ctx, nullptr, &gop) == FTQ_ERROR_ABI_MISMATCH, "M7 bad weight_class.struct_size");
+        ftq_moe_class_desc_init(&gop.weight_class);
+        gop.weight_class.reserved[0] = 1u;
+        CHECK(ftq_moe_grouped(ctx, nullptr, &gop) == FTQ_ERROR_UNSUPPORTED, "M7 non-zero weight_class.reserved");
+        ftq_moe_class_desc_init(&gop.weight_class);
+        gop.weight_class.rows = 16u; gop.weight_class.cols = 0u;
+        CHECK(ftq_moe_grouped(ctx, nullptr, &gop) == FTQ_ERROR_BAD_SHAPE, "M7 partial wildcard rejected");
+
+        /* Wildcard locks PT class on first active group */
+        ftq_moe_class_desc_init(&gop.weight_class);
+        gop.weight_class.rows = 0u; gop.weight_class.cols = 0u; gop.weight_class.flags = 0u;
+        CHECK(ftq_moe_grouped(ctx, nullptr, &gop) == FTQ_ERROR_CLASS_MISMATCH, "M4 grouped wildcard PT subtype mismatch");
+
+        /* Explicit PT weight_class rejects mismatched gate_ptrs[g] */
+        uint64_t up_ptrs[1] = { (uint64_t)(uintptr_t)bm.bytes.data() };
+        uint64_t gt_ptrs[1] = { (uint64_t)(uintptr_t)bd.bytes.data() };
+        uint32_t starts1[2] = { 0u, 1u };
+        gop.max_groups = 1u; gop.max_entries = 1u; gop.host_n_groups = 1u;
+        ftq_moe_class_desc_init_passthrough(&gop.weight_class, 16u, 32u, FTQ_PT_E2M1_NVFP4_MUL, FTQ_SCALE_FP8_E4M3, 1u, 16u);
+        gop.group_ptrs = ftq_buf_ptr(up_ptrs, sizeof(up_ptrs));
+        gop.gate_group_ptrs = ftq_buf_ptr(gt_ptrs, sizeof(gt_ptrs));
+        gop.group_starts = ftq_buf_ptr(starts1, sizeof(starts1));
+        CHECK(ftq_moe_grouped(ctx, nullptr, &gop) == FTQ_ERROR_CLASS_MISMATCH, "M4 grouped gate_ptrs PT mismatch");
+
+        /* Dynamic CPU PT MoE PACKED_GLU_PREFILL cap tracking */
+        ftq_moe_part_desc dpd{};
+        ftq_moe_part_desc_init(&dpd);
+        ftq_moe_class_desc_init_passthrough(&dpd.cls, 15u, 32u, FTQ_PT_E2M1_NVFP4_MUL, FTQ_SCALE_FP8_E4M3, 1u, 16u);
+        ftq_buf ch_dummy = ftq_buf_ptr(bm.bytes.data(), bm.bytes.size());
+        ftq_moe_table_desc dtd{};
+        ftq_moe_table_desc_init(&dtd);
+        dtd.mode = FTQ_MOE_TABLE_DYNAMIC; dtd.n_slots = 2u; dtd.n_parts = 1u; dtd.n_chunks = 1u;
+        dtd.parts = &dpd; dtd.chunks = &ch_dummy;
+        ftq_moe_table *dtbl = nullptr;
+        CHECK(ftq_moe_table_create(ctx, &dtd, &dtbl) == FTQ_OK, "M4 dynamic odd rows create");
+        ftq_moe_table_info ti{};
+        ftq_moe_table_info_init(&ti);
+        CHECK(ftq_moe_table_get_info(dtbl, 0u, &ti) == FTQ_OK, "M4 odd rows info");
+        CHECK((ti.caps & FTQ_MOE_CAP_PACKED_GLU_PREFILL) == 0u, "M4 odd rows clears PACKED_GLU_PREFILL");
+        ftq_moe_table_destroy(dtbl);
+
+        ftq_format f_unsafe{};
+        ftq_format_init_nvfp4_div(&f_unsafe, 16u, 32u, bits_f32(0x00100000u)); /* g=2^-129 -> pt_fp16_safe=false */
+        OwnedBlob b_unsafe = make_pt_blob(f_unsafe, std::vector<uint8_t>(256u, 0x22u), std::vector<uint8_t>(32u, 0x7Eu));
+        ftq_buf ch_u[2] = { ftq_buf_ptr(bd.bytes.data(), bd.bytes.size()), ftq_buf_ptr(b_unsafe.bytes.data(), b_unsafe.bytes.size()) };
+        ftq_moe_class_desc_init_passthrough(&dpd.cls, 16u, 32u, FTQ_PT_E2M1_NVFP4_DIV, FTQ_SCALE_FP8_E4M3, 1u, 16u);
+        dtd.n_chunks = 2u; dtd.chunks = ch_u;
+        CHECK(ftq_moe_table_create(ctx, &dtd, &dtbl) == FTQ_OK, "M4 dynamic even rows create");
+        CHECK(ftq_moe_table_get_info(dtbl, 0u, &ti) == FTQ_OK && (ti.caps & FTQ_MOE_CAP_PACKED_GLU_PREFILL) != 0u,
+              "M4 even empty dynamic starts PACKED_GLU_PREFILL=1");
+        ftq_slot_part_span sps{};
+        ftq_slot_part_span_init(&sps);
+        sps.chunk_index = 1u; sps.byte_offset = 0u; sps.max_blob_bytes = b_unsafe.bytes.size();
+        ftq_slot_update_report rep{};
+        ftq_slot_update_report_init(&rep);
+        CHECK(ftq_moe_table_update_slot(dtbl, 0u, 1u, &sps, 1u, &rep) == FTQ_OK, "M4 insert unsafe slot");
+        CHECK(ftq_moe_table_get_info(dtbl, 0u, &ti) == FTQ_OK && (ti.caps & FTQ_MOE_CAP_PACKED_GLU_PREFILL) == 0u,
+              "M4 unsafe slot clears PACKED_GLU_PREFILL");
+        CHECK(ftq_moe_table_evict_slot(dtbl, 0u, 2u, &rep) == FTQ_OK, "M4 evict unsafe slot");
+        CHECK(ftq_moe_table_get_info(dtbl, 0u, &ti) == FTQ_OK && (ti.caps & FTQ_MOE_CAP_PACKED_GLU_PREFILL) != 0u,
+              "M4 evicting unsafe slot restores PACKED_GLU_PREFILL");
+        ftq_moe_table_destroy(dtbl);
     }
     return 0;
 }
@@ -1061,6 +1370,7 @@ int ftq_test_cpu_passthrough(void) {
     rc |= test_untrusted_blob_tiering(ctx);
     rc |= test_tails_and_linear_ops(ctx);
     rc |= test_moe_and_precision_matrix(ctx);
+    rc |= test_round2_regressions(ctx);
 
     ftq_ctx_destroy(ctx);
     if (rc == 0) std::printf("[PASS] test_ftq_cpu_passthrough\n");

@@ -637,6 +637,19 @@ static PtDenseCfg make_pt_dense_cfg(const ftq_metal_tensor *w, uint32_t batch, u
     return cfg;
 }
 
+static inline bool pt_dst_overlaps_weight(const ftq_metal_tensor *w, Buffer bd, size_t off, size_t span) {
+    if (!w || !bd) return false;
+    if (bd == w->payload &&
+        ftq_internal::byte_ranges_overlap(off, span, w->payload_offset_bytes, w->packed_payload_bytes)) {
+        return true;
+    }
+    if (bd == w->pt.raw_scales &&
+        ftq_internal::byte_ranges_overlap(off, span, w->pt.scales_offset_bytes, w->pt.scales_bytes)) {
+        return true;
+    }
+    return false;
+}
+
 static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd,
                                         const ftq_decode_op *op) {
     if (op->domain != FTQ_DOMAIN_LOGICAL && op->domain != FTQ_DOMAIN_STORED) return FTQ_ERROR_INVALID_ARG;
@@ -651,7 +664,7 @@ static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor
 
     @autoreleasepool {
         if (op->dst_dtype == FTQ_DTYPE_I8) {
-            if (op->domain != FTQ_DOMAIN_STORED || !w->pt.pt_decode_i8_safe) return FTQ_ERROR_UNSUPPORTED;
+            if (op->domain != FTQ_DOMAIN_STORED || !metal_pt_is_decode_i8_safe(w)) return FTQ_ERROR_UNSUPPORTED;
             const ptrdiff_t eff_stride = (op->dst_row_stride_bytes == 0u)
                 ? ptrdiff_t(size_t(out_cols) * sizeof(int8_t))
                 : ptrdiff_t(op->dst_row_stride_bytes);
@@ -670,6 +683,10 @@ static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor
             Buffer bq = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->dst.handle;
             Buffer bs = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->dst_scales.handle;
             if (bq == bs && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, op->dst_scales.offset, sc_span)) {
+                return FTQ_ERROR_INVALID_ARG;
+            }
+            if (pt_dst_overlaps_weight(w, bq, size_t(op->dst.offset), dst_span) ||
+                pt_dst_overlaps_weight(w, bs, size_t(op->dst_scales.offset), sc_span)) {
                 return FTQ_ERROR_INVALID_ARG;
             }
             bool enc_owned = true, enc_conc = false;
@@ -703,8 +720,7 @@ static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor
         st = check_mtl_ftq_buf(op->dst, c->device, dst_span, elem_sz);
         if (st != FTQ_OK) return st;
         Buffer bd = (__bridge id<MTLBuffer>)(void *)(uintptr_t)op->dst.handle;
-        if ((bd == w->payload && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, w->payload_offset_bytes, w->packed_payload_bytes)) ||
-            (bd == w->pt.raw_scales && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, w->pt.scales_offset_bytes, w->pt.scales_bytes))) {
+        if (pt_dst_overlaps_weight(w, bd, size_t(op->dst.offset), dst_span)) {
             return FTQ_ERROR_INVALID_ARG;
         }
         bool enc_owned = true, enc_conc = false;
@@ -716,7 +732,8 @@ static ftq_status encode_pt_decode_exec(ftq_metal_ctx *c, const ftq_metal_tensor
         [e setBuffer:w->pt.raw_scales offset:w->pt.scales_offset_bytes atIndex:1];
         [e setBuffer:bd offset:size_t(op->dst.offset) atIndex:2];
         [e setBytes:&cfg length:sizeof(cfg) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake((out_cols + 15u) / 16u, (out_rows + 15u) / 16u, 1u)
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(out_cols) + 15ull) / 16ull),
+                                            NSUInteger((uint64_t(out_rows) + 15ull) / 16ull), 1u)
           threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
         if (enc_owned) [e endEncoding];
         return FTQ_OK;
@@ -755,8 +772,7 @@ ftq_status metal_get_rows_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Comm
             if (bi == bd && ftq_internal::byte_ranges_overlap(op->row_ids.offset, ids_span, op->dst.offset, dst_span)) {
                 return FTQ_ERROR_INVALID_ARG;
             }
-            if ((bd == w->payload && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, w->payload_offset_bytes, w->packed_payload_bytes)) ||
-                (bd == w->pt.raw_scales && ftq_internal::byte_ranges_overlap(op->dst.offset, dst_span, w->pt.scales_offset_bytes, w->pt.scales_bytes))) {
+            if (pt_dst_overlaps_weight(w, bd, size_t(op->dst.offset), dst_span)) {
                 return FTQ_ERROR_INVALID_ARG;
             }
             bool enc_owned = true, enc_conc = false;
@@ -769,7 +785,8 @@ ftq_status metal_get_rows_exec(ftq_metal_ctx *c, const ftq_metal_tensor *w, Comm
             [e setBuffer:bi offset:size_t(op->row_ids.offset) atIndex:2];
             [e setBuffer:bd offset:size_t(op->dst.offset) atIndex:3];
             [e setBytes:&cfg length:sizeof(cfg) atIndex:4];
-            [e dispatchThreadgroups:MTLSizeMake((w->fmt.cols + 15u) / 16u, (op->n_rows + 15u) / 16u, 1u)
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(w->fmt.cols) + 15ull) / 16ull),
+                                                NSUInteger((uint64_t(op->n_rows) + 15ull) / 16ull), 1u)
               threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
             if (enc_owned) [e endEncoding];
             return FTQ_OK;

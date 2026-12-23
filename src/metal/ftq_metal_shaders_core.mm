@@ -288,23 +288,68 @@ inline float pt_load_scale_f32(device const uchar *scales, ulong idx, uint scale
     return as_type<float>(pt_load_scale_f32_bits(scales, idx, scale_kind));
 }
 
-// FTZ-safe IEEE F32 multiply/divide preserving subnormal inputs and exact RNE subnormal outputs.
+// FTZ-safe single-RNE IEEE F32 multiply/divide preserving subnormal inputs and exact subnormal outputs
+// without double rounding (extended 64-bit integer significand + guard/round/sticky).
 inline uint pt_f32_mul_ieee_bits(uint ab, uint bb) {
     uint au = ab & 0x7FFFFFFFu;
     uint bu = bb & 0x7FFFFFFFu;
     uint sgn = (ab ^ bb) & 0x80000000u;
     if (au >= 0x7F800000u || bu >= 0x7F800000u) return as_type<uint>(as_type<float>(ab) * as_type<float>(bb));
     if (au == 0u || bu == 0u) return sgn;
-    uint ea = au >> 23u, eb = bu >> 23u;
-    if (ea >= 32u && eb >= 32u && (ea + eb) >= 159u && (ea + eb) <= 350u) {
+    uint ea_raw = au >> 23u, eb_raw = bu >> 23u;
+    if (ea_raw >= 32u && eb_raw >= 32u && (ea_raw + eb_raw) >= 159u && (ea_raw + eb_raw) <= 350u) {
         return as_type<uint>(as_type<float>(ab) * as_type<float>(bb));
     }
-    int da = binary_exponent_f32(au);
-    int db = binary_exponent_f32(bu);
-    float ma = ldexp_pow2_f32(as_type<float>(au), -da);
-    float mb = ldexp_pow2_f32(as_type<float>(bu), -db);
-    float res = ldexp_pow2_f32(ma * mb, da + db);
-    return sgn | (as_type<uint>(res) & 0x7FFFFFFFu);
+    int ea, eb;
+    uint ma, mb;
+    if (ea_raw == 0u) {
+        int lz = int(clz(au)) - 8;
+        ma = au << uint(lz);
+        ea = -126 - lz;
+    } else {
+        ma = (au & 0x7FFFFFu) | 0x800000u;
+        ea = int(ea_raw) - 127;
+    }
+    if (eb_raw == 0u) {
+        int lz = int(clz(bu)) - 8;
+        mb = bu << uint(lz);
+        eb = -126 - lz;
+    } else {
+        mb = (bu & 0x7FFFFFu) | 0x800000u;
+        eb = int(eb_raw) - 127;
+    }
+    ulong prod = ulong(ma) * ulong(mb); // 47 or 48 bits
+    int exp_res = ea + eb;
+    if ((prod & (1ull << 47u)) != 0ull) {
+        ++exp_res;
+    } else {
+        prod <<= 1ull; // normalize MSB to bit 47
+    }
+    if (exp_res > 127) return sgn | 0x7F800000u;
+    if (exp_res >= -126) {
+        uint q = uint(prod >> 24u);
+        ulong rem = prod & ((1ull << 24u) - 1ull);
+        ulong half_bit = 1ull << 23u;
+        if (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) {
+            ++q;
+            if (q == 0x01000000u) {
+                q >>= 1u;
+                ++exp_res;
+                if (exp_res > 127) return sgn | 0x7F800000u;
+            }
+        }
+        return sgn | (uint(exp_res + 127) << 23u) | (q & 0x7FFFFFu);
+    }
+    int sh_i = 24 + (-126 - exp_res);
+    if (sh_i > 48) return sgn;
+    uint sh = uint(sh_i);
+    uint q = (sh == 48u) ? 0u : uint(prod >> sh);
+    ulong rem = (sh == 48u) ? prod : (prod & ((1ull << sh) - 1ull));
+    ulong half_bit = 1ull << (sh - 1u);
+    if (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) {
+        ++q;
+    }
+    return sgn | q;
 }
 
 inline uint pt_f32_div_ieee_bits(uint ab, uint bb) {
@@ -313,16 +358,62 @@ inline uint pt_f32_div_ieee_bits(uint ab, uint bb) {
     uint sgn = (ab ^ bb) & 0x80000000u;
     if (au >= 0x7F800000u || bu >= 0x7F800000u || bu == 0u) return as_type<uint>(as_type<float>(ab) / as_type<float>(bb));
     if (au == 0u) return sgn;
-    uint ea = au >> 23u, eb = bu >> 23u;
-    if (ea >= 32u && eb >= 32u && (int(ea) - int(eb)) >= -95 && (int(ea) - int(eb)) <= 95) {
+    uint ea_raw = au >> 23u, eb_raw = bu >> 23u;
+    if (ea_raw >= 32u && eb_raw >= 32u && (int(ea_raw) - int(eb_raw)) >= -95 && (int(ea_raw) - int(eb_raw)) <= 95) {
         return as_type<uint>(as_type<float>(ab) / as_type<float>(bb));
     }
-    int da = binary_exponent_f32(au);
-    int db = binary_exponent_f32(bu);
-    float ma = ldexp_pow2_f32(as_type<float>(au), -da);
-    float mb = ldexp_pow2_f32(as_type<float>(bu), -db);
-    float res = ldexp_pow2_f32(ma / mb, da - db);
-    return sgn | (as_type<uint>(res) & 0x7FFFFFFFu);
+    int ea, eb;
+    uint ma, mb;
+    if (ea_raw == 0u) {
+        int lz = int(clz(au)) - 8;
+        ma = au << uint(lz);
+        ea = -126 - lz;
+    } else {
+        ma = (au & 0x7FFFFFu) | 0x800000u;
+        ea = int(ea_raw) - 127;
+    }
+    if (eb_raw == 0u) {
+        int lz = int(clz(bu)) - 8;
+        mb = bu << uint(lz);
+        eb = -126 - lz;
+    } else {
+        mb = (bu & 0x7FFFFFu) | 0x800000u;
+        eb = int(eb_raw) - 127;
+    }
+    int exp_res = ea - eb;
+    if (ma < mb) {
+        ma <<= 1u;
+        --exp_res;
+    }
+    if (exp_res > 127) return sgn | 0x7F800000u;
+    if (exp_res >= -126) {
+        ulong num = ulong(ma) << 24u;
+        ulong q25 = num / ulong(mb);
+        ulong rem = num % ulong(mb);
+        uint q = uint(q25 >> 1u);
+        if ((q25 & 1ull) != 0ull && (rem != 0ull || (q & 1u) != 0u)) {
+            ++q;
+            if (q == 0x01000000u) {
+                q >>= 1u;
+                ++exp_res;
+                if (exp_res > 127) return sgn | 0x7F800000u;
+            }
+        }
+        return sgn | (uint(exp_res + 127) << 23u) | (q & 0x7FFFFFu);
+    }
+    int shift = exp_res + 150; // number of quotient+guard bits minus 1
+    if (shift < 0) return sgn;
+    if (shift == 0) {
+        return (ma > mb) ? (sgn | 1u) : sgn;
+    }
+    ulong num = ulong(ma) << uint(shift);
+    ulong q_ext = num / ulong(mb);
+    ulong rem = num % ulong(mb);
+    uint q = uint(q_ext >> 1u);
+    if ((q_ext & 1ull) != 0ull && (rem != 0ull || (q & 1u) != 0u)) {
+        ++q;
+    }
+    return sgn | q;
 }
 
 inline float pt_fold_nvfp4_scale_f32(uchar s_e4m3, float global_scale, bool is_div) {

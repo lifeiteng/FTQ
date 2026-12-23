@@ -147,7 +147,7 @@ To store multi-layer models natively for **vLLM, SGLang, TensorRT-LLM, MLX, Cand
 - `__metadata__["ftq.schema"] = "1"`
 - `__metadata__["ftq.manifest"]` = UTF-8 JSON string mapping each logical weight name `<name>` to:
   - `format_version` (`1`), `logical_shape: [rows, cols]`, `flags`, `rate_q3`, `scale_kind`, `lut_kind`, `lut_id`, `lut_version`, `fine_delta_bits` (exact IEEE-754 `uint32` bit pattern of `fine_delta`), `components` (map of section role to exact safetensors key), and optional `shard` (`{global_shape, offset, rotation_scope}`).
-- Physical safetensors components (packed contiguously with zero inter-tensor gaps per the official Safetensors specification; the JSON header is space-padded so the data section starts on a 16-byte file offset):
+- Physical safetensors components (packed contiguously with zero inter-tensor gaps and zero trailing file padding per the official Safetensors specification; by default `SafetensorsWriter` space-pads (`0x20`) the UTF-8 JSON header so the data section starts on a **16 KiB (`16,384`-byte)** page-aligned file offset, while conforming readers accept any valid `header_len`):
   - `<name>.ftq.payload` (`U8[payload_bytes]`)
   - `<name>.ftq.scales` (`F16[padded_rows]` or `F32[padded_rows]`)
   - `<name>.ftq.lut` (`I8[M, 2]` or `F16[M, 2]`, present iff `FTQ_FLAG_CUSTOM_LUT`)
@@ -167,3 +167,115 @@ Intended for sparse row-lookup tables (such as `token_embd` and large n-gram tab
 - **Coarse Stream (`bytes [0, nc)`)**: `64` tail-biting Viterbi steps packed MSB-first across an `8 * nc`-bit ring (`nc` bytes, `end_b(j) = ((j + 1) * nc) >> 3`). State extraction uses a circular 24-bit window across `(i0, (i0 + 1) % nc, (i0 + 2) % nc)`.
 - **Fine Stream (`bytes [nc, nc + 16 * fine_bits)`)**: `8` groups (`g ∈ [0, 7]`) of `16` columns encoded in the same plane-major sub-planes (`b1` `u16[8]` = 16 B, `b2` `u32[8]` = 32 B, `b4_lo`/`b4_hi` `u32[8]` = 32 B each) as standard `16 × 16` tiles.
 - **Row Gather APIs**: `ftq_get_rows_f32` / `ftq_get_rows_f16` (CPU), `ftq_metal_encode_get_rows_f32` (Metal), and `ftq_cuda_get_rows_f32_device` (CUDA) gather requested `row_ids` cleanly; matrix multiplication / `dequant_i8` / MoE paths reject `FTQ_FLAG_ROW_TILE` with `FTQ_ERROR_UNSUPPORTED`.
+
+---
+
+## 7. Native FP4 / FP8 Pass-Through Layout (`FTQ_FLAG_PASSTHROUGH`)
+
+Pass-through mode stores native row-major microscaling FP4 and FP8 payloads and block scales losslessly inside the existing `FTQ1` wire format (`FTQ_FORMAT_VERSION = 1`, `FTQ_ABI_VERSION = 1`, 32-byte `ftq_format`, 32-byte `ftq_moe_class_desc`), with zero offline re-quantization and zero on-disk padding.
+
+### 7.1 Wire Constants
+
+Defined in [include/ftq/ftq_format.h](../include/ftq/ftq_format.h):
+
+- **Flag & compile-time probe**: `FTQ_FLAG_PASSTHROUGH = (1u << 5)` (`32`), `FTQ_HAS_PASSTHROUGH = 1u`.
+  - **Mutual exclusion**: `FTQ_FLAG_PASSTHROUGH` is mutually exclusive with all trellis flags (bits `0..4`: `FTQ_FLAG_ROT_IN_128`, `FTQ_FLAG_ROT_OUT_128`, `FTQ_FLAG_VAR_RATE`, `FTQ_FLAG_CUSTOM_LUT`, `FTQ_FLAG_ROW_TILE`). `flags` must equal `FTQ_FLAG_PASSTHROUGH` exactly.
+- **Scale storage dtypes** (append-only; trellis tensors continue to allow only `FTQ_SCALE_FP16` / `FTQ_SCALE_FP32`):
+  - `FTQ_SCALE_E8M0 = 2u` — 1 byte/scale, unsigned 8-bit exponent-only scale (`2^(e - 127)`, `0x00 = 2^-127`, `0xFF = NaN`).
+  - `FTQ_SCALE_FP8_E4M3 = 3u` — 1 byte/scale, non-negative `float8_e4m3fn` block scale (`0x00..0x7E`).
+- **Pass-through payload kinds** (stored in `ftq_format.lut_kind`; disjoint from trellis LUT kinds `0..3`; `ftq_lut_byte_size()` returns `0` for all `FTQ_PT_*` values):
+  - `FTQ_PT_E2M1_MXFP4 = 0x10u` — Packed E2M1 (`2` weights/byte, low nibble = even column), `FTQ_SCALE_E8M0`, block `(1, 32)`.
+  - `FTQ_PT_E2M1_NVFP4_MUL = 0x11u` — Packed E2M1 (`2` weights/byte, low nibble = even column), `FTQ_SCALE_FP8_E4M3`, block `(1, 16)`, `fine_delta` = F32 multiplier `s`.
+  - `FTQ_PT_E2M1_NVFP4_DIV = 0x12u` — Packed E2M1 (`2` weights/byte, low nibble = even column), `FTQ_SCALE_FP8_E4M3`, block `(1, 16)`, `fine_delta` = F32 divisor `g`.
+  - `FTQ_PT_E4M3_FP8 = 0x20u` — Row-major `float8_e4m3fn` (`1` weight/byte), `scale_kind ∈ {FTQ_SCALE_E8M0, FTQ_SCALE_FP32, FTQ_SCALE_FP16}`.
+
+### 7.2 Frozen 32-Byte `ftq_format` & `ftq_moe_class_desc` Field Mapping
+
+Both `ftq_format` and `ftq_moe_class_desc` remain 32 bytes (`reserved[2] == {0, 0}` in `ftq_moe_class_desc`). When `(flags & FTQ_FLAG_PASSTHROUGH) != 0u`:
+
+| Field | Semantics under `FTQ_FLAG_PASSTHROUGH` | Present in `ftq_moe_class_desc` |
+|---|---|---|
+| `rows`, `cols` | Logical matrix dimensions (`rows > 0`, `cols > 0`; FP4 requires `cols % 2 == 0`) | Yes |
+| `flags` | Must equal `FTQ_FLAG_PASSTHROUGH` exactly | Yes |
+| `rate_q3` | Nominal element bits in q3: `32` (`FTQ_PT_E2M1_*`) or `64` (`FTQ_PT_E4M3_FP8`) | Yes |
+| `lut_kind` | `FTQ_PT_*` (`0x10`, `0x11`, `0x12`, `0x20`) | Yes |
+| `scale_kind` | `FTQ_SCALE_E8M0`, `FTQ_SCALE_FP8_E4M3`, `FTQ_SCALE_FP32`, or `FTQ_SCALE_FP16` | Yes |
+| `fine_delta` | `NVFP4_MUL`: exact IEEE F32 multiplier `s > 0` (finite). `NVFP4_DIV`: exact IEEE F32 divisor `g > 0` (finite). `MXFP4` / `FP8`: exact `+0.0f` (`bits == 0`). | **No** (allows per-expert distinct `global_scale` in one homogeneous MoE class) |
+| `lut_id` | `block_rows` (`uint16_t`; `0` means full `rows`) | Yes |
+| `lut_version` | `block_cols` (`uint16_t`; `0` means full `cols`) | Yes |
+
+### 7.3 Class Validation vs. Tensor Validation
+
+1. **Class-level validation (`ftq_pt_class_validate`)** — checks `(rows, cols, flags, rate_q3, pt_kind, scale_kind, block_rows, block_cols)` without inspecting `fine_delta`:
+
+| `pt_kind` | `rate_q3` | Allowed `scale_kind` | Allowed `(block_rows, block_cols)` | Shape Constraint |
+|---|---:|---|---|---|
+| `FTQ_PT_E2M1_MXFP4` | `32` | `FTQ_SCALE_E8M0` | `(1, 32)` | `cols % 2 == 0` |
+| `FTQ_PT_E2M1_NVFP4_MUL` / `_DIV` | `32` | `FTQ_SCALE_FP8_E4M3` | `(1, 16)` | `cols % 2 == 0` |
+| `FTQ_PT_E4M3_FP8` | `64` | `FTQ_SCALE_E8M0` | `(1, 32)`, `(32, 32)`, `(128, 128)` | `rows > 0, cols > 0` |
+| `FTQ_PT_E4M3_FP8` | `64` | `FTQ_SCALE_FP32` or `FTQ_SCALE_FP16` | `(128, 128)`, `(32, 32)`, `(1, 128)`, `(1, 0)`, `(0, 0)` | `rows > 0, cols > 0` |
+
+2. **Tensor-level validation (`ftq_format_validate`)** — runs `ftq_pt_class_validate` and then checks `fine_delta`:
+   - `FTQ_PT_E2M1_NVFP4_MUL` / `FTQ_PT_E2M1_NVFP4_DIV`: wire validity requires **only** `isfinite(fine_delta) && fine_delta > 0.0f` (rejects `-0.0`, `0.0`, negative, NaN, and `±Inf` with `FTQ_ERROR_INVALID_ARG`). Wire validity does **not** require `1.0 / g` to be representable in FP32; fast paths that precompute an FP32 reciprocal `inv_g` must independently guard `isfinite(inv_g) && inv_g > 0.0f`.
+   - `FTQ_PT_E2M1_MXFP4` / `FTQ_PT_E4M3_FP8`: `fine_delta` must be exact `+0.0f` (all 32 IEEE bits equal `0`).
+
+### 7.4 Section Layout & Alignment Rules
+
+All geometry uses overflow-checked `uint64_t` arithmetic (`<= SIZE_MAX` and row stride `<= PTRDIFF_MAX`) and total `scale_elem_bytes()` (`FP16 → 2`, `FP32 → 4`, `E8M0 → 1`, `FP8_E4M3 → 1`):
+
+- `padded_rows = rows`, `padded_cols = cols` (zero on-disk row/column padding).
+- `payload_bytes = rows * ((pt_kind == FTQ_PT_E4M3_FP8) ? cols : (cols / 2))`.
+- `eff_br = (block_rows == 0) ? rows : block_rows`, `eff_bc = (block_cols == 0) ? cols : block_cols`.
+- `scale_rows = ceil_div(rows, eff_br)`, `scale_cols = ceil_div(cols, eff_bc)`.
+- `scales_bytes = scale_rows * scale_cols * scale_elem_bytes(scale_kind)`.
+- `lut_bytes = 0`, `signs_in_bytes = 0`, `signs_out_bytes = 0`, `row_meta_entries = 0`, and blob header `flags_ext = 0`.
+- In memory (`ftq_tensor` and `ftq_section_spans`): `lut == NULL` (`lut_bytes == 0`), `signs_in == NULL`, `signs_out == NULL`, `row_meta == NULL`.
+- **Alignment**:
+  - `.ftq` blobs retain 8-byte minimum base pointer alignment and 16-byte section boundaries (`[payload] [scales]`).
+  - Independent `ftq_section_spans` require `scales` aligned to `scale_elem_bytes` (`1`, `2`, or `4` bytes) and `payload` 1-byte aligned on CPU.
+
+### 7.5 Bit-Level Decoding
+
+- **FP4 E2M1** (packed 2 weights per byte: low nibble `byte & 0x0F` = even column `2c`, high nibble `byte >> 4` = odd column `2c + 1`):
+  - Table `E2M1[0..15] = { +0.0, +0.5, +1.0, +1.5, +2.0, +3.0, +4.0, +6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0 }`.
+  - Doubled integer magnitudes `E2M1_MAG_X2[0..7] = { 0, 1, 2, 3, 4, 6, 8, 12 }`, sign bit `(code >> 3) & 1`.
+- **FP8 E4M3FN**:
+  - 256-entry exact table covering finite values `0x00..0x7E` and `0x80..0xFE` (all 254 finite values convert losslessly to normal IEEE binary16).
+  - NaN encodings `0x7F` and `0xFF` are rejected by CRC-verified reads and map deterministically to `+0.0f` in total decoders.
+- **OCP MX v1.0 E8M0 (`FTQ_SCALE_E8M0`)**:
+  - `e ∈ [1..254]` → IEEE F32 bits `((uint32_t)e << 23)` = `2^(e - 127)`.
+  - `e == 0x00` → IEEE F32 subnormal bits `0x00400000u` = `2^-127` (not `0.0f`).
+  - `e == 0xFF` → OCP NaN (rejected during scale validation; maps to `+0.0f` in total decoders).
+- **Normative element reconstruction** (strict left-to-right IEEE F32):
+  - `MXFP4`: `E2M1(code) * decode_e8m0(scale)` (extreme `e_max == 254` with `±6` overflows to `±Inf`; exact `MXFP4` `decode(I8)` requires Layer-2 F32 finiteness on every non-zero element and rejects `±Inf` rows with `FTQ_ERROR_UNSUPPORTED`).
+  - `NVFP4_MUL`: `(E2M1(code) * decode_e4m3(scale)) * fine_delta` (total decoders map NVFP4 block scales `>= 0x7F` to `+0.0f`).
+  - `NVFP4_DIV`: `(E2M1(code) * decode_e4m3(scale)) / fine_delta`
+  - `FP8`: `decode_e4m3(byte) * decode_scale(scale)`
+
+### 7.6 Tiered Validation Boundary
+
+| Entry Point | Header & Checked Geometry | Scale Content Scan (`O(scales)`) | Full FP8 Payload NaN Scan (`O(R×C)`) |
+|---|---|---|---|
+| `ftq_inspect_blob` / `span` / `bundle` | Yes (+ optional CRC32) | No | No |
+| `ftq_blob_read` | Yes + CRC32 | **Yes** (rejects E8M0 `0xFF`, NVFP4 `>= 0x7F`, non-finite/negative FP16/FP32) | **Yes** (rejects `0x7F` / `0xFF` with `FTQ_ERROR_CORRUPT`) |
+| `ftq_blob_read_nocrc` | Yes (no CRC) | **Yes** | No |
+| `ftq_tensor_validate` / `ftq_tensor_from_sections` | Yes | **Yes** | No |
+| `ftq_weight_bind` (blob) | Yes (+ CRC if `FTQ_BIND_VERIFY_CRC`) | **Yes** | **Yes** when `FTQ_BIND_VERIFY_CRC` is set |
+| `ftq_weight_bind` (`FROM_SECTIONS` / `FROM_HOST_TENSOR`) | Yes (`FTQ_BIND_VERIFY_CRC` → `FTQ_ERROR_UNSUPPORTED`) | **Yes** | No |
+| `ftq_moe_table_create` / `update_slot` | Yes | **Yes** (failure quarantines slot) | No (total decode tables map `0x7F` / `0xFF` to `+0.0f`) |
+| `ftq_moe_grouped` (CPU hot path) | Header + geometry + class via internal no-scan view | No (pre-validated caller-trusted blobs) | No |
+
+### 7.7 Safetensors v1 Hybrid Schema & Requirement-Based Ordering
+
+Pass-through tensors coexist with trellis tensors inside the same Safetensors v1 container (`__metadata__["ftq.schema"] = "1"` and `ftq.manifest`):
+
+- **Component dtypes & 2D shapes**:
+  - `MXFP4`: `payload` `U8` (or upstream `I8`) `[rows, cols // 2]`; `scales` `U8` (writer) or `F8_E8M0` (upstream reader) `[rows, ceil(cols / 32)]`.
+  - `NVFP4_MUL` / `NVFP4_DIV`: `payload` `U8` `[rows, cols // 2]`; `scales` `F8_E4M3` `[rows, ceil(cols / 16)]`; exact F32 bits stored in manifest `fine_delta_bits`.
+  - `FP8` / `MXFP8`: `payload` `F8_E4M3` `[rows, cols]`; `scales` `F32` / `F16` / `U8` / `F8_E8M0` `[scale_rows, scale_cols]`.
+- **Requirement-based tensor ordering (`8 B → 4 B → 2 B → 1 B`)**: Because Safetensors packs tensors contiguously with zero inter-tensor gaps, `SafetensorsWriter` schedules components by **required runtime alignment descending** rather than dtype name, inserting compatible `2 B`/`1 B` chunks as zero-gap spacers after non-4B-multiple `4 B` chunks (e.g., odd-length `ROW_TILE` payloads) so subsequent `4 B`/`8 B` tensors stay naturally aligned:
+  1. **8 B**: `row_meta` (even though stored as `U8`), `F64` / `I64` / `U64`.
+  2. **4 B**: trellis `payload` (even though stored as `U8`), `F32` / `I32` / `U32`.
+  3. **2 B**: `F16` / `BF16` / `I16` / `U16` (including `F16` custom LUTs).
+  4. **1 B**: pass-through `payload`, 1-byte pass-through `scales` (`E8M0` / `FP8_E4M3`), `I8` custom LUTs, `signs_in`, `signs_out`.
+- `FtqReader` enforces 1-byte alignment on pass-through payloads while preserving 4-byte alignment on trellis payloads and 8-byte alignment on `row_meta`, and recognizes `"F8_E8M0"` and `"F8_E4M3"` (plus `"F8_E5M2"` and `"BOOL"` in `open_safetensors_raw()`) as read-only zero-copy NumPy views.

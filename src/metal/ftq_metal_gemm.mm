@@ -57,15 +57,19 @@ static ftq_status encode_pt_gemv_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w
         [e setBuffer:bx offset:off_x atIndex:2];
         [e setBuffer:(y_tmp ? y_tmp : by) offset:(y_tmp ? 0u : off_y) atIndex:3];
         [e setBytes:&cfg length:sizeof(cfg) atIndex:4];
-        [e dispatchThreadgroups:MTLSizeMake((w->fmt.rows + 3u) / 4u, 1u, 1u)
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(w->fmt.rows) + 3ull) / 4ull), 1u, 1u)
           threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-        if (enc_owned) [e endEncoding];
         if (overlap) {
-            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-            if (!blit) return FTQ_ERROR_BACKEND;
-            [blit copyFromBuffer:y_tmp sourceOffset:0 toBuffer:by destinationOffset:off_y size:y_bytes];
-            [blit endEncoding];
+            stage_barrier(e, enc_conc, y_tmp);
+            const uint32_t n_elems = w->fmt.rows;
+            [e setComputePipelineState:c->f16Copy1d];
+            [e setBuffer:y_tmp offset:0 atIndex:0];
+            [e setBuffer:by offset:off_y atIndex:1];
+            [e setBytes:&n_elems length:sizeof(n_elems) atIndex:2];
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((uint64_t(n_elems) + 255ull) / 256ull), 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         }
+        if (enc_owned) [e endEncoding];
         return FTQ_OK;
     }
 }
@@ -84,15 +88,18 @@ static ftq_status encode_pt_gemm_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w
     if (batch == 0u) return FTQ_OK;
     if (batch > UINT32_MAX - 63u) return FTQ_ERROR_BAD_SHAPE;
 
+    uint32_t pad_k_f16 = 0u, pad_k_i8 = 0u;
+    const bool f16_dims_ok = metal_pt_align_up_checked(w->fmt.cols, 32u, &pad_k_f16) &&
+                             pad_k_f16 <= uint32_t(INT32_MAX) && w->fmt.rows <= uint32_t(INT32_MAX);
+    const bool w8a8_k_ok = metal_pt_align_up_checked(w->fmt.cols, 64u, &pad_k_i8) &&
+                           pad_k_i8 <= kMaxMetalW8A8K && w->fmt.rows <= uint32_t(INT32_MAX);
     const bool is_nvfp4 = (w->pt.pt_kind == FTQ_PT_E2M1_NVFP4_MUL || w->pt.pt_kind == FTQ_PT_E2M1_NVFP4_DIV);
-    const bool fp16_pipe_ok = c->hasTensor && (is_nvfp4 ? (c->ptGemmF16TensorNvfp4K16 != nil)
-                                                        : (c->ptGemmF16TensorK32 != nil));
+    const bool fp16_pipe_ok = c->hasTensor && f16_dims_ok &&
+                              (is_nvfp4 ? (c->ptGemmF16TensorNvfp4K16 != nil)
+                                        : (c->ptGemmF16TensorK32 != nil));
     const bool w8a8_pipe_ok = c->hasTensor && (c->f32StridedPadFwhtScaleI8Batch != nil) &&
                               ((w->pt.pt_kind == FTQ_PT_E2M1_MXFP4) ? (c->ptGemmW8A8Mxfp4Tensor != nil)
                                                                     : (c->ptGemmW8A8Nvfp4Tensor != nil));
-    const uint32_t pad_k_f16 = metal_pt_align_up(w->fmt.cols, 32u);
-    const uint32_t pad_k_i8  = metal_pt_align_up(w->fmt.cols, 64u);
-    const bool w8a8_k_ok = (pad_k_i8 <= kMaxMetalW8A8K);
 
     MetalPtExecPlan plan{};
     ftq_status pst = metal_pt_resolve_plan(
