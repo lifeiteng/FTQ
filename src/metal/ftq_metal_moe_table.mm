@@ -95,6 +95,25 @@ static ftq_status build_static_pt_moe_part(
     tbl->blob_buf = buf;
     tbl->is_pt = true;
 
+    /* Validate minimum header footprint for all n_slots BEFORE allocating host vectors (Codex R3-H2). */
+    if (n_slots == 0u || max_part_len < 64ull) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    {
+        uint64_t min_hdr_bytes = 0ull;
+        if (blob_stride_bytes > 0ull) {
+            uint64_t last_off = 0ull;
+            if (!ftq_internal::safe_mul_u64(uint64_t(n_slots - 1u), blob_stride_bytes, &last_off) ||
+                !ftq_internal::safe_add_u64(last_off, 64ull, &min_hdr_bytes)) {
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+        } else {
+            if (!ftq_internal::safe_mul_u64(uint64_t(n_slots), 64ull, &min_hdr_bytes)) {
+                return FTQ_ERROR_BAD_SHAPE;
+            }
+        }
+        if (min_hdr_bytes > max_part_len) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+
+    try {
     std::vector<MetalMoePtSlot> h_slots(n_slots);
     std::vector<uint8_t> h_valid(n_slots, 1u);
     ftq_moe_class_desc locked_cls{};
@@ -300,6 +319,9 @@ static ftq_status build_static_pt_moe_part(
 
     *out_table = std::move(tbl);
     return FTQ_OK;
+    } catch (const std::bad_alloc &) {
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
 }
 
 static ftq_status build_static_moe_part(

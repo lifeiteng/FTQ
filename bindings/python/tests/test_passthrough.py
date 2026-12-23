@@ -740,6 +740,7 @@ class PassThroughBindingTests(unittest.TestCase):
 
             with ftq.open_reader(p) as r:
                 self.assertEqual(sorted(r.keys()), ["rt0", "rt1"])
+                self.assertFalse(any(k.startswith("__ftq_align_pad_") for k in r.raw_tensor_names))
                 for key, orig in (("rt0", t0), ("rt1", t1)):
                     got = r.get_tensor(key, zero_copy=True)
                     self.assertTrue(np.shares_memory(got.payload, r._view))

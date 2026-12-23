@@ -1774,6 +1774,48 @@ int ftq_test_metal_passthrough(void) {
                                     nv_hard.payload.data(), size_t(PK >> 1u));
                         std::memcpy(nv_onebad.scales.data() + size_t(PR - 1u) * (PK / 16u),
                                     nv_hard.scales.data(), size_t(PK / 16u));
+                        {
+                            double ob_tw2 = 0.0, ob_tmse = 0.0, ob_maxr = 0.0;
+                            const uint32_t ob_nsb = PK / 16u;
+                            for (uint32_t r = 0u; r < PR; ++r) {
+                                const uint8_t *rp = nv_onebad.payload.data() + size_t(r) * (PK >> 1u);
+                                const uint8_t *rs = nv_onebad.scales.data() + size_t(r) * ob_nsb;
+                                double ram = 0.0, mbs = 0.0;
+                                std::vector<double> ebs(ob_nsb, 0.0);
+                                std::vector<uint8_t> nz(ob_nsb, 0u);
+                                for (uint32_t b = 0u; b < ob_nsb; ++b) {
+                                    float sb = test_decode_e4m3(rs[b]);
+                                    if (sb == 0.0f) continue;
+                                    for (uint32_t c = b * 16u; c < b * 16u + 16u; ++c) {
+                                        uint8_t by = rp[c >> 1u], co = (c & 1u) ? (by >> 4u) : (by & 0x0Fu);
+                                        if ((co & 7u) != 0u) {
+                                            nz[b] = 1u;
+                                            double wf = double((kTestE2M1F32[co] * sb) * 0.25f);
+                                            ram = std::fmax(ram, std::fabs(wf));
+                                        }
+                                    }
+                                    if (nz[b]) { ebs[b] = double(sb) * 0.25; mbs = std::fmax(mbs, ebs[b]); }
+                                }
+                                double rst = std::fmax(ram / 127.0, mbs * 8.0 / 255.0);
+                                double num = 0.0, den = 0.0, rw2 = 0.0;
+                                for (uint32_t b = 0u; b < ob_nsb; ++b) {
+                                    uint8_t mb = nz[b] ? uint8_t(std::clamp<long long>(std::llround(8.0 * ebs[b] / rst), 0LL, 255LL)) : 0u;
+                                    for (uint32_t c = b * 16u; c < b * 16u + 16u; ++c) {
+                                        uint8_t by = rp[c >> 1u], co = (c & 1u) ? (by >> 4u) : (by & 0x0Fu);
+                                        double wf = double((kTestE2M1F32[co] * test_decode_e4m3(rs[b])) * 0.25f);
+                                        uint32_t qm = std::min<uint32_t>((uint32_t(kTestE2M1MagX2[co & 7u]) * mb + 8u) >> 4u, 127u);
+                                        double qi = (co & 8u) ? -double(qm) : double(qm);
+                                        num += qi * wf; den += qi * qi; rw2 += wf * wf;
+                                    }
+                                }
+                                double qsc = double(float((num / den) * 64.0)) / 64.0;
+                                double rmse = std::fmax(0.0, rw2 - 2.0 * qsc * num + qsc * qsc * den);
+                                ob_tw2 += rw2; ob_tmse += rmse;
+                                ob_maxr = std::fmax(ob_maxr, std::sqrt(rmse / rw2));
+                            }
+                            CHECK(std::sqrt(ob_tmse / ob_tw2) <= 0.012 && ob_maxr > 0.025,
+                                  "Codex R3-M3: verify nv_onebad isolates row gate (tensor <= 0.012 && max_row > 0.025)");
+                        }
                         nv_onebad.build_blob();
                         ftq_weight *m_ob = nullptr;
                         CHECK(bind_pt_weight(mctx, nv_onebad, &m_ob) == FTQ_OK, "R2-M5 bind 1-bad-row NVFP4");
@@ -1957,6 +1999,16 @@ int ftq_test_metal_passthrough(void) {
                         CHECK(ftq_op_check(mctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
                               mrq.selected_path == FTQ_PATH_PASSTHROUGH_F32,
                               "Claude M2: 1 outlier expert falls back to F32 under ALLOW_W8A8 alone");
+                        mop.y = ftq_buf_mtl((__bridge void *)bm_y, 0, bm_y.length);
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt_mix, 0u), &mop) == FTQ_OK,
+                              "Codex R3-M3: outlier static MoE ALLOW_W8A8 F32 fallback executes");
+                        mop.prec_flags = 0u;
+                        mop.y = ftq_buf_mtl((__bridge void *)bm_yr, 0, bm_yr.length);
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt_mix, 0u), &mop) == FTQ_OK,
+                              "Codex R3-M3: outlier static MoE F32 ref executes");
+                        CHECK(calc_rel_l2(static_cast<const float *>(bm_yr.contents),
+                                          static_cast<const float *>(bm_y.contents), size_t(MT) * NR) == 0.0,
+                              "Codex R3-M3: outlier static MoE ALLOW_W8A8 matches F32 bit-for-bit");
                         mop.prec_flags = FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
                         CHECK(ftq_op_check(mctx, &mca, &mrq) == FTQ_OK && mrq.supported == 0u &&
                               mrq.reject_reason == FTQ_ERROR_UNSUPPORTED,
@@ -1968,8 +2020,6 @@ int ftq_test_metal_passthrough(void) {
                 }
             }
             printf("[PASS] 6. Round-2/3 regressions (B1/H1-H9/R2-H1-H4/M1-M7/Claude M1-M5) & NVFP4-I8 Policy C verified\n");
-
-            }
 
             /* 5b. End-to-end M5 Ultra benchmarks (N=4096, K=4096, M in {1, 64, 512}) */
             if (std::getenv("FTQ_METAL_PT_BENCH") != nullptr) {

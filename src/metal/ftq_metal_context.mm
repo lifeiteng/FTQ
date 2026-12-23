@@ -1570,10 +1570,10 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
                 const bool has_trellis_f16 = (tp->moe_grouped_tensor_uniform != nil) ||
                                              (tp->moe_grouped_mma_uniform != nil) ||
                                              (c->moeGroupedF16Tensor != nil) || (c->moeGroupedF16Mma != nil);
+                id<MTLComputePipelineState> tr_w8_pipe =
+                    tp->uniform_rate ? tp->moe_grouped_w8a8_tensor_uniform : c->moeGroupedW8A8Tensor;
                 const bool has_trellis_w8 = c->hasTensor && tp->all_w8a8_eligible &&
-                                            ((c->moePrepSortedI8 != nil) || (c->moePrepSortedI8Norot != nil)) &&
-                                            ((tp->moe_grouped_w8a8_tensor_uniform != nil) ||
-                                             (c->moeGroupedW8A8Tensor != nil));
+                                            (c->moePrepSortedI8 != nil) && (tr_w8_pipe != nil);
                 fp16_pipe = !is_wr && f16_dims_ok && has_trellis_f16;
                 w8_pipe = !is_wr && has_trellis_w8;
                 exact_i8 = false;

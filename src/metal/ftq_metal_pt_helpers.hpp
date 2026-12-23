@@ -418,8 +418,14 @@ static inline bool metal_pt_build_mxfp4_sidecar(const ftq_format &fmt, const uin
     const uint32_t sh_row_bytes = uint32_t((uint64_t(n_sblocks) + 1ull) >> 1u);
     const uint32_t row_bytes = cols >> 1u;
 
-    out_shifts->assign(size_t(total_sidecar), 0u);
-    out_row_scales->assign(rows, 0.0f);
+    try {
+        out_shifts->assign(size_t(total_sidecar), 0u);
+        out_row_scales->assign(rows, 0.0f);
+    } catch (const std::bad_alloc &) {
+        out_shifts->clear();
+        out_row_scales->clear();
+        return false;
+    }
 
     for (uint32_t r = 0u; r < rows; ++r) {
         int e_max = 0;
@@ -458,11 +464,18 @@ static inline bool metal_pt_build_nvfp4_sidecar(const ftq_format &fmt, const uin
     const uint32_t n_sblocks = uint32_t((uint64_t(cols) + 15ull) / 16ull);
     const uint32_t row_bytes = cols >> 1u;
 
-    out_mb->assign(size_t(total_sidecar), 0u);
-    out_row_scales->assign(rows, 0.0f);
-
-    std::vector<double> eff_bscale(n_sblocks, 0.0);
-    std::vector<uint8_t> blk_nonzero(n_sblocks, 0u);
+    std::vector<double> eff_bscale;
+    std::vector<uint8_t> blk_nonzero;
+    try {
+        out_mb->assign(size_t(total_sidecar), 0u);
+        out_row_scales->assign(rows, 0.0f);
+        eff_bscale.assign(n_sblocks, 0.0);
+        blk_nonzero.assign(n_sblocks, 0u);
+    } catch (const std::bad_alloc &) {
+        out_mb->clear();
+        out_row_scales->clear();
+        return false;
+    }
     double total_w2 = 0.0;
     double total_mse = 0.0;
     const double max_row_rel2 = kMetalPtNvfp4MaxRowRelL2 * kMetalPtNvfp4MaxRowRelL2;
@@ -648,7 +661,7 @@ static inline ftq_status metal_pt_resolve_plan(uint32_t prec_flags,
     }
 
     /* ALLOW_FP16 is an independent permission bit: ALLOW_W8A8 alone NEVER falls back to FP16. */
-    if (allow_fp16 && eff_fp16_batch && pt_fp16_safe && fp16_pipe_ok) {
+    if (allow_fp16 && allow_fp16_batch && pt_fp16_safe && fp16_pipe_ok) {
         out_plan->kind = MetalPtExecKind::Fp16Mma;
         out_plan->selected_path = FTQ_PATH_PASSTHROUGH_FP16_MMA;
         return FTQ_OK;

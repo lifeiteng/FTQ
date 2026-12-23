@@ -690,8 +690,6 @@ static ftq_status cpu_op_check(const void * /*ctx_impl*/, const ftq_op_check_arg
         const auto *op = static_cast<const ftq_moe_routed_op *>(arg->op_desc);
         ftq_status st = validate_ext_struct(op, op->struct_size, (uint32_t)sizeof(ftq_moe_routed_op), 4096u);
         if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
-        st = validate_exec_and_prec_flags(op->prec_flags, /*x_is_i8=*/false);
-        if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
         if (class_is_pt(pm.cls)) {
             PtExecPath path = PtExecPath::F32;
             const uint32_t pcaps = pm.caps.load(std::memory_order_acquire);
@@ -778,8 +776,6 @@ static ftq_status cpu_op_check(const void * /*ctx_impl*/, const ftq_op_check_arg
         if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
         st = validate_moe_class_desc(op->weight_class);
         if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
-        st = validate_exec_and_prec_flags(op->prec_flags, /*x_is_i8=*/false);
-        if (st != FTQ_OK) { out_req->reject_reason = st; return FTQ_OK; }
         const bool wc_is_pt = class_is_pt(op->weight_class);
         if (wc_is_pt) {
             PtExecPath path = PtExecPath::F32;
@@ -850,8 +846,6 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
     if (!tbl || part >= tbl->n_parts || !op) return FTQ_ERROR_INVALID_ARG;
     const CpuMoePart &pm = tbl->parts[part];
 
-    ftq_status pchk = validate_exec_and_prec_flags(op->prec_flags, /*x_is_i8=*/false);
-    if (pchk != FTQ_OK) return pchk;
     if (class_is_pt(pm.cls)) {
         PtExecPath path = PtExecPath::F32;
         const uint32_t pcaps = pm.caps.load(std::memory_order_acquire);
@@ -1207,8 +1201,6 @@ static ftq_status cpu_moe_grouped(void *ctx_impl, const ftq_cmd *cmd,
     if (!op) return FTQ_ERROR_INVALID_ARG;
     ftq_status cls_st = validate_moe_class_desc(op->weight_class);
     if (cls_st != FTQ_OK) return cls_st;
-    ftq_status pchk = validate_exec_and_prec_flags(op->prec_flags, /*x_is_i8=*/false);
-    if (pchk != FTQ_OK) return pchk;
     const bool wc_is_pt = class_is_pt(op->weight_class);
     const bool wc_wildcard = is_wildcard_class(op->weight_class);
     if (wc_is_pt) {

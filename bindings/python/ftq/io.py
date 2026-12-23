@@ -708,7 +708,8 @@ class FtqReader:
                     if isinstance(v, str):
                         ftq_phys_keys.add(v)
         self._raw_names = sorted(
-            k for k in hdr.keys() if k != "__metadata__" and k not in ftq_phys_keys
+            k for k in hdr.keys()
+            if k != "__metadata__" and k not in ftq_phys_keys and not k.startswith("__ftq_align_pad_")
         )
 
     @property

@@ -314,9 +314,8 @@ static ftq_status encode_gemv_f16_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
         return encode_pt_gemv_f16(c, w, cmd, bx, off_x, by, off_y, prec_flags);
     }
     if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
-    ftq_status prec_st = ftq_internal::validate_exec_and_prec_flags(prec_flags, /*x_is_i8=*/false);
-    if (prec_st != FTQ_OK) return prec_st;
-    if ((prec_flags & FTQ_PREC_STRICT_I8) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u)
+        return FTQ_ERROR_UNSUPPORTED;
     const bool allow_fp16 = (prec_flags & FTQ_PREC_ALLOW_FP16) != 0u;
     size_t x_bytes = 0, y_bytes = 0;
     if (!ftq_internal::safe_mul_size((size_t)w->fmt.cols, sizeof(uint16_t), &x_bytes) ||
