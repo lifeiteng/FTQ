@@ -1927,18 +1927,16 @@ static ftq_status validate_linear_params(
 
     const bool w_is_pt = ftq_format_is_passthrough(&w->fmt) != 0;
     const bool wg_is_pt = (w_gate != nullptr) && (ftq_format_is_passthrough(&w_gate->fmt) != 0);
+    st = ftq_internal::validate_exec_and_prec_flags(op->prec_flags, op->x_dtype == FTQ_DTYPE_I8);
+    if (st != FTQ_OK) return st;
+    if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
     if (w_is_pt || wg_is_pt) {
         ftq_internal::PtExecPath path = ftq_internal::PtExecPath::F32;
         st = ftq_internal::pt_resolve_prec(op->prec_flags, /*is_cpu=*/true,
                                            /*fp16_safe=*/true, /*exact_i8=*/false, &path);
         if (st != FTQ_OK) return st;
-    } else {
-        const uint32_t known_prec = FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
-        if ((op->prec_flags & ~known_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
-        if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-            if ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) return FTQ_ERROR_INVALID_ARG;
-            return FTQ_ERROR_UNSUPPORTED;
-        }
     }
     if (op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16 &&
         op->x_dtype != FTQ_DTYPE_I8 && op->x_dtype != FTQ_DTYPE_BLOCK_I8) {

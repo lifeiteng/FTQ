@@ -749,6 +749,100 @@ class PassThroughBindingTests(unittest.TestCase):
                     del got
             gc.collect()
 
+    def test_exec_mode_contract_constants_and_cpu_dispatch(self):
+        self.assertEqual(ftq.FTQ_EXEC_MODE_SHIFT, 4)
+        self.assertEqual(ftq.FTQ_EXEC_MODE_MASK, 3 << 4)
+        self.assertEqual(ftq.FTQ_EXEC_AUTO, 0)
+        self.assertEqual(ftq.FTQ_EXEC_DECODE, 1 << 4)
+        self.assertEqual(ftq.FTQ_EXEC_PREFILL, 2 << 4)
+
+        lib = ftq._lib()
+        rng = np.random.default_rng(20261223)
+        w_np = rng.standard_normal((32, 64), dtype=np.float32) * 0.3
+        t_tr = ftq.encode(w_np, bpw=3.0, quality=ftq.FTQ_QUALITY_FAST)
+        t_mx = ftq.wrap_mxfp4(
+            np.full((32, 32), 0x23, dtype=np.uint8),
+            np.full((32, 2), 127, dtype=np.uint8),
+        )
+        x16 = np.ascontiguousarray(rng.standard_normal((16, 64), dtype=np.float32))
+
+        ctx_ptr = ftq._default_cpu_ctx()
+        cmd = ftq.FtqCmd.cpu(None)
+
+        for t in (t_tr, t_mx):
+            tv, _pinned = t._snapshot_and_validate()
+            bdesc = ftq.FtqWeightBindDesc(
+                struct_size=ctypes.sizeof(ftq.FtqWeightBindDesc),
+                flags=ftq.FTQ_BIND_FROM_HOST_TENSOR,
+                host_tensor=ctypes.pointer(tv),
+            )
+            w_ptr = ctypes.c_void_p()
+            ftq._check(lib.ftq_weight_bind(ctx_ptr, ctypes.byref(bdesc), ctypes.byref(w_ptr)))
+            try:
+                lop = ftq.FtqLinearOp()
+                lop.struct_size = ctypes.sizeof(ftq.FtqLinearOp)
+                lop.batch = 4
+                lop.x_dtype = ftq.FTQ_DTYPE_F32
+                lop.y_dtype = ftq.FTQ_DTYPE_F32
+                y4 = np.zeros((4, 32), dtype=np.float32)
+                lop.x = ftq.FtqBuf(x16.ctypes.data, 0, 4 * 64 * 4)
+                lop.y = ftq.FtqBuf(y4.ctypes.data, 0, y4.nbytes)
+
+                chk = ftq.FtqOpCheckArg()
+                chk.struct_size = ctypes.sizeof(ftq.FtqOpCheckArg)
+                chk.op_kind = ftq.FTQ_OP_LINEAR
+                chk.weight = w_ptr
+                chk.op_desc = ctypes.cast(ctypes.byref(lop), ctypes.c_void_p)
+                req = ftq.FtqOpRequirements()
+                req.struct_size = ctypes.sizeof(ftq.FtqOpRequirements)
+
+                # Reserved mode 3 << 4 -> FTQ_ERROR_UNSUPPORTED
+                lop.prec_flags = ftq.FTQ_EXEC_MODE_MASK
+                self.assertEqual(lib.ftq_op_check(ctx_ptr, ctypes.byref(chk), ctypes.byref(req)), ftq.FTQ_OK)
+                self.assertEqual(req.supported, 0)
+                self.assertEqual(req.reject_reason, ftq.FTQ_ERROR_UNSUPPORTED)
+                self.assertEqual(
+                    lib.ftq_linear(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(lop)),
+                    ftq.FTQ_ERROR_UNSUPPORTED,
+                )
+
+                # Contradictory FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8 -> INVALID_ARG
+                lop.prec_flags = ftq.FTQ_EXEC_DECODE | ftq.FTQ_PREC_STRICT_I8 | ftq.FTQ_PREC_ALLOW_W8A8
+                self.assertEqual(lib.ftq_op_check(ctx_ptr, ctypes.byref(chk), ctypes.byref(req)), ftq.FTQ_OK)
+                self.assertEqual(req.supported, 0)
+                self.assertEqual(req.reject_reason, ftq.FTQ_ERROR_INVALID_ARG)
+                self.assertEqual(
+                    lib.ftq_linear(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(lop)),
+                    ftq.FTQ_ERROR_INVALID_ARG,
+                )
+
+                # Valid FTQ_EXEC_DECODE -> 0-ULP bit-exact across M=1 vs M=2,5,8,16
+                lop.prec_flags = ftq.FTQ_EXEC_DECODE | ftq.FTQ_PREC_ALLOW_FP16 | ftq.FTQ_PREC_ALLOW_W8A8
+                self.assertEqual(lib.ftq_op_check(ctx_ptr, ctypes.byref(chk), ctypes.byref(req)), ftq.FTQ_OK)
+                self.assertEqual(req.supported, 1)
+
+                y_ref = np.zeros((16, 32), dtype=np.float32)
+                for m in range(16):
+                    lop.batch = 1
+                    lop.x = ftq.FtqBuf(x16[m].ctypes.data, 0, 64 * 4)
+                    lop.y = ftq.FtqBuf(y_ref[m].ctypes.data, 0, 32 * 4)
+                    self.assertEqual(
+                        lib.ftq_linear(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(lop)),
+                        ftq.FTQ_OK,
+                    )
+                for M in (2, 5, 8, 16):
+                    yb = np.full((M, 32), -7.0, dtype=np.float32)
+                    lop.batch = M
+                    lop.x = ftq.FtqBuf(x16.ctypes.data, 0, M * 64 * 4)
+                    lop.y = ftq.FtqBuf(yb.ctypes.data, 0, yb.nbytes)
+                    self.assertEqual(
+                        lib.ftq_linear(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(lop)),
+                        ftq.FTQ_OK,
+                    )
+                    np.testing.assert_array_equal(yb.view(np.uint32), y_ref[:M].view(np.uint32))
+            finally:
+                lib.ftq_weight_destroy(w_ptr)
+
 
 if __name__ == "__main__":
     unittest.main()

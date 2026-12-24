@@ -3173,14 +3173,12 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
         if ((wg.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
         if (wg.fmt.rows != wa.fmt.rows || wg.fmt.cols != wa.fmt.cols) return FTQ_ERROR_BAD_SHAPE;
     }
-    const bool any_pt = wa.is_pt || (dual && wg.is_pt);
-    const uint32_t allowed_prec = any_pt ? (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8)
-                                         : (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
-    if ((gemm_flags & ~allowed_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if (any_pt && (gemm_flags & FTQ_PREC_STRICT_I8) != 0u) {
-        if ((gemm_flags & FTQ_PREC_ALLOW_W8A8) == 0u) return FTQ_ERROR_INVALID_ARG;
-        if (!wa.is_pt || (dual && !wg.is_pt)) return FTQ_ERROR_UNSUPPORTED;
+    ftq_status prec_st = ftq_internal::validate_exec_and_prec_flags(gemm_flags, /*x_is_i8=*/false);
+    if (prec_st != FTQ_OK) return prec_st;
+    if ((gemm_flags & FTQ_PREC_STRICT_I8) != 0u && (!wa.is_pt || (dual && !wg.is_pt))) {
+        return FTQ_ERROR_UNSUPPORTED;
     }
+    const uint32_t exec_mode = FTQ_EXEC_MODE(gemm_flags);
 
     if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
     if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_ERROR_BAD_ALIGNMENT;
@@ -3257,7 +3255,11 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
         const bool pc_ok = !dual || (wa.pc == wg.pc);
         const bool fusable = !any_pt && !xy_overlap && !rot_out && packed_ok && pc_ok;
         const bool fp16_safe = wa.fp16_mma_safe && (!dual || wg.fp16_mma_safe);
-        const bool w8_cand = ((gemm_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && (batch >= 16u) &&
+        const bool w8_batch_ok = (exec_mode == FTQ_EXEC_DECODE) ? false
+                               : ((exec_mode == FTQ_EXEC_PREFILL) ? (batch >= 1u) : (batch >= 16u));
+        const bool f16_batch_ok = (exec_mode == FTQ_EXEC_DECODE) ? false
+                                : ((exec_mode == FTQ_EXEC_PREFILL) ? (batch >= 1u) : (batch > 8u));
+        const bool w8_cand = ((gemm_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && w8_batch_ok &&
                              br::ctx_has_tensor_ops(ctx) && wa.w8a8_eligible && (!dual || wg.w8a8_eligible) &&
                              (wa.pc <= br::kMaxW8A8K);
         const bool same_rot = !any_pt && (!dual || same_in_rotation(wa, wg));
@@ -3268,7 +3270,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
             w8_cand && pp && (pp->gemmW8A8Tensor != nil) &&
             (br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_i8_batch) != nil);
         const bool use_fp16_mma =
-            (!use_w8a8) && (batch > 8u) && ((gemm_flags & FTQ_PREC_ALLOW_FP16) != 0u) && fp16_safe;
+            (!use_w8a8) && f16_batch_ok && ((gemm_flags & FTQ_PREC_ALLOW_FP16) != 0u) && fp16_safe;
         const bool use_mma = use_w8a8 || use_fp16_mma;
         const bool want_tensor = use_w8a8 || (pp && (pp->gemmTensor != nil) && !force_simdgroup_mma());
         const bool mma_avail = use_w8a8 || want_tensor || (pp && (pp->gemmMma != nil));
@@ -3418,7 +3420,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
                 ea.xb_limit = xfb ? wg.pc : cols;
             }
             ea.x_shared = (xb_buf == xa_buf && xb_off == xa_off && ea.ld_xb == ea.ld_xa && ea.xb_limit == ea.xa_limit) ? 1u : 0u;
-            const uint32_t mb = (batch == 1u) ? 1u : 8u;
+            const uint32_t mb = (batch == 1u || exec_mode == FTQ_EXEC_DECODE) ? 1u : 8u;
             const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
             const auto &m1_pipes = glu ? pp->denseM1Glu : pp->denseM1;
             const uint32_t vi = (mb == 1u) ? splitk_variant(m1_pipes, n_tr, ea.a_k_tiles) : 0u;
@@ -3459,13 +3461,13 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
 
             br::DenseRawPrep shared_prep{};
             const br::DenseRawPrep *prep_ptr = nullptr;
-            if (dual && same_rot) {
+            if (dual && same_rot && exec_mode != FTQ_EXEC_DECODE) {
                 auto dense_mode = [&](const br::TensorView &tv) -> int {
-                    if ((gemm_flags & FTQ_PREC_ALLOW_W8A8) != 0u && batch >= 16u && br::ctx_has_tensor_ops(ctx) &&
+                    if ((gemm_flags & FTQ_PREC_ALLOW_W8A8) != 0u && w8_batch_ok && br::ctx_has_tensor_ops(ctx) &&
                         tv.w8a8_eligible && tv.pc <= br::kMaxW8A8K &&
                         br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_i8_batch) != nil)
                         return 2; /* w8a8 */
-                    if ((gemm_flags & FTQ_PREC_ALLOW_FP16) != 0u && batch > 8u && tv.fp16_mma_safe)
+                    if ((gemm_flags & FTQ_PREC_ALLOW_FP16) != 0u && f16_batch_ok && tv.fp16_mma_safe)
                         return 1; /* fp16 */
                     return 0;     /* f32 */
                 };
@@ -3657,14 +3659,12 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
         if (!br::moe_table_view(ctx, tbl_gate, &tg)) return FTQ_ERROR_INVALID_ARG;
         if (tg.max_slots != ta.max_slots || tg.rows != ta.rows || tg.cols != ta.cols) return FTQ_ERROR_BAD_SHAPE;
     }
-    const bool any_pt = ta.is_pt || (dual && tg.is_pt);
-    const uint32_t allowed_prec = any_pt ? (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8)
-                                         : (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
-    if ((prec_flags & ~allowed_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if (any_pt && (prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-        if ((prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) return FTQ_ERROR_INVALID_ARG;
-        if (!ta.is_pt || (dual && !tg.is_pt)) return FTQ_ERROR_UNSUPPORTED;
+    ftq_status prec_st = ftq_internal::validate_exec_and_prec_flags(prec_flags, /*x_is_i8=*/false);
+    if (prec_st != FTQ_OK) return prec_st;
+    if ((prec_flags & FTQ_PREC_STRICT_I8) != 0u && (!ta.is_pt || (dual && !tg.is_pt))) {
+        return FTQ_ERROR_UNSUPPORTED;
     }
+    const uint32_t exec_mode = FTQ_EXEC_MODE(prec_flags);
 
     const uint32_t n_tokens = desc->n_tokens;
     const uint32_t top_k = desc->top_k;
@@ -3802,7 +3802,9 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
         const bool same_moe_rot = !any_pt && (!dual || same_moe_in_rotation(ta, tg));
         const bool packed_ok = !is_packed || (out_rows % 16u) == 0u;
         const bool pc_ok = !dual || (tg.pc_max == ta.pc_max);
-        const bool allow_grouped_count = (n_pairs > ta.max_slots || n_tokens >= 16u);
+        const bool allow_grouped_count = (exec_mode == FTQ_EXEC_DECODE) ? false
+                                       : ((exec_mode == FTQ_EXEC_PREFILL) ? (n_pairs >= 1u)
+                                       : (n_pairs > ta.max_slots || n_tokens >= 16u));
         const bool can_w8a8 = !any_pt && ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && allow_grouped_count &&
                               br::ctx_has_tensor_ops(ctx) && ta.all_w8a8_eligible && (!dual || tg.all_w8a8_eligible) &&
                               (ta.pc_max <= br::kMaxW8A8K);
@@ -3852,7 +3854,8 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
             if (!e) return FTQ_ERROR_BACKEND;
             const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
             const auto &moe_pipes = glu ? pp->moeGemvGlu : pp->moeGemv;
-            const uint32_t vi = splitk_variant(moe_pipes, n_tr * n_pairs, ta.pc_max / 16u);
+            const uint32_t pairs_for_split = (exec_mode == FTQ_EXEC_DECODE) ? top_k : n_pairs;
+            const uint32_t vi = splitk_variant(moe_pipes, n_tr * pairs_for_split, ta.pc_max / 16u);
             const uint32_t nsg = 4u << vi;
             [e setComputePipelineState:moe_pipes[vi]];
             bind_moe_table(e, ta, 0u);
@@ -4361,9 +4364,12 @@ ftq_status metal_encode_moe_gemm_f32_weighted_reduce(
     }
     const uint32_t flags = desc->flags;
     const uint32_t prec_flags = desc->prec_flags;
-    if (flags != 0u || (prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u) {
+    ftq_status prec_st = ftq_internal::validate_exec_and_prec_flags(prec_flags, /*x_is_i8=*/false);
+    if (prec_st != FTQ_OK) return prec_st;
+    if (flags != 0u || (prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
+    const uint32_t exec_mode = FTQ_EXEC_MODE(prec_flags);
     if (desc->y_slot_stride_bytes != 0ull || desc->y_token_stride_bytes != 0ull) return FTQ_ERROR_INVALID_ARG;
     br::MoeTableView ta{};
     if (!ctx || !br::moe_table_view(ctx, tbl, &ta)) return FTQ_ERROR_INVALID_ARG;
@@ -4509,8 +4515,9 @@ ftq_status metal_encode_moe_gemm_f32_weighted_reduce(
         if (!get_pipes(st, dev, mkey, &pp)) return FTQ_ERROR_BACKEND;
 
         const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
+        const uint32_t tokens_for_split = (exec_mode == FTQ_EXEC_DECODE) ? 1u : n_tokens;
         uint32_t vi = 0u;
-        if (uint64_t(n_tr) * uint64_t(n_tokens) * 8ull < 2048ull && pp->moeReduce[1] &&
+        if (uint64_t(n_tr) * uint64_t(tokens_for_split) * 8ull < 2048ull && pp->moeReduce[1] &&
             pp->moeReduce[1].maxTotalThreadsPerThreadgroup >= 512u) {
             vi = 1u;
         }

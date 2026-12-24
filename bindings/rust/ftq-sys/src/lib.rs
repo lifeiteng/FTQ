@@ -156,6 +156,16 @@ pub const FTQ_PREC_ALLOW_FP16: u32 = 1 << 0;
 pub const FTQ_PREC_ALLOW_W8A8: u32 = 1 << 1;
 pub const FTQ_PREC_STRICT_I8: u32 = 1 << 2;
 
+pub const FTQ_EXEC_MODE_SHIFT: u32 = 4;
+pub const FTQ_EXEC_MODE_MASK: u32 = 3 << FTQ_EXEC_MODE_SHIFT;
+pub const FTQ_EXEC_AUTO: u32 = 0 << FTQ_EXEC_MODE_SHIFT;
+pub const FTQ_EXEC_DECODE: u32 = 1 << FTQ_EXEC_MODE_SHIFT;
+pub const FTQ_EXEC_PREFILL: u32 = 2 << FTQ_EXEC_MODE_SHIFT;
+
+pub const fn ftq_exec_mode(prec_flags: u32) -> u32 {
+    prec_flags & FTQ_EXEC_MODE_MASK
+}
+
 pub const FTQ_OP_LINEAR: u32 = 1;
 pub const FTQ_OP_MOE_ROUTED: u32 = 2;
 pub const FTQ_OP_MOE_GROUPED: u32 = 3;

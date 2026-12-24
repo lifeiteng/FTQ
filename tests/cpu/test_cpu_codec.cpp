@@ -1037,5 +1037,202 @@ int ftq_test_cpu_codec(void) {
         printf("[PASS] 13. ftq_blob_read_nocrc, ftq_moe_class_desc_from_header & workspace dual-GLU verified\n");
     }
 
+    /* 14. Explicit execution_mode contract (FTQ_EXEC_AUTO / DECODE / PREFILL) & 0-ULP batch invariance */
+    {
+        CHECK(FTQ_EXEC_AUTO == 0u && FTQ_EXEC_DECODE == (1u << 4) && FTQ_EXEC_PREFILL == (2u << 4),
+              "FTQ_EXEC_* bit positions");
+        CHECK(FTQ_EXEC_MODE(FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8) == FTQ_EXEC_DECODE,
+              "FTQ_EXEC_MODE extracts bits 4..5");
+
+        ftq_ctx *ctx = nullptr;
+        CHECK(ftq_ctx_create_cpu(nullptr, &ctx) == FTQ_OK && ctx != nullptr, "14 cpu ctx");
+        ftq_cmd cmd = ftq_cmd_cpu(nullptr, nullptr, 1u, ftq_buf_null());
+
+        const uint32_t R = 32u, C = 64u;
+        std::vector<float> W((size_t)R * C), Wg((size_t)R * C);
+        for (size_t i = 0; i < W.size(); ++i) {
+            W[i] = 0.35f * std::sin((float)(i * 5 + 3));
+            Wg[i] = 0.30f * std::cos((float)(i * 7 + 1));
+        }
+        auto eu = ftq::encode_f32(W.data(), R, C, FTQ_BPW_3_000, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool);
+        auto eg = ftq::encode_f32(Wg.data(), R, C, FTQ_BPW_3_000, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool);
+        ftq_tensor tv_u = eu.view(), tv_g = eg.view();
+
+        ftq_weight_bind_desc bdu{}, bdg{};
+        ftq_weight_bind_desc_init(&bdu);
+        bdu.flags = FTQ_BIND_FROM_HOST_TENSOR;
+        bdu.host_tensor = &tv_u;
+        ftq_weight_bind_desc_init(&bdg);
+        bdg.flags = FTQ_BIND_FROM_HOST_TENSOR;
+        bdg.host_tensor = &tv_g;
+        ftq_weight *wu = nullptr, *wg = nullptr;
+        CHECK(ftq_weight_bind(ctx, &bdu, &wu) == FTQ_OK && ftq_weight_bind(ctx, &bdg, &wg) == FTQ_OK, "14 bind trellis");
+
+        /* Also bind an MXFP4 pass-through weight to verify pt_resolve_prec parity */
+        ftq_format mx_fmt{};
+        ftq_format_init_mxfp4(&mx_fmt, R, C);
+        std::vector<uint8_t> mx_pl((size_t)R * (C / 2u), 0x23u);
+        std::vector<uint8_t> mx_sc((size_t)R * (C / 32u), 127u);
+        ftq_section_spans mx_sp{};
+        mx_sp.payload = mx_pl.data(); mx_sp.payload_bytes = mx_pl.size();
+        mx_sp.scales = mx_sc.data(); mx_sp.scales_bytes = mx_sc.size();
+        ftq_tensor tv_mx{};
+        CHECK(ftq_tensor_from_sections(&mx_fmt, &mx_sp, &tv_mx) == FTQ_OK, "14 mx tensor");
+        ftq_weight_bind_desc bdm{};
+        ftq_weight_bind_desc_init(&bdm);
+        bdm.flags = FTQ_BIND_FROM_HOST_TENSOR;
+        bdm.host_tensor = &tv_mx;
+        ftq_weight *wmx = nullptr;
+        CHECK(ftq_weight_bind(ctx, &bdm, &wmx) == FTQ_OK, "14 bind mx");
+
+        std::vector<float> x16(16u * C), y16(16u * R);
+        for (size_t i = 0; i < x16.size(); ++i) x16[i] = 0.25f * std::sin((float)(i * 11 + 2));
+
+        for (ftq_weight *wt : {wu, wmx}) {
+            ftq_linear_op lop{};
+            ftq_linear_op_init(&lop);
+            lop.batch = 4u;
+            lop.x_dtype = FTQ_DTYPE_F32;
+            lop.y_dtype = FTQ_DTYPE_F32;
+            lop.x = ftq_buf_ptr(x16.data(), 4u * C * sizeof(float));
+            lop.y = ftq_buf_ptr(y16.data(), 4u * R * sizeof(float));
+            ftq_op_check_arg ca{};
+            ftq_op_check_arg_init(&ca, FTQ_OP_LINEAR);
+            ca.weight = wt;
+            ca.op_desc = &lop;
+            ftq_op_requirements rq{};
+            ftq_op_requirements_init(&rq);
+
+            /* Reserved (3 << 4) -> FTQ_ERROR_UNSUPPORTED */
+            lop.prec_flags = FTQ_EXEC_MODE_MASK;
+            CHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                  rq.reject_reason == FTQ_ERROR_UNSUPPORTED, "14 op_check rejects reserved exec mode 3");
+            CHECK(ftq_linear(ctx, &cmd, wt, &lop) == FTQ_ERROR_UNSUPPORTED,
+                  "14 ftq_linear rejects reserved exec mode 3");
+
+            /* Contradictory FTQ_EXEC_DECODE | STRICT_I8 | ALLOW_W8A8 on F32 -> FTQ_ERROR_INVALID_ARG */
+            lop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+            CHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                  rq.reject_reason == FTQ_ERROR_INVALID_ARG, "14 op_check rejects EXEC_DECODE|STRICT_I8 on F32");
+            CHECK(ftq_linear(ctx, &cmd, wt, &lop) == FTQ_ERROR_INVALID_ARG,
+                  "14 ftq_linear rejects EXEC_DECODE|STRICT_I8 on F32");
+
+            /* 0-ULP batch invariance M=1 vs M in {2, 5, 8, 16} under EXEC_DECODE and EXEC_PREFILL */
+            for (uint32_t pf : {FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8,
+                                FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8}) {
+                lop.prec_flags = pf;
+                CHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 1u, "14 op_check supports exec mode");
+                std::vector<float> y_single(16u * R, 0.0f);
+                for (uint32_t m = 0; m < 16u; ++m) {
+                    ftq_linear_op l1 = lop;
+                    l1.batch = 1u;
+                    l1.x = ftq_buf_ptr(x16.data() + (size_t)m * C, C * sizeof(float));
+                    l1.y = ftq_buf_ptr(y_single.data() + (size_t)m * R, R * sizeof(float));
+                    CHECK(ftq_linear(ctx, &cmd, wt, &l1) == FTQ_OK, "14 M=1 linear");
+                }
+                for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                    std::fill(y16.begin(), y16.end(), -99.0f);
+                    lop.batch = M;
+                    lop.x = ftq_buf_ptr(x16.data(), (size_t)M * C * sizeof(float));
+                    lop.y = ftq_buf_ptr(y16.data(), (size_t)M * R * sizeof(float));
+                    CHECK(ftq_linear(ctx, &cmd, wt, &lop) == FTQ_OK, "14 batched linear");
+                    CHECK(std::memcmp(y16.data(), y_single.data(), (size_t)M * R * sizeof(float)) == 0,
+                          "14 CPU 0-ULP batch invariance");
+                }
+            }
+        }
+
+        /* MoE routed & grouped contract validation on CPU */
+        uint64_t bsz = 0u;
+        CHECK(ftq_blob_size(&tv_u, &bsz) == FTQ_OK, "14 moe blob_size");
+        const size_t stride = (size_t)((bsz + 7ull) & ~7ull);
+        std::vector<uint8_t> mblobs(2u * stride + 8u, 0u);
+        uint8_t *mb = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(mblobs.data()) + 7u) & ~uintptr_t(7u));
+        uint64_t w0 = 0u, w1 = 0u;
+        CHECK(ftq_blob_write(&tv_u, mb, bsz, &w0) == FTQ_OK &&
+              ftq_blob_write(&tv_g, mb + stride, bsz, &w1) == FTQ_OK, "14 moe blob_write");
+        ftq_moe_part_desc pd{};
+        ftq_moe_part_desc_init(&pd);
+        pd.base = ftq_buf_ptr(mb, 2u * stride);
+        pd.stride_bytes = stride;
+        ftq_moe_table_desc td{};
+        ftq_moe_table_desc_init(&td);
+        td.mode = FTQ_MOE_TABLE_STATIC;
+        td.n_slots = 2u;
+        td.n_parts = 1u;
+        td.parts = &pd;
+        ftq_moe_table *mtbl = nullptr;
+        CHECK(ftq_moe_table_create(ctx, &td, &mtbl) == FTQ_OK, "14 moe table");
+
+        int32_t ids[10] = {0, 1, 1, 0, 0, 0, 1, 1, 0, 1};
+        std::vector<float> ym(10u * R, 0.0f);
+        ftq_moe_routed_op rop{};
+        ftq_moe_routed_op_init(&rop);
+        rop.n_tokens = 5u;
+        rop.top_k = 2u;
+        rop.n_x_slots = 1u;
+        rop.ids = ftq_buf_ptr(ids, sizeof(ids));
+        rop.x = ftq_buf_ptr(x16.data(), 5u * C * sizeof(float));
+        rop.y = ftq_buf_ptr(ym.data(), ym.size() * sizeof(float));
+        ftq_op_check_arg rca{};
+        ftq_op_check_arg_init(&rca, FTQ_OP_MOE_ROUTED);
+        rca.moe_proj = ftq_proj(mtbl, 0u);
+        rca.op_desc = &rop;
+        ftq_op_requirements rrq{};
+        ftq_op_requirements_init(&rrq);
+        rop.prec_flags = FTQ_EXEC_MODE_MASK;
+        CHECK(ftq_op_check(ctx, &rca, &rrq) == FTQ_OK && rrq.supported == 0u &&
+              rrq.reject_reason == FTQ_ERROR_UNSUPPORTED, "14 moe_routed op_check rejects mode 3");
+        CHECK(ftq_moe_routed(ctx, &cmd, ftq_proj(mtbl, 0u), &rop) == FTQ_ERROR_UNSUPPORTED,
+              "14 moe_routed rejects mode 3");
+        rop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+        CHECK(ftq_op_check(ctx, &rca, &rrq) == FTQ_OK && rrq.supported == 0u &&
+              rrq.reject_reason == FTQ_ERROR_INVALID_ARG, "14 moe_routed op_check rejects DECODE|STRICT_I8");
+        CHECK(ftq_moe_routed(ctx, &cmd, ftq_proj(mtbl, 0u), &rop) == FTQ_ERROR_INVALID_ARG,
+              "14 moe_routed rejects DECODE|STRICT_I8");
+        rop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8;
+        CHECK(ftq_op_check(ctx, &rca, &rrq) == FTQ_OK && rrq.supported == 1u &&
+              ftq_moe_routed(ctx, &cmd, ftq_proj(mtbl, 0u), &rop) == FTQ_OK, "14 moe_routed DECODE ok");
+
+        uint64_t gptrs[2] = {(uint64_t)(uintptr_t)mb, (uint64_t)(uintptr_t)(mb + stride)};
+        uint32_t gstarts[3] = {0u, 2u, 4u};
+        uint32_t etok[4] = {0u, 1u, 2u, 3u}, edst[4] = {0u, 1u, 2u, 3u};
+        ftq_moe_grouped_op gop{};
+        ftq_moe_grouped_op_init(&gop);
+        gop.route_mem_domain = FTQ_ROUTE_DOMAIN_HOST_CSR;
+        gop.max_groups = 2u;
+        gop.host_n_groups = 2u;
+        gop.max_entries = 4u;
+        gop.x_rows = 4u;
+        gop.y_rows = 4u;
+        gop.group_ptrs = ftq_buf_ptr(gptrs, sizeof(gptrs));
+        gop.group_starts = ftq_buf_ptr(gstarts, sizeof(gstarts));
+        gop.entry_tok = ftq_buf_ptr(etok, sizeof(etok));
+        gop.entry_dst = ftq_buf_ptr(edst, sizeof(edst));
+        gop.x = ftq_buf_ptr(x16.data(), 4u * C * sizeof(float));
+        gop.y = ftq_buf_ptr(ym.data(), 4u * R * sizeof(float));
+        ftq_op_check_arg gca{};
+        ftq_op_check_arg_init(&gca, FTQ_OP_MOE_GROUPED);
+        gca.op_desc = &gop;
+        gop.prec_flags = FTQ_EXEC_MODE_MASK;
+        CHECK(ftq_op_check(ctx, &gca, &rrq) == FTQ_OK && rrq.supported == 0u &&
+              rrq.reject_reason == FTQ_ERROR_UNSUPPORTED, "14 moe_grouped op_check rejects mode 3");
+        CHECK(ftq_moe_grouped(ctx, &cmd, &gop) == FTQ_ERROR_UNSUPPORTED, "14 moe_grouped rejects mode 3");
+        gop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+        CHECK(ftq_op_check(ctx, &gca, &rrq) == FTQ_OK && rrq.supported == 0u &&
+              rrq.reject_reason == FTQ_ERROR_INVALID_ARG, "14 moe_grouped op_check rejects DECODE|STRICT_I8");
+        CHECK(ftq_moe_grouped(ctx, &cmd, &gop) == FTQ_ERROR_INVALID_ARG, "14 moe_grouped rejects DECODE|STRICT_I8");
+        gop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8;
+        CHECK(ftq_op_check(ctx, &gca, &rrq) == FTQ_OK && rrq.supported == 1u &&
+              ftq_moe_grouped(ctx, &cmd, &gop) == FTQ_OK, "14 moe_grouped DECODE ok");
+
+        ftq_moe_table_destroy(mtbl);
+        ftq_weight_destroy(wmx);
+        ftq_weight_destroy(wg);
+        ftq_weight_destroy(wu);
+        ftq_ctx_destroy(ctx);
+        printf("[PASS] 14. FTQ_EXEC_* contract validation & CPU 0-ULP batch invariance verified\n");
+    }
+
     return 0;
 }

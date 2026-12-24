@@ -147,7 +147,7 @@ To store multi-layer models natively for **vLLM, SGLang, TensorRT-LLM, MLX, Cand
 - `__metadata__["ftq.schema"] = "1"`
 - `__metadata__["ftq.manifest"]` = UTF-8 JSON string mapping each logical weight name `<name>` to:
   - `format_version` (`1`), `logical_shape: [rows, cols]`, `flags`, `rate_q3`, `scale_kind`, `lut_kind`, `lut_id`, `lut_version`, `fine_delta_bits` (exact IEEE-754 `uint32` bit pattern of `fine_delta`), `components` (map of section role to exact safetensors key), and optional `shard` (`{global_shape, offset, rotation_scope}`).
-- Physical safetensors components (packed contiguously with zero inter-tensor gaps and zero trailing file padding per the official Safetensors specification; `SafetensorsWriter` space-pads (`0x20`) the UTF-8 JSON header so the data section starts on a **16-byte** file offset, while conforming readers accept any valid `header_len`):
+- Physical safetensors components (packed contiguously with zero inter-tensor gaps and zero trailing file padding per the official Safetensors specification; `SafetensorsWriter` space-pads (`0x20`) the UTF-8 JSON header to `header_align=16384` by default—configurable to any power-of-two in `[16, 1048576]`, passing `16` for legacy 16-byte layout—so `data_base = 8 + header_len` is **16 KiB (`16,384`-byte)** page-aligned for zero-copy `mmap`, while conforming readers accept any valid `header_len`):
   - `<name>.ftq.payload` (`U8[payload_bytes]`)
   - `<name>.ftq.scales` (`F16[padded_rows]` or `F32[padded_rows]`)
   - `<name>.ftq.lut` (`I8[M, 2]` or `F16[M, 2]`, present iff `FTQ_FLAG_CUSTOM_LUT`)

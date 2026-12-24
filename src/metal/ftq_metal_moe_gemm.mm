@@ -73,7 +73,10 @@ static ftq_status encode_pt_moe_gemm_f32_impl(
     const bool w8a8_pipe_ok = c->hasTensor && (c->ptMoePrepSortedI8 != nil) &&
                               ((tbl->pt_kind == FTQ_PT_E2M1_MXFP4) ? (c->ptMoeGroupedW8A8Mxfp4Tensor != nil)
                                                                    : (c->ptMoeGroupedW8A8Nvfp4Tensor != nil));
-    const bool grouped_batch = (n_pairs > tbl->max_slots || n_tokens >= 16u);
+    const uint32_t exec_mode = FTQ_EXEC_MODE(prec_flags);
+    const bool grouped_batch = (exec_mode == FTQ_EXEC_DECODE) ? false
+                             : ((exec_mode == FTQ_EXEC_PREFILL) ? (n_pairs >= 1u)
+                             : (n_pairs > tbl->max_slots || n_tokens >= 16u));
 
     MetalPtExecPlan plan{};
     ftq_status pst = metal_pt_resolve_plan(
@@ -381,10 +384,13 @@ static ftq_status encode_moe_gemm_f32_impl(
     }
     const uint32_t flags = desc->flags;
     const uint32_t prec_flags = desc->prec_flags;
+    ftq_status prec_st = ftq_internal::validate_exec_and_prec_flags(prec_flags, /*x_is_i8=*/false);
+    if (prec_st != FTQ_OK) return prec_st;
     if ((flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT)) != 0u ||
-        (prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u) {
+        (prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
+    const uint32_t exec_mode = FTQ_EXEC_MODE(prec_flags);
     const bool keep_rot_out = (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
     if (keep_rot_out && (raw_out || !tbl->shared_rot_out)) return FTQ_ERROR_UNSUPPORTED;
 
@@ -837,10 +843,11 @@ static ftq_status encode_moe_gemm_f32_impl(
             Pipeline gemv_pipe = fuse_moe_rot_in
                                      ? (tbl->uniform_rate ? tbl->moe_gemv_uniform : c->moeGemmF32Pairs)
                                      : (tbl->uniform_rate ? tbl->moe_gemv_uniform_norot : c->moeGemmF32PairsNorot);
-            unsigned gemv_threads = moe_gemv_split_threads(gemv_pipe, tbl->pc_max / 16u, gemv_x * n_pairs);
-            if (!fuse_moe_rot_in && tbl->uniform_rate && gemv_x >= 16u && n_pairs >= 4u) {
+            const uint32_t pairs_for_split = (exec_mode == FTQ_EXEC_DECODE) ? top_k : n_pairs;
+            unsigned gemv_threads = moe_gemv_split_threads(gemv_pipe, tbl->pc_max / 16u, gemv_x * pairs_for_split);
+            if (!fuse_moe_rot_in && tbl->uniform_rate && gemv_x >= 16u && pairs_for_split >= 4u) {
                 const uint32_t r4_x = (gemv_x + 3u) / 4u;
-                const uint32_t r4_groups = r4_x * n_pairs;
+                const uint32_t r4_groups = r4_x * pairs_for_split;
                 const uint32_t k_tiles = tbl->pc_max / 16u;
                 if (tbl->moe_gemv_uniform_norot_r4_s8 && r4_groups * 4u <= 1024u && k_tiles >= 8u) {
                     gemv_pipe = tbl->moe_gemv_uniform_norot_r4_s8;

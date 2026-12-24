@@ -9,13 +9,16 @@
 #include "metal/test_metal_v2_helpers.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <sys/mman.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #define MCHECK(cond, msg)                                                                   \
@@ -5329,6 +5332,723 @@ int ftq_test_metal_interop(void) {
             ftq_moe_table_destroy(mtbl);
             ftq_weight_destroy(wv);
             std::printf("[PASS] 19. Metal v2 buffer bounds, WR stride & retained cmd validation verified\n");
+        }
+
+        /* 20. Safetensors 16 KiB header mmap + zero-copy FTQ_BIND_FROM_SECTIONS & host nocopy */
+        {
+            const long ps_raw = ::sysconf(_SC_PAGESIZE);
+            MCHECK(ps_raw > 0 && (ps_raw & (ps_raw - 1L)) == 0L, "valid OS page size");
+            const size_t page_sz = (size_t)ps_raw;
+
+            const ftq_encode_opts fast_eo = fast_metal_encode_opts();
+            const uint32_t R = 32u, C = 128u;
+            std::vector<float> W_up(R * C), W_gate(R * C), W_rt(7u * 128u), x_vec(4u * C);
+            for (size_t i = 0; i < W_up.size(); ++i) {
+                W_up[i] = 0.3f * std::sin((float)(i * 3 + 1));
+                W_gate[i] = 0.25f * std::cos((float)(i * 5 + 2));
+            }
+            for (size_t i = 0; i < W_rt.size(); ++i) W_rt[i] = 0.4f * std::sin((float)(i * 7 + 3));
+            for (size_t i = 0; i < x_vec.size(); ++i) x_vec[i] = 0.2f * std::cos((float)(i * 11 + 1));
+
+            ftq_encode_opts shared_eo = fast_eo;
+            shared_eo.sign_seed = 0xCAFEBABE12345678ull;
+            auto enc_up = ftq::encode_f32(W_up.data(), R, C, 24u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &shared_eo);
+            auto enc_gate = ftq::encode_f32(W_gate.data(), R, C, 24u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &shared_eo);
+            auto enc_rt = ftq::encode_f32(W_rt.data(), 7u, 128u, 16u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128,
+                                          FTQ_QUALITY_FAST, &pool, &shared_eo);
+            MCHECK(enc_up.signs_in == enc_gate.signs_in, "shared signs_in match");
+
+            /* Also build an odd-tail MXFP4 pass-through tensor (3 x 34 -> payload 51 B, scales 6 B) + FP8 F16-scale tensor */
+            ftq_format fmt_mx{}, fmt_fp8{};
+            ftq_format_init_mxfp4(&fmt_mx, 3u, 34u);
+            std::vector<uint8_t> mx_pl(3u * 17u, 0x27u); /* +6.0, +1.0 */
+            std::vector<uint8_t> mx_sc(3u * 2u, 127u);   /* 1.0 */
+            ftq_format_init_fp8(&fmt_fp8, 4u, 32u, FTQ_SCALE_FP16, 1u, 0u);
+            std::vector<uint8_t> fp8_pl(4u * 32u, 0x38u); /* 1.0 */
+            std::vector<uint16_t> fp8_sc(4u, 0x4000u);    /* 2.0h */
+
+            /* Assemble a synthetic 16 KiB-header Safetensors-style shard on disk (unaligned odd EOF, NO tail padding!):
+             *   [0 .. 16384): 8-byte hdr_len + space-padded JSON header
+             *   [16384 .. ):  4B-aligned payloads -> 2B-aligned F16 scales -> 1B shared signs & MXFP4 odd tail (51 B) */
+            const size_t kHdrTotal = std::max<size_t>(16384u, page_sz);
+            std::vector<uint8_t> shard(kHdrTotal, 0x20u);
+            const uint64_t hdr_len_le = (uint64_t)(kHdrTotal - 8u);
+            std::memcpy(shard.data(), &hdr_len_le, 8u);
+            shard[8] = '{';
+            shard[9] = '}';
+
+            auto append_bytes = [&](const void *src, size_t len) -> size_t {
+                const size_t off = shard.size();
+                const auto *p = static_cast<const uint8_t *>(src);
+                shard.insert(shard.end(), p, p + len);
+                return off;
+            };
+            const size_t off_up_pl   = append_bytes(enc_up.payload.data(), enc_up.payload.size());
+            const size_t off_gate_pl = append_bytes(enc_gate.payload.data(), enc_gate.payload.size());
+            const size_t off_rt_pl   = append_bytes(enc_rt.payload.data(), enc_rt.payload.size());
+            MCHECK((off_up_pl & 3u) == 0u && (off_gate_pl & 3u) == 0u && (off_rt_pl & 3u) == 0u, "4B payload offsets");
+
+            const size_t off_up_sc   = append_bytes(enc_up.scales.data(), enc_up.scales.size());
+            const size_t off_gate_sc = append_bytes(enc_gate.scales.data(), enc_gate.scales.size());
+            const size_t off_rt_sc   = append_bytes(enc_rt.scales.data(), enc_rt.scales.size());
+            const size_t off_fp8_sc  = append_bytes(fp8_sc.data(), fp8_sc.size() * sizeof(uint16_t));
+            MCHECK((off_fp8_sc & 1u) == 0u, "2B FP16 scale offset");
+
+            /* Shared signs + 1B payloads placed in 1B bucket (including odd offsets!) */
+            const size_t off_fp8_pl     = append_bytes(fp8_pl.data(), fp8_pl.size());
+            const size_t off_mx_pl      = append_bytes(mx_pl.data(), mx_pl.size()); /* 51 B odd! */
+            const size_t off_mx_sc      = append_bytes(mx_sc.data(), mx_sc.size()); /* odd offset! */
+            const size_t off_sh_sin     = append_bytes(enc_up.signs_in.data(), enc_up.signs_in.size()); /* odd offset! */
+            const size_t off_up_sout    = append_bytes(enc_up.signs_out.data(), enc_up.signs_out.size());
+            const size_t off_gate_sout  = append_bytes(enc_gate.signs_out.data(), enc_gate.signs_out.size());
+            const size_t off_rt_sin     = append_bytes(enc_rt.signs_in.data(), enc_rt.signs_in.size());
+            MCHECK((off_sh_sin & 1u) == 1u && (shard.size() % page_sz) != 0u, "odd sign offset & unpadded EOF");
+
+            /* 20a. Direct shared MTLBuffer FTQ_BIND_FROM_SECTIONS zero-copy vs FTQ_BIND_COPY check */
+            id<MTLBuffer> mem_shard = [dev newBufferWithBytes:shard.data()
+                                                       length:shard.size()
+                                                      options:MTLResourceStorageModeShared];
+            MCHECK(mem_shard != nil, "alloc mem_shard");
+            ftq_sections sec_up{};
+            ftq_sections_init(&sec_up);
+            sec_up.payload   = ftq_buf_mtl((__bridge void *)mem_shard, off_up_pl, enc_up.payload.size());
+            sec_up.scales    = ftq_buf_mtl((__bridge void *)mem_shard, off_up_sc, enc_up.scales.size());
+            sec_up.signs_in  = ftq_buf_mtl((__bridge void *)mem_shard, off_sh_sin, enc_up.signs_in.size());
+            sec_up.signs_out = ftq_buf_mtl((__bridge void *)mem_shard, off_up_sout, enc_up.signs_out.size());
+
+            ftq_weight_bind_desc bsec_zc{};
+            ftq_weight_bind_desc_init(&bsec_zc);
+            bsec_zc.flags = FTQ_BIND_FROM_SECTIONS;
+            bsec_zc.fmt = &enc_up.fmt;
+            bsec_zc.sections = &sec_up;
+            ftq_weight *w_up_zc = nullptr;
+            MCHECK(ftq_weight_bind(ctx, &bsec_zc, &w_up_zc) == FTQ_OK && w_up_zc != nullptr,
+                   "FTQ_BIND_FROM_SECTIONS zero-copy bind");
+
+            ftq_weight_info wi_zc{};
+            ftq_weight_info_init(&wi_zc);
+            MCHECK(ftq_weight_get_info(w_up_zc, &wi_zc) == FTQ_OK, "get_info zero-copy");
+            MCHECK(wi_zc.signs_in.handle == (uint64_t)(uintptr_t)(__bridge void *)mem_shard &&
+                   wi_zc.signs_in.offset == off_sh_sin,
+                   "FTQ_BIND_FROM_SECTIONS (!COPY) retains caller signs_in MTLBuffer + exact odd offset");
+            MCHECK(wi_zc.signs_out.handle == (uint64_t)(uintptr_t)(__bridge void *)mem_shard &&
+                   wi_zc.signs_out.offset == off_up_sout,
+                   "FTQ_BIND_FROM_SECTIONS (!COPY) retains caller signs_out MTLBuffer + offset");
+
+            ftq_weight_bind_desc bsec_cp = bsec_zc;
+            bsec_cp.flags = FTQ_BIND_FROM_SECTIONS | FTQ_BIND_COPY;
+            ftq_weight *w_up_cp = nullptr;
+            MCHECK(ftq_weight_bind(ctx, &bsec_cp, &w_up_cp) == FTQ_OK && w_up_cp != nullptr,
+                   "FTQ_BIND_FROM_SECTIONS | FTQ_BIND_COPY bind");
+            ftq_weight_info wi_cp{};
+            ftq_weight_info_init(&wi_cp);
+            MCHECK(ftq_weight_get_info(w_up_cp, &wi_cp) == FTQ_OK, "get_info copy");
+            MCHECK(wi_cp.signs_in.handle != (uint64_t)(uintptr_t)(__bridge void *)mem_shard &&
+                   wi_cp.signs_in.offset == 0u,
+                   "FTQ_BIND_FROM_SECTIONS | FTQ_BIND_COPY allocates independent MTLBuffer");
+
+            /* Mutate backing mem_shard payload after binding to prove w_up_zc reads mem_shard zero-copy while w_up_cp is isolated */
+            std::vector<float> dec_before(R * C), dec_zc_mut(R * C), dec_cp_mut(R * C);
+            MCHECK(ftq_metal_decode_f32(ctx, w_up_zc, dec_before.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "decode before mut");
+            uint8_t *mut_pl = static_cast<uint8_t *>(mem_shard.contents) + off_up_pl;
+            for (size_t k = 0; k < 64u && k < enc_up.payload.size(); ++k) mut_pl[k] ^= 0xFFu;
+            MCHECK(ftq_metal_decode_f32(ctx, w_up_zc, dec_zc_mut.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "decode zc after mut");
+            MCHECK(ftq_metal_decode_f32(ctx, w_up_cp, dec_cp_mut.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "decode cp after mut");
+            MCHECK(std::memcmp(dec_before.data(), dec_cp_mut.data(), R * C * sizeof(float)) == 0,
+                   "FTQ_BIND_COPY isolated from source MTLBuffer mutation");
+            MCHECK(std::memcmp(dec_before.data(), dec_zc_mut.data(), R * C * sizeof(float)) != 0,
+                   "FTQ_BIND_FROM_SECTIONS (!COPY) reads payload zero-copy from caller MTLBuffer");
+            ftq_weight_destroy(w_up_zc);
+            ftq_weight_destroy(w_up_cp);
+
+            /* Misaligned trellis payload offset (mod 4 != 0) & misaligned FP16 PT scales offset (mod 2 != 0) rejected */
+            ftq_sections sec_bad_pl = sec_up;
+            sec_bad_pl.payload = ftq_buf_mtl((__bridge void *)mem_shard, off_up_pl + 2u, enc_up.payload.size());
+            ftq_weight_bind_desc bbad = bsec_zc;
+            bbad.sections = &sec_bad_pl;
+            ftq_weight *w_bad = nullptr;
+            MCHECK(ftq_weight_bind(ctx, &bbad, &w_bad) == FTQ_ERROR_BAD_ALIGNMENT && w_bad == nullptr,
+                   "misaligned trellis payload offset rejected");
+
+            ftq_sections sec_bad_pt{};
+            ftq_sections_init(&sec_bad_pt);
+            sec_bad_pt.payload = ftq_buf_mtl((__bridge void *)mem_shard, off_fp8_pl, fp8_pl.size());
+            sec_bad_pt.scales  = ftq_buf_mtl((__bridge void *)mem_shard, off_fp8_sc + 1u, fp8_sc.size() * sizeof(uint16_t));
+            bbad.fmt = &fmt_fp8;
+            bbad.sections = &sec_bad_pt;
+            MCHECK(ftq_weight_bind(ctx, &bbad, &w_bad) == FTQ_ERROR_BAD_ALIGNMENT && w_bad == nullptr,
+                   "misaligned FP16 passthrough scales offset rejected");
+
+            /* 20b. Write unpadded shard file to disk and test ftq_metal_buffer_from_mmap_file (offset=0 & offset=kHdrTotal) */
+            char tmp_tmpl[] = "/tmp/ftq_metal_st_mmap_XXXXXX";
+            const int tfd = ::mkstemp(tmp_tmpl);
+            MCHECK(tfd >= 0, "mkstemp shard");
+            size_t wr_off = 0u;
+            while (wr_off < shard.size()) {
+                ssize_t nw = ::write(tfd, shard.data() + wr_off, shard.size() - wr_off);
+                if (nw <= 0) { ::close(tfd); ::unlink(tmp_tmpl); MCHECK(false, "write shard"); }
+                wr_off += (size_t)nw;
+            }
+            ::close(tfd);
+
+            void *bad_mmap_buf = nullptr;
+            uint64_t bad_mapped = 99u;
+            MCHECK(ftq_metal_buffer_from_mmap_file(ctx, tmp_tmpl, 16u, 0u, &bad_mmap_buf, &bad_mapped) == FTQ_ERROR_BAD_ALIGNMENT &&
+                   bad_mmap_buf == nullptr && bad_mapped == 0u,
+                   "unaligned file_offset rejected by ftq_metal_buffer_from_mmap_file");
+            MCHECK(ftq_metal_buffer_from_mmap_file(ctx, tmp_tmpl, 0u, shard.size() + 1u, &bad_mmap_buf, nullptr) == FTQ_ERROR_BUFFER_TOO_SMALL &&
+                   bad_mmap_buf == nullptr,
+                   "out-of-range length rejected by ftq_metal_buffer_from_mmap_file");
+
+            /* Map ONLY the data section starting at page-aligned file_offset = kHdrTotal (16 KiB)! */
+            void *data_mtl_buf = nullptr;
+            uint64_t mapped_bytes = 0u;
+            const uint64_t expected_data_bytes = shard.size() - kHdrTotal;
+            ftq_status mst = ftq_metal_buffer_from_mmap_file(ctx, tmp_tmpl, (uint64_t)kHdrTotal, 0u,
+                                                             &data_mtl_buf, &mapped_bytes);
+            ::unlink(tmp_tmpl);
+            MCHECK(mst == FTQ_OK && data_mtl_buf != nullptr && mapped_bytes == expected_data_bytes,
+                   "ftq_metal_buffer_from_mmap_file at 16 KiB data_base succeeded with exact unpadded byte count");
+            id<MTLBuffer> dbuf_obj = (__bridge id<MTLBuffer>)data_mtl_buf;
+            MCHECK((dbuf_obj.length % page_sz) == 0u && dbuf_obj.length >= expected_data_bytes,
+                   "mmap MTLBuffer length rounded up to VM page multiple");
+
+            auto data_slice = [&](size_t file_off, size_t len) -> ftq_buf {
+                return ftq_buf_mtl(data_mtl_buf, file_off - kHdrTotal, len);
+            };
+            ftq_sections dsec_up{}, dsec_gate{}, dsec_rt{}, dsec_mx{}, dsec_fp8{};
+            ftq_sections_init(&dsec_up);
+            dsec_up.payload   = data_slice(off_up_pl, enc_up.payload.size());
+            dsec_up.scales    = data_slice(off_up_sc, enc_up.scales.size());
+            dsec_up.signs_in  = data_slice(off_sh_sin, enc_up.signs_in.size());
+            dsec_up.signs_out = data_slice(off_up_sout, enc_up.signs_out.size());
+
+            ftq_sections_init(&dsec_gate);
+            dsec_gate.payload   = data_slice(off_gate_pl, enc_gate.payload.size());
+            dsec_gate.scales    = data_slice(off_gate_sc, enc_gate.scales.size());
+            dsec_gate.signs_in  = data_slice(off_sh_sin, enc_gate.signs_in.size()); /* shared key! */
+            dsec_gate.signs_out = data_slice(off_gate_sout, enc_gate.signs_out.size());
+
+            ftq_sections_init(&dsec_rt);
+            dsec_rt.payload  = data_slice(off_rt_pl, enc_rt.payload.size());
+            dsec_rt.scales   = data_slice(off_rt_sc, enc_rt.scales.size());
+            dsec_rt.signs_in = data_slice(off_rt_sin, enc_rt.signs_in.size());
+
+            ftq_sections_init(&dsec_mx);
+            dsec_mx.payload = data_slice(off_mx_pl, mx_pl.size());
+            dsec_mx.scales  = data_slice(off_mx_sc, mx_sc.size());
+
+            ftq_sections_init(&dsec_fp8);
+            dsec_fp8.payload = data_slice(off_fp8_pl, fp8_pl.size());
+            dsec_fp8.scales  = data_slice(off_fp8_sc, fp8_sc.size() * sizeof(uint16_t));
+
+            auto bind_zc = [&](const ftq_format &f, const ftq_sections &s, ftq_weight **out_w) -> ftq_status {
+                ftq_weight_bind_desc d{};
+                ftq_weight_bind_desc_init(&d);
+                d.flags = FTQ_BIND_FROM_SECTIONS;
+                d.fmt = &f;
+                d.sections = &s;
+                return ftq_weight_bind(ctx, &d, out_w);
+            };
+            ftq_weight *mw_up = nullptr, *mw_gate = nullptr, *mw_rt = nullptr, *mw_mx = nullptr, *mw_fp8 = nullptr;
+            MCHECK(bind_zc(enc_up.fmt, dsec_up, &mw_up) == FTQ_OK, "bind mmap up");
+            MCHECK(bind_zc(enc_gate.fmt, dsec_gate, &mw_gate) == FTQ_OK, "bind mmap gate");
+            MCHECK(bind_zc(enc_rt.fmt, dsec_rt, &mw_rt) == FTQ_OK, "bind mmap row_tile");
+            MCHECK(bind_zc(fmt_mx, dsec_mx, &mw_mx) == FTQ_OK, "bind mmap mxfp4");
+            MCHECK(bind_zc(fmt_fp8, dsec_fp8, &mw_fp8) == FTQ_OK, "bind mmap fp8");
+
+            /* Release our +1 caller handle BEFORE GPU compute to verify ARC keeps mmap alive through ftq_weight handles! */
+            dbuf_obj = nil;
+            ftq_metal_buffer_release(data_mtl_buf);
+            data_mtl_buf = nullptr;
+
+            /* Verify dual-SwiGLU fused epilogue (exercising shared signs_in pointer+offset equality fast path!),
+             * row_tile get_rows, and MXFP4/FP8 decode against CPU reference */
+            ftq_epilogue ep_dual{};
+            ftq_epilogue_init(&ep_dual);
+            ep_dual.glu_op = FTQ_GLU_SWIGLU;
+            ep_dual.w_gate = mw_gate;
+
+            auto tv_up = enc_up.view(), tv_gate = enc_gate.view(), tv_rt = enc_rt.view();
+            ftq_epilogue cpu_ep = ep_dual;
+            cpu_ep.w_gate = nullptr;
+            std::vector<float> cpu_y(4u * R), gpu_y(4u * R);
+            MCHECK(ftq_gemm_f32_with_epilogue(&tv_up, &tv_gate, 4u, x_vec.data(), C * sizeof(float),
+                                              nullptr, nullptr, &cpu_ep,
+                                              cpu_y.data(), R * sizeof(float), nullptr) == FTQ_OK,
+                   "cpu dual swiglu ref");
+            id<MTLBuffer> bx = [dev newBufferWithBytes:x_vec.data() length:x_vec.size() * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> by = [dev newBufferWithLength:gpu_y.size() * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MCHECK(ftq_metal_encode_gemm_f32_with_epilogue(ctx, mw_up, mw_gate, (__bridge void *)cb, 4u,
+                                                           (__bridge void *)bx, 0u, C * sizeof(float),
+                                                           nullptr, 0u, nullptr, 0u, &ep_dual,
+                                                           (__bridge void *)by, 0u, R * sizeof(float), 0u) == FTQ_OK,
+                   "metal mmap dual swiglu encode");
+            [cb commit];
+            [cb waitUntilCompleted];
+            MCHECK(cb.status == MTLCommandBufferStatusCompleted, "metal mmap dual swiglu complete");
+            std::memcpy(gpu_y.data(), by.contents, gpu_y.size() * sizeof(float));
+            for (size_t i = 0; i < gpu_y.size(); ++i) {
+                MCHECK(std::fabs(gpu_y[i] - cpu_y[i]) < 1e-4f, "mmap dual swiglu parity");
+            }
+
+            const int32_t rids[3] = {5, 0, 6};
+            std::vector<float> rt_all(7u * 128u), rt_gpu(3u * 128u);
+            MCHECK(ftq_decode_f32(&tv_rt, 0u, 0u, rt_all.data(), 128 * (ptrdiff_t)sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu rt decode");
+            id<MTLBuffer> bids = [dev newBufferWithBytes:rids length:sizeof(rids) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> brt_dst = [dev newBufferWithLength:rt_gpu.size() * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb2 = [q commandBuffer];
+            MCHECK(ftq_metal_encode_get_rows_f32(ctx, mw_rt, (__bridge void *)cb2,
+                                                 (__bridge void *)bids, 0u, 3u,
+                                                 (__bridge void *)brt_dst, 0u, 128 * sizeof(float)) == FTQ_OK,
+                   "metal mmap row_tile get_rows");
+            [cb2 commit];
+            [cb2 waitUntilCompleted];
+            MCHECK(cb2.status == MTLCommandBufferStatusCompleted, "metal mmap row_tile complete");
+            std::memcpy(rt_gpu.data(), brt_dst.contents, rt_gpu.size() * sizeof(float));
+            for (size_t k = 0; k < 3u; ++k) {
+                MCHECK(std::memcmp(&rt_gpu[k * 128u], &rt_all[(size_t)rids[k] * 128u], 128u * sizeof(float)) == 0,
+                       "mmap row_tile get_rows exact");
+            }
+
+            std::vector<float> mx_dec(3u * 34u), fp8_dec(4u * 32u);
+            MCHECK(ftq_metal_decode_f32(ctx, mw_mx, mx_dec.data(), 0u) == FTQ_OK, "mmap mxfp4 decode");
+            MCHECK(ftq_metal_decode_f32(ctx, mw_fp8, fp8_dec.data(), 0u) == FTQ_OK, "mmap fp8 decode");
+            MCHECK(mx_dec[0] == 6.0f && mx_dec[1] == 1.0f && fp8_dec[0] == 2.0f, "mmap passthrough exact values");
+
+            ftq_weight_destroy(mw_up);
+            ftq_weight_destroy(mw_gate);
+            ftq_weight_destroy(mw_rt);
+            ftq_weight_destroy(mw_mx);
+            ftq_weight_destroy(mw_fp8);
+
+            /* 20c. ftq_metal_buffer_from_host_nocopy page alignment & custom deallocator lifecycle */
+            void *vm_reg = ::mmap(nullptr, page_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            MCHECK(vm_reg != MAP_FAILED && vm_reg != nullptr, "anon mmap page");
+            std::memcpy(vm_reg, enc_up.payload.data(), std::min(page_sz, enc_up.payload.size()));
+            std::atomic<int> dealloc_hits{0};
+            auto host_dealloc = [](void *p, uint64_t bytes, void *user) {
+                static_cast<std::atomic<int> *>(user)->fetch_add(1, std::memory_order_relaxed);
+                ::munmap(p, (size_t)bytes);
+            };
+            void *bad_hc = nullptr;
+            MCHECK(ftq_metal_buffer_from_host_nocopy(ctx, static_cast<uint8_t *>(vm_reg) + 16u, page_sz,
+                                                     host_dealloc, &dealloc_hits, &bad_hc) == FTQ_ERROR_BAD_ALIGNMENT &&
+                   bad_hc == nullptr && dealloc_hits.load() == 0,
+                   "unaligned ptr rejected without invoking deallocator");
+            MCHECK(ftq_metal_buffer_from_host_nocopy(ctx, vm_reg, page_sz - 16u,
+                                                     host_dealloc, &dealloc_hits, &bad_hc) == FTQ_ERROR_BAD_ALIGNMENT &&
+                   bad_hc == nullptr && dealloc_hits.load() == 0,
+                   "unaligned len rejected without invoking deallocator");
+
+            void *hc_buf = nullptr;
+            MCHECK(ftq_metal_buffer_from_host_nocopy(ctx, vm_reg, page_sz, host_dealloc, &dealloc_hits, &hc_buf) == FTQ_OK &&
+                   hc_buf != nullptr,
+                   "ftq_metal_buffer_from_host_nocopy succeeded");
+            {
+                @autoreleasepool {
+                    id<MTLBuffer> hc_obj = (__bridge id<MTLBuffer>)hc_buf;
+                    MCHECK(hc_obj.contents == vm_reg, "host_nocopy shares exact VM address");
+                }
+            }
+            @autoreleasepool {
+                ftq_metal_buffer_release(hc_buf);
+                hc_buf = nullptr;
+            }
+            MCHECK(dealloc_hits.load() == 1, "host_nocopy deallocator fired exactly once on final release");
+            ftq_metal_buffer_release(nullptr); /* NULL-safe */
+
+            std::printf("[PASS] 20. Safetensors 16 KiB mmap + zero-copy FTQ_BIND_FROM_SECTIONS & host_nocopy verified\n");
+        }
+
+        /* 21. Explicit execution_mode contract (FTQ_EXEC_DECODE 0-ULP batch/routing invariance & FTQ_EXEC_PREFILL) */
+        {
+            ftq_ctx_info minfo{};
+            ftq_ctx_info_init(&minfo);
+            MCHECK(ftq_ctx_get_info(ctx, &minfo) == FTQ_OK, "21 ctx_get_info");
+            const bool has_w8a8 = (minfo.caps & FTQ_CAP_W8A8) != 0u;
+            const uint32_t dec_pf = FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8;
+            const uint32_t dec_f32 = FTQ_EXEC_DECODE | FTQ_PREC_F32;
+
+            auto bind_host = [&](const ftq_tensor &tv, ftq_weight **out_w) {
+                ftq_weight_bind_desc bd{};
+                ftq_weight_bind_desc_init(&bd);
+                bd.flags = FTQ_BIND_FROM_HOST_TENSOR;
+                bd.host_tensor = &tv;
+                return ftq_weight_bind(ctx, &bd, out_w);
+            };
+            auto run_cmd_linear = [&](const ftq_weight *w_h, const ftq_linear_op &lop) -> ftq_status {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                ftq_cmd cmd_m = ftq_cmd_metal((__bridge void *)cb, nullptr, ftq_buf_null(), 0u);
+                ftq_status st = ftq_linear(ctx, &cmd_m, w_h, &lop);
+                if (st != FTQ_OK) return st;
+                [cb commit];
+                [cb waitUntilCompleted];
+                return (cb.status == MTLCommandBufferStatusCompleted) ? FTQ_OK : FTQ_ERROR_BACKEND;
+            };
+            auto run_cmd_moe = [&](ftq_projection proj, const ftq_moe_routed_op &rop) -> ftq_status {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                ftq_cmd cmd_m = ftq_cmd_metal((__bridge void *)cb, nullptr, ftq_buf_null(), 0u);
+                ftq_status st = ftq_moe_routed(ctx, &cmd_m, proj, &rop);
+                if (st != FTQ_OK) return st;
+                [cb commit];
+                [cb waitUntilCompleted];
+                return (cb.status == MTLCommandBufferStatusCompleted) ? FTQ_OK : FTQ_ERROR_BACKEND;
+            };
+
+            const uint32_t R = 256u, C = 256u;
+            ftq_encode_opts eo = fast_metal_encode_opts(FTQ_QUALITY_FAST);
+            std::vector<float> W0((size_t)R * C), W1((size_t)R * C), Wp((size_t)(2u * R) * C);
+            for (size_t i = 0; i < W0.size(); ++i) {
+                W0[i] = 0.25f * std::sin((float)(i * 7 + 3));
+                W1[i] = 0.20f * std::cos((float)(i * 11 + 5));
+            }
+            for (size_t i = 0; i < Wp.size(); ++i) Wp[i] = 0.22f * std::sin((float)(i * 13 + 9));
+
+            auto enc_u = ftq::encode_f32(W0.data(), R, C, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool, &eo);
+            auto enc_g = ftq::encode_f32(W1.data(), R, C, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool, &eo);
+            auto enc_rot = ftq::encode_f32(W0.data(), R, C, FTQ_BPW_3_000, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo);
+            auto enc_pk = ftq::encode_f32(Wp.data(), 2u * R, C, FTQ_BPW_4_000, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo);
+            uint16_t vr_sched[16];
+            for (uint32_t tr = 0; tr < 16u; ++tr) vr_sched[tr] = uint16_t(FTQ_BPW_2_000 + (tr % 4u) * 4u);
+            ftq_encode_opts eo_vr = eo;
+            eo_vr.row_rates_q3 = vr_sched;
+            auto enc_vr = ftq::encode_f32(W0.data(), R, C, FTQ_BPW_3_000, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST, &pool, &eo_vr);
+
+            ftq_tensor tv_u = enc_u.view(), tv_g = enc_g.view(), tv_rot = enc_rot.view(), tv_pk = enc_pk.view(), tv_vr = enc_vr.view();
+            ftq_weight *mw_u = nullptr, *mw_g = nullptr, *mw_rot = nullptr, *mw_pk = nullptr, *mw_vr = nullptr;
+            MCHECK(bind_host(tv_u, &mw_u) == FTQ_OK && bind_host(tv_g, &mw_g) == FTQ_OK &&
+                   bind_host(tv_rot, &mw_rot) == FTQ_OK && bind_host(tv_pk, &mw_pk) == FTQ_OK &&
+                   bind_host(tv_vr, &mw_vr) == FTQ_OK, "21 bind trellis weights");
+
+            /* 4B-aligned (non-16B-aligned) row stride (C + 1) * 4 */
+            const uint32_t LDX = C + 1u;
+            std::vector<float> x16(16u * LDX), bias_full(16u * R), gbias_bcast(R);
+            for (size_t i = 0; i < x16.size(); ++i) x16[i] = 0.4f * std::sin((float)(i * 17 + 1));
+            for (size_t i = 0; i < bias_full.size(); ++i) bias_full[i] = 0.05f * std::cos((float)(i * 3 + 2));
+            for (size_t i = 0; i < gbias_bcast.size(); ++i) gbias_bcast[i] = -0.03f * std::sin((float)(i + 4));
+            id<MTLBuffer> bx = [dev newBufferWithBytes:x16.data() length:x16.size() * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bb = [dev newBufferWithBytes:bias_full.data() length:bias_full.size() * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bgb = [dev newBufferWithBytes:gbias_bcast.data() length:gbias_bcast.size() * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> by = [dev newBufferWithLength:16u * R * sizeof(float) options:MTLResourceStorageModeShared];
+
+            /* 21a. Contract errors on trellis ftq_linear */
+            {
+                ftq_linear_op lop{};
+                ftq_linear_op_init(&lop);
+                lop.batch = 4u;
+                lop.x = ftq_buf_mtl((__bridge void *)bx, 0, 4u * C * sizeof(float));
+                lop.y = ftq_buf_mtl((__bridge void *)by, 0, 4u * R * sizeof(float));
+                ftq_op_check_arg ca{};
+                ftq_op_check_arg_init(&ca, FTQ_OP_LINEAR);
+                ca.weight = mw_u;
+                ca.op_desc = &lop;
+                ftq_op_requirements rq{};
+                ftq_op_requirements_init(&rq);
+                lop.prec_flags = FTQ_EXEC_MODE_MASK;
+                MCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                       rq.reject_reason == FTQ_ERROR_UNSUPPORTED, "21a op_check rejects mode 3");
+                MCHECK(run_cmd_linear(mw_u, lop) == FTQ_ERROR_UNSUPPORTED, "21a exec rejects mode 3");
+                lop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+                MCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                       rq.reject_reason == FTQ_ERROR_INVALID_ARG, "21a op_check rejects DECODE|STRICT_I8");
+                MCHECK(run_cmd_linear(mw_u, lop) == FTQ_ERROR_INVALID_ARG, "21a exec rejects DECODE|STRICT_I8");
+
+                /* FTQ_EXEC_PREFILL at M=4 bypasses batch>=16 / batch>8 thresholds */
+                lop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_FP16;
+                MCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 1u &&
+                       rq.selected_path == FTQ_PATH_FP16_MMA, "21a EXEC_PREFILL selects FP16_MMA at M=4");
+                MCHECK(run_cmd_linear(mw_u, lop) == FTQ_OK, "21a EXEC_PREFILL FP16_MMA M=4 run");
+                if (has_w8a8) {
+                    lop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16;
+                    MCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 1u &&
+                           rq.selected_path == FTQ_PATH_W8A8_MMA, "21a EXEC_PREFILL selects W8A8_MMA at M=4");
+                    MCHECK(run_cmd_linear(mw_u, lop) == FTQ_OK, "21a EXEC_PREFILL W8A8_MMA M=4 run");
+                }
+            }
+
+            /* 21b. Unfused trellis ftq_linear 0-ULP bit-identity across M=1 vs M={2,5,8,16} (4B stride + 2D overlap) */
+            for (const ftq_weight *wt : {mw_u, mw_rot, mw_vr}) {
+                for (uint32_t pf : {dec_pf, dec_f32}) {
+                    std::vector<float> y_m1(16u * R, 0.0f);
+                    for (uint32_t m = 0u; m < 16u; ++m) {
+                        id<MTLBuffer> bx1 = [dev newBufferWithBytes:(x16.data() + (size_t)m * LDX)
+                                                             length:C * sizeof(float)
+                                                            options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> by1 = [dev newBufferWithLength:R * sizeof(float) options:MTLResourceStorageModeShared];
+                        ftq_linear_op l1{};
+                        ftq_linear_op_init(&l1);
+                        l1.batch = 1u;
+                        l1.prec_flags = pf;
+                        l1.x = ftq_buf_mtl((__bridge void *)bx1, 0, bx1.length);
+                        l1.y = ftq_buf_mtl((__bridge void *)by1, 0, by1.length);
+                        MCHECK(run_cmd_linear(wt, l1) == FTQ_OK, "21b M=1 unfused");
+                        std::memcpy(y_m1.data() + (size_t)m * R, by1.contents, R * sizeof(float));
+                    }
+                    for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                        ftq_linear_op lop{};
+                        ftq_linear_op_init(&lop);
+                        lop.batch = M;
+                        lop.prec_flags = pf;
+                        lop.x_row_stride_bytes = (uint64_t)LDX * sizeof(float);
+                        lop.x = ftq_buf_mtl((__bridge void *)bx, 0, ((size_t)(M - 1u) * LDX + C) * sizeof(float));
+                        lop.y = ftq_buf_mtl((__bridge void *)by, 0, (size_t)M * R * sizeof(float));
+                        ftq_op_check_arg ca{};
+                        ftq_op_check_arg_init(&ca, FTQ_OP_LINEAR);
+                        ca.weight = wt;
+                        ca.op_desc = &lop;
+                        ftq_op_requirements rq{};
+                        ftq_op_requirements_init(&rq);
+                        MCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 1u &&
+                               rq.selected_path == FTQ_PATH_F32, "21b EXEC_DECODE -> FTQ_PATH_F32");
+                        MCHECK(run_cmd_linear(wt, lop) == FTQ_OK, "21b batched unfused EXEC_DECODE");
+                        MCHECK(std::memcmp(by.contents, y_m1.data(), (size_t)M * R * sizeof(float)) == 0,
+                               "21b unfused trellis EXEC_DECODE 0-ULP bit-exact vs M=1");
+
+                        /* 2D in-place overlap safety & 0-ULP parity */
+                        const size_t ov_b = std::max<size_t>((size_t)M * LDX * sizeof(float), (size_t)M * R * sizeof(float));
+                        id<MTLBuffer> bxy = [dev newBufferWithLength:ov_b options:MTLResourceStorageModeShared];
+                        std::memcpy(bxy.contents, x16.data(), (size_t)M * LDX * sizeof(float));
+                        lop.x = ftq_buf_mtl((__bridge void *)bxy, 0, ((size_t)(M - 1u) * LDX + C) * sizeof(float));
+                        lop.y = ftq_buf_mtl((__bridge void *)bxy, 0, (size_t)M * R * sizeof(float));
+                        MCHECK(run_cmd_linear(wt, lop) == FTQ_OK, "21b overlap unfused EXEC_DECODE");
+                        MCHECK(std::memcmp(bxy.contents, y_m1.data(), (size_t)M * R * sizeof(float)) == 0,
+                               "21b overlap unfused EXEC_DECODE 0-ULP bit-exact vs M=1");
+                    }
+                }
+            }
+
+            /* 21c. Fused dense epilogues (dual SwiGLU + FULL/BCAST bias, packed SwiGLU + ROT_IN, ROT_OUT bias) 0-ULP vs M=1 */
+            for (int ecase = 0; ecase < 3; ++ecase) {
+                const ftq_weight *wt = (ecase == 0) ? mw_u : ((ecase == 1) ? mw_pk : mw_rot);
+                std::vector<float> y_m1(16u * R, 0.0f);
+                for (uint32_t m = 0u; m < 16u; ++m) {
+                    id<MTLBuffer> bx1 = [dev newBufferWithBytes:(x16.data() + (size_t)m * LDX)
+                                                         length:C * sizeof(float)
+                                                        options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> by1 = [dev newBufferWithLength:R * sizeof(float) options:MTLResourceStorageModeShared];
+                    ftq_epilogue ep1{};
+                    ftq_epilogue_init(&ep1);
+                    if (ecase == 0) {
+                        ep1.glu_op = FTQ_GLU_SWIGLU;
+                        ep1.w_gate = mw_g;
+                        ep1.bias_kind = FTQ_BIAS_FULL;
+                        ep1.bias = ftq_buf_mtl((__bridge void *)bb, (size_t)m * R * sizeof(float), R * sizeof(float));
+                        ep1.gate_bias_kind = FTQ_BIAS_BCAST;
+                        ep1.gate_bias = ftq_buf_mtl((__bridge void *)bgb, 0, R * sizeof(float));
+                    } else if (ecase == 1) {
+                        ep1.glu_op = FTQ_GLU_SWIGLU;
+                        ep1.flags = FTQ_EPI_PACKED_GATE_UP;
+                    } else {
+                        ep1.glu_op = FTQ_GLU_NONE;
+                        ep1.bias_kind = FTQ_BIAS_BCAST;
+                        ep1.bias = ftq_buf_mtl((__bridge void *)bgb, 0, R * sizeof(float));
+                    }
+                    ftq_linear_op l1{};
+                    ftq_linear_op_init(&l1);
+                    l1.batch = 1u;
+                    l1.prec_flags = dec_pf;
+                    l1.x = ftq_buf_mtl((__bridge void *)bx1, 0, bx1.length);
+                    l1.y = ftq_buf_mtl((__bridge void *)by1, 0, by1.length);
+                    l1.epilogue = &ep1;
+                    MCHECK(run_cmd_linear(wt, l1) == FTQ_OK, "21c M=1 epilogue");
+                    std::memcpy(y_m1.data() + (size_t)m * R, by1.contents, R * sizeof(float));
+                }
+                for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                    ftq_epilogue ep{};
+                    ftq_epilogue_init(&ep);
+                    if (ecase == 0) {
+                        ep.glu_op = FTQ_GLU_SWIGLU;
+                        ep.w_gate = mw_g;
+                        ep.bias_kind = FTQ_BIAS_FULL;
+                        ep.bias = ftq_buf_mtl((__bridge void *)bb, 0, (size_t)M * R * sizeof(float));
+                        ep.gate_bias_kind = FTQ_BIAS_BCAST;
+                        ep.gate_bias = ftq_buf_mtl((__bridge void *)bgb, 0, R * sizeof(float));
+                    } else if (ecase == 1) {
+                        ep.glu_op = FTQ_GLU_SWIGLU;
+                        ep.flags = FTQ_EPI_PACKED_GATE_UP;
+                    } else {
+                        ep.glu_op = FTQ_GLU_NONE;
+                        ep.bias_kind = FTQ_BIAS_BCAST;
+                        ep.bias = ftq_buf_mtl((__bridge void *)bgb, 0, R * sizeof(float));
+                    }
+                    ftq_linear_op lop{};
+                    ftq_linear_op_init(&lop);
+                    lop.batch = M;
+                    lop.prec_flags = dec_pf;
+                    lop.x_row_stride_bytes = (uint64_t)LDX * sizeof(float);
+                    lop.x = ftq_buf_mtl((__bridge void *)bx, 0, ((size_t)(M - 1u) * LDX + C) * sizeof(float));
+                    lop.y = ftq_buf_mtl((__bridge void *)by, 0, (size_t)M * R * sizeof(float));
+                    lop.epilogue = &ep;
+                    MCHECK(run_cmd_linear(wt, lop) == FTQ_OK, "21c batched epilogue EXEC_DECODE");
+                    MCHECK(std::memcmp(by.contents, y_m1.data(), (size_t)M * R * sizeof(float)) == 0,
+                           "21c epilogue EXEC_DECODE 0-ULP bit-exact vs M=1");
+                }
+            }
+
+            /* 21d. Trellis ftq_moe_routed (OUT_SLOTS unfused, dual SwiGLU epilogue, OUT_WEIGHTED_REDUCE) 0-ULP M=1 vs M={2,5,8,16} */
+            {
+                const uint32_t NSLOTS = 4u, TOPK = 2u;
+                std::vector<ftq::OwnedTensor> exp_u, exp_g;
+                uint64_t bsz = 0u;
+                for (uint32_t s = 0u; s < NSLOTS; ++s) {
+                    std::vector<float> Wu((size_t)R * C), Wg_s((size_t)R * C);
+                    for (size_t i = 0; i < Wu.size(); ++i) {
+                        Wu[i] = 0.25f * std::sin((float)(i * (3u + s) + s * 17u));
+                        Wg_s[i] = 0.22f * std::cos((float)(i * (5u + s) + s * 23u));
+                    }
+                    exp_u.push_back(ftq::encode_f32(Wu.data(), R, C, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool, &eo));
+                    exp_g.push_back(ftq::encode_f32(Wg_s.data(), R, C, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool, &eo));
+                }
+                ftq_tensor tv0 = exp_u[0].view();
+                MCHECK(ftq_blob_size(&tv0, &bsz) == FTQ_OK, "21d moe blob_size");
+                const size_t st_b = (size_t)((bsz + 15ull) & ~15ull);
+                id<MTLBuffer> mb_u = [dev newBufferWithLength:NSLOTS * st_b options:MTLResourceStorageModeShared];
+                id<MTLBuffer> mb_g = [dev newBufferWithLength:NSLOTS * st_b options:MTLResourceStorageModeShared];
+                for (uint32_t s = 0u; s < NSLOTS; ++s) {
+                    ftq_tensor tu = exp_u[s].view(), tg = exp_g[s].view();
+                    uint64_t wu_b = 0u, wg_b = 0u;
+                    MCHECK(ftq_blob_write(&tu, static_cast<uint8_t *>(mb_u.contents) + s * st_b, bsz, &wu_b) == FTQ_OK &&
+                           ftq_blob_write(&tg, static_cast<uint8_t *>(mb_g.contents) + s * st_b, bsz, &wg_b) == FTQ_OK,
+                           "21d moe blob_write");
+                }
+                ftq_moe_part_desc pds[2]{};
+                ftq_moe_part_desc_init(&pds[0]);
+                pds[0].base = ftq_buf_mtl((__bridge void *)mb_u, 0, mb_u.length);
+                pds[0].stride_bytes = st_b;
+                ftq_moe_part_desc_init(&pds[1]);
+                pds[1].base = ftq_buf_mtl((__bridge void *)mb_g, 0, mb_g.length);
+                pds[1].stride_bytes = st_b;
+                ftq_moe_table_desc td{};
+                ftq_moe_table_desc_init(&td);
+                td.mode = FTQ_MOE_TABLE_STATIC;
+                td.n_slots = NSLOTS;
+                td.n_parts = 2u;
+                td.parts = pds;
+                ftq_moe_table *mtbl = nullptr;
+                MCHECK(ftq_moe_table_create(ctx, &td, &mtbl) == FTQ_OK, "21d moe_table_create");
+
+                /* Skewed hot-expert routing: every token hits expert 0 + rotating expert (crosses n_pairs > max_slots at M>=3!) */
+                std::vector<int32_t> ids16(16u * TOPK);
+                std::vector<float> probs16(16u * TOPK), res16(16u * R);
+                for (uint32_t t = 0u; t < 16u; ++t) {
+                    ids16[2u * t + 0u] = 0;
+                    ids16[2u * t + 1u] = int32_t(1u + (t % (NSLOTS - 1u)));
+                    probs16[2u * t + 0u] = 0.65f;
+                    probs16[2u * t + 1u] = 0.35f;
+                }
+                for (size_t i = 0; i < res16.size(); ++i) res16[i] = 0.1f * std::sin((float)(i * 3 + 7));
+                id<MTLBuffer> b_ids = [dev newBufferWithBytes:ids16.data() length:ids16.size() * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> b_prb = [dev newBufferWithBytes:probs16.data() length:probs16.size() * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> b_res = [dev newBufferWithBytes:res16.data() length:res16.size() * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> b_ym  = [dev newBufferWithLength:16u * TOPK * R * 4u options:MTLResourceStorageModeShared];
+
+                /* Mode 0: OUT_SLOTS unfused; Mode 1: OUT_SLOTS dual SwiGLU; Mode 2: OUT_WEIGHTED_REDUCE */
+                for (int mmode = 0; mmode < 3; ++mmode) {
+                    const uint32_t per_tok_floats = (mmode == 2) ? R : (TOPK * R);
+                    std::vector<float> y_m1(16u * per_tok_floats, 0.0f);
+                    ftq_epilogue mep{};
+                    ftq_epilogue_init(&mep);
+                    mep.glu_op = FTQ_GLU_SWIGLU;
+                    mep.gate_proj = ftq_proj(mtbl, 1u);
+
+                    for (uint32_t t = 0u; t < 16u; ++t) {
+                        id<MTLBuffer> bx1 = [dev newBufferWithBytes:(x16.data() + (size_t)t * LDX)
+                                                             length:C * sizeof(float)
+                                                            options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> by1 = [dev newBufferWithLength:per_tok_floats * sizeof(float)
+                                                             options:MTLResourceStorageModeShared];
+                        ftq_moe_routed_op r1{};
+                        ftq_moe_routed_op_init(&r1);
+                        r1.n_tokens = 1u;
+                        r1.top_k = TOPK;
+                        r1.n_x_slots = 1u;
+                        r1.prec_flags = dec_pf;
+                        r1.ids = ftq_buf_mtl((__bridge void *)b_ids, (size_t)t * TOPK * 4u, TOPK * 4u);
+                        r1.x   = ftq_buf_mtl((__bridge void *)bx1, 0, bx1.length);
+                        r1.y   = ftq_buf_mtl((__bridge void *)by1, 0, by1.length);
+                        if (mmode == 1) {
+                            r1.epilogue = &mep;
+                        } else if (mmode == 2) {
+                            r1.output_mode = FTQ_MOE_OUT_WEIGHTED_REDUCE;
+                            r1.probs = ftq_buf_mtl((__bridge void *)b_prb, (size_t)t * TOPK * 4u, TOPK * 4u);
+                            r1.residual = ftq_buf_mtl((__bridge void *)b_res, (size_t)t * R * 4u, R * 4u);
+                        }
+                        MCHECK(run_cmd_moe(ftq_proj(mtbl, 0u), r1) == FTQ_OK, "21d M=1 moe");
+                        std::memcpy(y_m1.data() + (size_t)t * per_tok_floats, by1.contents, per_tok_floats * sizeof(float));
+                    }
+
+                    for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                        ftq_moe_routed_op rop{};
+                        ftq_moe_routed_op_init(&rop);
+                        rop.n_tokens = M;
+                        rop.top_k = TOPK;
+                        rop.n_x_slots = 1u;
+                        rop.prec_flags = dec_pf;
+                        rop.x_token_stride_bytes = (uint64_t)LDX * sizeof(float);
+                        rop.ids = ftq_buf_mtl((__bridge void *)b_ids, 0, (size_t)M * TOPK * 4u);
+                        rop.x   = ftq_buf_mtl((__bridge void *)bx, 0, ((size_t)(M - 1u) * LDX + C) * sizeof(float));
+                        rop.y   = ftq_buf_mtl((__bridge void *)b_ym, 0, (size_t)M * per_tok_floats * sizeof(float));
+                        if (mmode == 1) {
+                            rop.epilogue = &mep;
+                        } else if (mmode == 2) {
+                            rop.output_mode = FTQ_MOE_OUT_WEIGHTED_REDUCE;
+                            rop.probs = ftq_buf_mtl((__bridge void *)b_prb, 0, (size_t)M * TOPK * 4u);
+                            rop.residual = ftq_buf_mtl((__bridge void *)b_res, 0, (size_t)M * R * 4u);
+                        }
+                        ftq_op_check_arg mca{};
+                        ftq_op_check_arg_init(&mca, FTQ_OP_MOE_ROUTED);
+                        mca.moe_proj = ftq_proj(mtbl, 0u);
+                        mca.op_desc = &rop;
+                        ftq_op_requirements mrq{};
+                        ftq_op_requirements_init(&mrq);
+                        MCHECK(ftq_op_check(ctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
+                               mrq.selected_path == ((mmode == 2) ? FTQ_PATH_WEIGHTED_REDUCE : FTQ_PATH_F32),
+                               "21d MoE op_check EXEC_DECODE path");
+                        MCHECK(run_cmd_moe(ftq_proj(mtbl, 0u), rop) == FTQ_OK, "21d batched MoE EXEC_DECODE");
+                        MCHECK(std::memcmp(b_ym.contents, y_m1.data(), (size_t)M * per_tok_floats * sizeof(float)) == 0,
+                               "21d trellis MoE EXEC_DECODE 0-ULP bit-exact vs M=1");
+                    }
+                }
+
+                /* Also verify FTQ_EXEC_PREFILL on MoE at M=1 (n_pairs=2 <= max_slots=4) forces grouped W8A8/FP16 MMA */
+                {
+                    ftq_moe_routed_op rop{};
+                    ftq_moe_routed_op_init(&rop);
+                    rop.n_tokens = 1u;
+                    rop.top_k = TOPK;
+                    rop.n_x_slots = 1u;
+                    rop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_FP16;
+                    rop.ids = ftq_buf_mtl((__bridge void *)b_ids, 0, TOPK * 4u);
+                    rop.x   = ftq_buf_mtl((__bridge void *)bx, 0, C * 4u);
+                    rop.y   = ftq_buf_mtl((__bridge void *)b_ym, 0, TOPK * R * 4u);
+                    ftq_op_check_arg mca{};
+                    ftq_op_check_arg_init(&mca, FTQ_OP_MOE_ROUTED);
+                    mca.moe_proj = ftq_proj(mtbl, 0u);
+                    mca.op_desc = &rop;
+                    ftq_op_requirements mrq{};
+                    ftq_op_requirements_init(&mrq);
+                    MCHECK(ftq_op_check(ctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
+                           mrq.selected_path == FTQ_PATH_FP16_MMA, "21d MoE EXEC_PREFILL selects FP16_MMA at M=1");
+                    MCHECK(run_cmd_moe(ftq_proj(mtbl, 0u), rop) == FTQ_OK, "21d MoE EXEC_PREFILL M=1 run");
+                    if (has_w8a8) {
+                        rop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16;
+                        MCHECK(ftq_op_check(ctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
+                               mrq.selected_path == FTQ_PATH_W8A8_MMA, "21d MoE EXEC_PREFILL selects W8A8_MMA at M=1");
+                        MCHECK(run_cmd_moe(ftq_proj(mtbl, 0u), rop) == FTQ_OK, "21d MoE EXEC_PREFILL W8A8 M=1 run");
+                    }
+                }
+
+                ftq_moe_table_destroy(mtbl);
+            }
+
+            ftq_weight_destroy(mw_vr);
+            ftq_weight_destroy(mw_pk);
+            ftq_weight_destroy(mw_rot);
+            ftq_weight_destroy(mw_g);
+            ftq_weight_destroy(mw_u);
+            std::printf("[PASS] 21. Explicit execution_mode contract (FTQ_EXEC_DECODE 0-ULP batch/routing invariance & FTQ_EXEC_PREFILL) verified\n");
         }
 
         ftq_ctx_destroy(ctx);

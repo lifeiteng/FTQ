@@ -34,6 +34,36 @@ FTQ_METAL_API ftq_status ftq_ctx_create_metal(void *mtl_device, ftq_ctx **out_ct
 /* Borrow the underlying id<MTLDevice> (as void*) owned/retained by ctx (NULL if non-Metal ctx). */
 FTQ_METAL_API void      *ftq_metal_device(const ftq_ctx *ctx);
 
+/* Custom host deallocator callback invoked when Metal finishes releasing a no-copy buffer. */
+typedef void (*ftq_metal_deallocator_fn)(void *ptr, uint64_t bytes, void *user);
+
+/* Memory-map [file_offset, file_offset + length) of a read-only regular file (`length == 0` maps
+ * through EOF) and wrap it zero-copy as a shared id<MTLBuffer> (+1 retained; release with
+ * ftq_metal_buffer_release). Requires `file_offset` to be OS-page-aligned (e.g. 0 or a 16 KiB
+ * Safetensors data section offset); rounds the Metal buffer span up to full VM pages internally
+ * while writing the exact unpadded mapped byte count to `*out_mapped_bytes` (when non-NULL) and
+ * unmapping automatically once all Metal and ftq_weight references are released. */
+FTQ_METAL_API ftq_status ftq_metal_buffer_from_mmap_file(const ftq_ctx *ctx,
+                                                         const char *path,
+                                                         uint64_t file_offset,
+                                                         uint64_t length,
+                                                         void **out_mtl_buf,
+                                                         uint64_t *out_mapped_bytes);
+
+/* Wrap an existing OS-page-aligned host/mmap range [page_aligned_ptr, +page_aligned_bytes)
+ * zero-copy as a shared id<MTLBuffer> (+1 retained; release with ftq_metal_buffer_release).
+ * Both `page_aligned_ptr` and `page_aligned_bytes` (> 0) must be multiples of the OS VM page size.
+ * Optional `deallocator` is invoked only after a successful return, when Metal releases the buffer. */
+FTQ_METAL_API ftq_status ftq_metal_buffer_from_host_nocopy(const ftq_ctx *ctx,
+                                                           void *page_aligned_ptr,
+                                                           uint64_t page_aligned_bytes,
+                                                           ftq_metal_deallocator_fn deallocator,
+                                                           void *user,
+                                                           void **out_mtl_buf);
+
+/* Release a +1 retained id<MTLBuffer> returned by ftq_metal_buffer_from_* (NULL-safe). */
+FTQ_METAL_API void       ftq_metal_buffer_release(void *mtl_buf);
+
 static inline ftq_buf ftq_buf_mtl(void *mtl_buf, uint64_t offset, uint64_t size_bytes) {
     return ftq_buf_slice((uint64_t)(uintptr_t)mtl_buf, offset, size_bytes);
 }

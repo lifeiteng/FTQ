@@ -14,12 +14,12 @@ using MoeTileDesc = ftq_cuda_internal::MoePrefillFastTile;
 
 __device__ __forceinline__ uint8_t select_slot_bucket(
     uint32_t slot, uint32_t count, bool want_w8a8, bool allow_f16_mma,
-    bool all_w8_fast, bool all_f16_fast,
+    bool all_w8_fast, bool all_f16_fast, bool force_prefill,
     const uint8_t *d_slot_w8a8_ok, const uint8_t *d_slot_fp16_mma_ok) {
     if (all_w8_fast) return 0u;
     if (all_f16_fast) return 1u;
-    if (want_w8a8 && d_slot_w8a8_ok[slot] && count >= 8u) return 0u;
-    if (allow_f16_mma && d_slot_fp16_mma_ok[slot] && count >= 5u) return 1u;
+    if (want_w8a8 && d_slot_w8a8_ok[slot] && count >= (force_prefill ? 1u : 8u)) return 0u;
+    if (allow_f16_mma && d_slot_fp16_mma_ok[slot] && count >= (force_prefill ? 1u : 5u)) return 1u;
     return 2u;
 }
 
@@ -77,7 +77,7 @@ __global__ void __launch_bounds__(256) moe_plan_tiles_small_kernel(
     const int32_t *d_ids, ptrdiff_t ids_slot_stride, ptrdiff_t ids_tok_stride,
     const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
     const uint8_t *d_slot_w8a8_ok, const uint8_t *d_slot_fp16_mma_ok,
-    bool want_w8a8, bool allow_f16_mma, bool all_w8_fast, bool all_f16_fast,
+    bool want_w8a8, bool allow_f16_mma, bool all_w8_fast, bool all_f16_fast, bool force_prefill,
     uint8_t *d_slot_bucket,
     uint32_t *d_pair_ids, uint32_t *d_pair_slots,
     MoeTileDesc *d_tiles, uint32_t *d_bucket_begin, uint32_t *d_bucket_count, uint32_t *d_num_valid) {
@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(256) moe_plan_tiles_small_kernel(
             p_acc += uint32_t(chunk_p);
             bt[fast_b] += uint32_t(chunk_p >> 32);
         } else {
-            uint8_t b = act ? select_slot_bucket(e, c, want_w8a8, allow_f16_mma, false, false,
+            uint8_t b = act ? select_slot_bucket(e, c, want_w8a8, allow_f16_mma, false, false, force_prefill,
                                                  d_slot_w8a8_ok, d_slot_fp16_mma_ok) : 0u;
             uint32_t tm = bucket_tile_m(b, mma_tile_m);
             uint32_t nt = (act && c) ? ((c + tm - 1u) / tm) : 0u;
@@ -230,7 +230,7 @@ __global__ void moe_hist_large_kernel(
 __global__ void moe_scan_emit_large_kernel(
     uint32_t max_slots, uint32_t mma_tile_m, const uint32_t *d_counts,
     const uint8_t *d_slot_w8a8_ok, const uint8_t *d_slot_fp16_mma_ok,
-    bool want_w8a8, bool allow_f16_mma, bool all_w8_fast, bool all_f16_fast,
+    bool want_w8a8, bool allow_f16_mma, bool all_w8_fast, bool all_f16_fast, bool force_prefill,
     uint32_t *d_offs, uint32_t *d_cursors,
     uint8_t *d_slot_bucket,
     MoeTileDesc *d_tiles, uint32_t *d_bucket_begin, uint32_t *d_bucket_count, uint32_t *d_num_valid) {
@@ -242,7 +242,7 @@ __global__ void moe_scan_emit_large_kernel(
         d_offs[e] = p_acc;
         d_cursors[e] = p_acc;
         p_acc += c;
-        uint8_t b = select_slot_bucket(e, c, want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast,
+        uint8_t b = select_slot_bucket(e, c, want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast, force_prefill,
                                        d_slot_w8a8_ok, d_slot_fp16_mma_ok);
         d_slot_bucket[e] = b;
         uint32_t tm = bucket_tile_m(b, mma_tile_m);
@@ -258,7 +258,7 @@ __global__ void moe_scan_emit_large_kernel(
     for (uint32_t e = 0u; e < max_slots; ++e) {
         uint32_t c = d_counts[e];
         if (!c) continue;
-        uint8_t b = select_slot_bucket(e, c, want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast,
+        uint8_t b = select_slot_bucket(e, c, want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast, force_prefill,
                                        d_slot_w8a8_ok, d_slot_fp16_mma_ok);
         uint32_t tm = bucket_tile_m(b, mma_tile_m);
         uint32_t nt = (c + tm - 1u) / tm;
@@ -1538,16 +1538,19 @@ ftq_status moe_grouped_prefill(
     const bool need_sorted_rot_in = tbl->has_rot_in && !use_shared_rot_in;
     const bool write_rot_out = (tbl->has_rot_out && !keep_rot_out) || overlap;
     /* Prefill Grouped Path (zero host sync): 3-tier W8A8 -> FP16 MMA -> F32 SIMT per slot */
+    const bool force_prefill = (FTQ_EXEC_MODE(prec_flags) == FTQ_EXEC_PREFILL);
     const unsigned k_pad32 = (tbl->pc_max + 31u) & ~31u;
     if (k_pad32 < tbl->pc_max) return FTQ_ERROR_BAD_SHAPE;
     const bool want_w8a8 = ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && (tbl->sm_major >= 8) &&
-                           (k_pad32 <= kMaxMoEW8A8KPad32) && tbl->any_w8a8_eligible && (n_pairs >= 16u);
+                           (k_pad32 <= kMaxMoEW8A8KPad32) && tbl->any_w8a8_eligible &&
+                           (force_prefill ? (n_pairs >= 1u) : (n_pairs >= 16u));
     const unsigned tr_out_check =
         (write_rot_out || keep_rot_out) ? tbl->pr_max : (tbl->rows / 16u * 16u + ((tbl->rows % 16u) != 0u ? 16u : 0u));
     const unsigned tr_out_divs = tr_out_check / 16u;
     const bool allow_f16_mma = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && (tbl->sm_major >= 8) &&
                                ((tr_out_divs / 8u + ((tr_out_divs % 8u) != 0u ? 1u : 0u)) <= 65535u) &&
-                               tbl->any_fp16_mma_safe && (n_pairs >= 5u);
+                               tbl->any_fp16_mma_safe &&
+                               (force_prefill ? (n_pairs >= 1u) : (n_pairs >= 5u));
     const bool all_w8_fast = want_w8a8 && tbl->all_w8a8_eligible;
     const bool all_f16_fast = (!want_w8a8) && allow_f16_mma && tbl->all_fp16_mma_safe;
     const bool need_f16_mma = allow_f16_mma && !all_w8_fast;
@@ -1631,7 +1634,7 @@ ftq_status moe_grouped_prefill(
             n_pairs, top_k, tbl->max_slots, n_logical_experts, mma_tile_m,
             d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
             tbl->d_slot_w8a8_ok.p, tbl->d_slot_fp16_mma_ok.p,
-            want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast,
+            want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast, force_prefill,
             d_slot_bucket, d_pair_ids, d_pair_slots, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid);
     } else {
         uint32_t *d_cnt = d_lg_aux;
@@ -1643,7 +1646,8 @@ ftq_status moe_grouped_prefill(
             d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, d_cnt);
         moe_scan_emit_large_kernel<<<1u, 1u, 0, stream>>>(
             tbl->max_slots, mma_tile_m, d_cnt, tbl->d_slot_w8a8_ok.p, tbl->d_slot_fp16_mma_ok.p,
-            want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast, d_offs, d_curs, d_slot_bucket, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid);
+            want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast, force_prefill,
+            d_offs, d_curs, d_slot_bucket, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid);
         moe_scatter_large_kernel<<<grid((size_t(n_pairs) + 255u) / 256u), 256u, 0, stream>>>(
             n_pairs, top_k, tbl->max_slots, n_logical_experts,
             d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, d_curs, d_pair_ids, d_pair_slots);
@@ -1682,7 +1686,7 @@ ftq_status try_launch_moe_prefill_packed_glu(
     if (!ctx || !tbl || !d_x || !glu.d_y || !glu.d_ids || n_tokens == 0u || top_k == 0u || n_x_slots == 0u) {
         return FTQ_OK;
     }
-    const uint32_t eff_prec = prec_flags & (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
+    const uint32_t eff_prec = prec_flags & (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_EXEC_MODE_MASK);
     const uint32_t eff_moe = glu.skip_missing ? uint32_t(FTQ_MOE_SKIP_MISSING) : 0u;
     return moe_grouped_prefill(
         ctx, tbl, n_tokens, top_k, n_x_slots, glu.n_logical_experts, glu.d_ids, glu.ids_slot_s, glu.ids_tok_s,
@@ -1699,7 +1703,9 @@ ftq_status cuda_moe_gemm_f32_device(
     const float *d_x, uint64_t x_slot_stride_bytes, uint64_t x_token_stride_bytes,
     float *d_y, uint64_t y_slot_stride_bytes, uint64_t y_token_stride_bytes,
     cudaStream_t stream, CudaScratchArena *arena) {
-    if ((prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    FTQ_RETURN_IF_ERROR(ftq_internal::validate_exec_and_prec_flags(prec_flags, false));
+    if ((prec_flags & FTQ_PREC_STRICT_I8) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const uint32_t exec_mode = FTQ_EXEC_MODE(prec_flags);
     if ((moe_flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind_moe(ctx, tbl, guard));
@@ -1789,14 +1795,31 @@ ftq_status cuda_moe_gemm_f32_device(
     CudaScratchArena local_arena(ctx, nullptr, stream);
     CudaScratchArena *eff_arena = arena ? arena : &local_arena;
 
-    /* Fast Decode Path (n_tokens <= 4, n_pairs <= 64, non-overlapping): pure-F32 direct fused GEMV. */
-    if (n_tokens <= 4u && n_pairs <= 64u && !overlap) {
+    /* Fast Decode Path: forced across all n_tokens under FTQ_EXEC_DECODE, or n_tokens <= 4 in AUTO. */
+    if (exec_mode == FTQ_EXEC_DECODE || (exec_mode == FTQ_EXEC_AUTO && n_tokens <= 4u && n_pairs <= 64u && !overlap)) {
         const size_t n_unique_x = size_t(n_tokens) * size_t(n_x_slots);
         const bool use_shared_rot_in = tbl->shared_rot_in && (size_t(n_pairs) > n_unique_x);
         const bool need_y_rot_dec = tbl->has_rot_out && !keep_rot_out;
         const unsigned eff_rows = keep_rot_out ? tbl->pr_max : tbl->rows;
         const unsigned eff_cols = use_shared_rot_in ? tbl->pc_max : tbl->cols;
-        size_t x_rot_aligned = 0u, y_rot_aligned = 0u;
+        const bool need_x_align_stage = (exec_mode == FTQ_EXEC_DECODE) && !tbl->has_rot_in &&
+            ((tbl->cols % 4u) == 0u) &&
+            (((reinterpret_cast<uintptr_t>(d_x) & 15u) != 0u) ||
+             (n_x_slots > 1u && (x_slot_s & 3) != 0) ||
+             (n_tokens > 1u && (x_tok_s & 3) != 0));
+        size_t x_stage_aligned = 0u, y_stage_aligned = 0u, x_rot_aligned = 0u, y_rot_aligned = 0u;
+        if (need_x_align_stage) {
+            size_t xe = 0u, xb = 0u;
+            if (!ftq_internal::safe_mul_size(n_unique_x, size_t(tbl->cols), &xe) ||
+                !ftq_internal::safe_mul_size(xe, sizeof(float), &xb) ||
+                !align256_size(xb, &x_stage_aligned)) return FTQ_ERROR_BAD_SHAPE;
+        }
+        if (overlap) {
+            size_t ye = 0u, yb = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(eff_rows), &ye) ||
+                !ftq_internal::safe_mul_size(ye, sizeof(float), &yb) ||
+                !align256_size(yb, &y_stage_aligned)) return FTQ_ERROR_BAD_SHAPE;
+        }
         if (tbl->has_rot_in) {
             size_t x_rows = use_shared_rot_in ? n_unique_x : size_t(n_pairs);
             size_t xe = 0u, xb = 0u;
@@ -1811,55 +1834,104 @@ ftq_status cuda_moe_gemm_f32_device(
                 !align256_size(yb, &y_rot_aligned)) return FTQ_ERROR_BAD_SHAPE;
         }
         size_t total_b = 0u;
-        if (!ftq_internal::safe_add_size(x_rot_aligned, y_rot_aligned, &total_b)) return FTQ_ERROR_BAD_SHAPE;
+        if (!ftq_internal::safe_add_size(x_stage_aligned, y_stage_aligned, &total_b) ||
+            !ftq_internal::safe_add_size(total_b, x_rot_aligned, &total_b) ||
+            !ftq_internal::safe_add_size(total_b, y_rot_aligned, &total_b)) return FTQ_ERROR_BAD_SHAPE;
         void *tmp_raw = nullptr;
         if (total_b > 0u) FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_b, &tmp_raw));
-        float *d_x_buf = x_rot_aligned ? static_cast<float *>(tmp_raw) : nullptr;
-        float *d_y_rot = y_rot_aligned ? reinterpret_cast<float *>(static_cast<uint8_t *>(tmp_raw) + x_rot_aligned) : nullptr;
+        uint8_t *cur = static_cast<uint8_t *>(tmp_raw);
+        float *d_x_stage = x_stage_aligned ? reinterpret_cast<float *>(cur) : nullptr; cur += x_stage_aligned;
+        float *d_y_stage = y_stage_aligned ? reinterpret_cast<float *>(cur) : nullptr; cur += y_stage_aligned;
+        float *d_x_buf = x_rot_aligned ? reinterpret_cast<float *>(cur) : nullptr; cur += x_rot_aligned;
+        float *d_y_rot = y_rot_aligned ? reinterpret_cast<float *>(cur) : nullptr;
+
+        const float *x_in = d_x;
+        ptrdiff_t x_in_slot_s = x_slot_s;
+        ptrdiff_t x_in_tok_s = x_tok_s;
+        if (need_x_align_stage) {
+            if (n_x_slots == 1u) {
+                FTQ_RETURN_IF_ERROR(launch_copy_2d_f32(
+                    d_x, x_tok_s, d_x_stage, ptrdiff_t(tbl->cols), n_tokens, tbl->cols, stream));
+            } else {
+                const ptrdiff_t dst_tok_s = ptrdiff_t(size_t(n_x_slots) * size_t(tbl->cols));
+                for (uint32_t s = 0u; s < n_x_slots; ++s) {
+                    FTQ_RETURN_IF_ERROR(launch_copy_2d_f32(
+                        d_x + ptrdiff_t(s) * x_slot_s, x_tok_s,
+                        d_x_stage + size_t(s) * size_t(tbl->cols), dst_tok_s,
+                        n_tokens, tbl->cols, stream));
+                }
+            }
+            x_in = d_x_stage;
+            x_in_slot_s = ptrdiff_t(tbl->cols);
+            x_in_tok_s = ptrdiff_t(size_t(n_x_slots) * size_t(tbl->cols));
+        }
 
         if (use_shared_rot_in) {
             launch_moe_fwht_pre_unique_f32(
-                tbl, n_tokens, n_x_slots, d_x, x_slot_s, x_tok_s, d_x_buf, stream);
+                tbl, n_tokens, n_x_slots, x_in, x_in_slot_s, x_in_tok_s, d_x_buf, stream);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         } else if (tbl->has_rot_in) {
             launch_moe_fwht_pre_pairs_f32(
                 tbl, n_pairs, top_k, n_x_slots, n_logical_experts,
                 d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
-                d_x, x_slot_s, x_tok_s, d_x_buf, stream);
+                x_in, x_in_slot_s, x_in_tok_s, d_x_buf, stream);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
-        const float *gemv_x = use_shared_rot_in ? d_x_buf : d_x;
-        const ptrdiff_t gemv_x_slot_s = use_shared_rot_in ? ptrdiff_t(tbl->pc_max) : x_slot_s;
-        const ptrdiff_t gemv_x_tok_s = use_shared_rot_in ? (ptrdiff_t(n_x_slots) * ptrdiff_t(tbl->pc_max)) : x_tok_s;
+        const float *gemv_x = use_shared_rot_in ? d_x_buf : x_in;
+        const ptrdiff_t gemv_x_slot_s = use_shared_rot_in ? ptrdiff_t(tbl->pc_max) : x_in_slot_s;
+        const ptrdiff_t gemv_x_tok_s = use_shared_rot_in ? (ptrdiff_t(n_x_slots) * ptrdiff_t(tbl->pc_max)) : x_in_tok_s;
         const float *gemv_x_rot = (tbl->has_rot_in && !use_shared_rot_in) ? d_x_buf : nullptr;
+        float *gemv_y = overlap ? d_y_stage : d_y;
+        const ptrdiff_t gemv_y_slot_s = overlap ? ptrdiff_t(eff_rows) : y_slot_s;
+        const ptrdiff_t gemv_y_tok_s = overlap ? (ptrdiff_t(top_k) * ptrdiff_t(eff_rows)) : y_tok_s;
         unsigned tr_dec = ((need_y_rot_dec || keep_rot_out) ? tbl->pr_max : ((tbl->rows + 15u) & ~15u)) / 16u;
-        if (((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && tbl->all_fp16_mma_safe) {
-            launch_moe_gemv_h2(
-                tbl, tr_dec, n_pairs, top_k, n_x_slots, n_logical_experts,
-                d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
-                gemv_x, gemv_x_slot_s, gemv_x_tok_s, gemv_x_rot,
-                d_y, y_slot_s, y_tok_s, d_y_rot,
-                eff_rows, eff_cols, skip_missing, uint32_t(ctx->sm_count), stream);
-        } else {
-            launch_moe_gemv_f32(
-                tbl, tr_dec, n_pairs, top_k, n_x_slots, n_logical_experts,
-                d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
-                gemv_x, gemv_x_slot_s, gemv_x_tok_s, gemv_x_rot,
-                d_y, y_slot_s, y_tok_s, d_y_rot,
-                eff_rows, eff_cols, skip_missing, stream);
+        const uint32_t tok_cap = std::max<uint32_t>(1u, 65535u / top_k);
+        const uint32_t occ_pairs = (exec_mode == FTQ_EXEC_DECODE) ? top_k : 0u;
+        for (uint32_t t0 = 0u; t0 < n_tokens; t0 += tok_cap) {
+            const uint32_t tc = std::min<uint32_t>(tok_cap, n_tokens - t0);
+            const uint32_t pc = tc * top_k;
+            const size_t p0 = size_t(t0) * size_t(top_k);
+            const int32_t *ids_c = d_ids + ptrdiff_t(t0) * ids_tok_s;
+            const float *gx_c = gemv_x ? (gemv_x + ptrdiff_t(t0) * gemv_x_tok_s) : nullptr;
+            const float *gxr_c = gemv_x_rot ? (gemv_x_rot + p0 * size_t(tbl->pc_max)) : nullptr;
+            float *gy_c = gemv_y + ptrdiff_t(t0) * gemv_y_tok_s;
+            float *gyr_c = d_y_rot ? (d_y_rot + p0 * size_t(tbl->pr_max)) : nullptr;
+            if (((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && tbl->all_fp16_mma_safe) {
+                launch_moe_gemv_h2(
+                    tbl, tr_dec, pc, top_k, n_x_slots, n_logical_experts,
+                    ids_c, ids_slot_s, ids_tok_s, d_expert_to_slot,
+                    gx_c, gemv_x_slot_s, gemv_x_tok_s, gxr_c,
+                    gy_c, gemv_y_slot_s, gemv_y_tok_s, gyr_c,
+                    eff_rows, eff_cols, skip_missing, uint32_t(ctx->sm_count), stream, occ_pairs);
+            } else {
+                launch_moe_gemv_f32(
+                    tbl, tr_dec, pc, top_k, n_x_slots, n_logical_experts,
+                    ids_c, ids_slot_s, ids_tok_s, d_expert_to_slot,
+                    gx_c, gemv_x_slot_s, gemv_x_tok_s, gxr_c,
+                    gy_c, gemv_y_slot_s, gemv_y_tok_s, gyr_c,
+                    eff_rows, eff_cols, skip_missing, stream);
+            }
+            FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
-        FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         if (need_y_rot_dec) {
             launch_moe_fwht_post_pairs_f32(
                 tbl, n_pairs, top_k, n_logical_experts,
                 d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
-                d_y_rot, d_y, y_slot_s, y_tok_s, skip_missing, stream);
+                d_y_rot, gemv_y, gemv_y_slot_s, gemv_y_tok_s, skip_missing, stream);
+            FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+        }
+        if (overlap) {
+            const dim3 gp((eff_rows + 255u) / 256u, std::min<uint32_t>(n_pairs, 65535u));
+            moe_y_slots_post_kernel<<<gp, 256u, 0, stream>>>(
+                n_pairs, top_k, tbl->max_slots, n_logical_experts,
+                d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
+                d_y_stage, eff_rows, 0u, eff_rows, 0.0f, false, d_y, y_slot_s, y_tok_s, skip_missing);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
         return FTQ_OK;
     }
 
-    const uint32_t eff_prec = prec_flags & (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16);
+    const uint32_t eff_prec = prec_flags & (FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_EXEC_MODE_MASK);
     const uint32_t eff_moe = moe_flags & (FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT);
     bool unused_handled = false;
     return moe_grouped_prefill(
@@ -1908,10 +1980,10 @@ static ftq_status validate_moe_routed_op(
         return FTQ_ERROR_UNSUPPORTED;
     }
 
-    const uint32_t allowed_prec = FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
-    if ((op->prec_flags & ~allowed_prec) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    FTQ_RETURN_IF_ERROR(ftq_internal::validate_exec_and_prec_flags(op->prec_flags, false));
+    const uint32_t exec_mode = FTQ_EXEC_MODE(op->prec_flags);
     if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-        return ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) ? FTQ_ERROR_INVALID_ARG : FTQ_ERROR_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
     if (op->x_dtype != FTQ_DTYPE_BLOCK_I8 && op->act_block_i8 != nullptr) return FTQ_ERROR_INVALID_ARG;
     if (!std::isfinite(op->beta)) return FTQ_ERROR_INVALID_ARG;
@@ -2145,13 +2217,23 @@ static ftq_status validate_moe_routed_op(
     const size_t n_pairs = n_pairs_sz;
     const bool direct_f32_y = (op->y_dtype == FTQ_DTYPE_F32 && op->beta == 0.0f && !out->is_sliced);
 
+    const bool prefill_force = (exec_mode == FTQ_EXEC_PREFILL);
     if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
         out->selected_path = FTQ_PATH_WEIGHTED_REDUCE;
-    } else if (out->is_packed && op->n_tokens > 4u && (op->prec_flags & (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8))) {
+    } else if (exec_mode == FTQ_EXEC_DECODE) {
+        out->selected_path = ((op->prec_flags & FTQ_PREC_ALLOW_FP16) && tbl->all_fp16_mma_safe &&
+                              (!tbl_gate || tbl_gate->all_fp16_mma_safe))
+            ? FTQ_PATH_FP16_MMA
+            : FTQ_PATH_F32;
+    } else if (out->is_packed && (prefill_force || op->n_tokens > 4u) &&
+               (op->prec_flags & (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8))) {
         out->selected_path = FTQ_PATH_PACKED_GLU;
-    } else if ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) && tbl->sm_major >= 8 && tbl->any_w8a8_eligible && n_pairs >= 16u) {
+    } else if ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) && tbl->sm_major >= 8 && tbl->any_w8a8_eligible &&
+               (prefill_force ? (n_pairs >= 1u) : (n_pairs >= 16u))) {
         out->selected_path = FTQ_PATH_W8A8_MMA;
-    } else if ((op->prec_flags & FTQ_PREC_ALLOW_FP16) && tbl->all_fp16_mma_safe && (op->n_tokens <= 8u || tbl->sm_major >= 8)) {
+    } else if ((op->prec_flags & FTQ_PREC_ALLOW_FP16) &&
+               (prefill_force ? (tbl->sm_major >= 8 && tbl->any_fp16_mma_safe)
+                              : (tbl->all_fp16_mma_safe && (op->n_tokens <= 8u || tbl->sm_major >= 8)))) {
         out->selected_path = FTQ_PATH_FP16_MMA;
     } else {
         out->selected_path = FTQ_PATH_F32;
@@ -2173,10 +2255,37 @@ static ftq_status validate_moe_routed_op(
         est_ws += y_tmp_b;
         out->extra_launches += 1u;
     }
-    if (op->n_tokens > 4u || n_pairs > 64u || out->has_epi) {
-        size_t base_prefill = 0u;
+    if (exec_mode == FTQ_EXEC_DECODE) {
+        size_t x_st_b = 0u;
+        if (!align256_size(n_unique_x * size_t(tbl->cols) * sizeof(float), &x_st_b)) return FTQ_ERROR_BAD_SHAPE;
+        est_ws += x_st_b;
+        if (op->output_mode == FTQ_MOE_OUT_SLOTS) {
+            size_t y_ov_b = 0u;
+            if (!align256_size(n_pairs * size_t(out->y_full_rows) * sizeof(float), &y_ov_b)) return FTQ_ERROR_BAD_SHAPE;
+            est_ws += y_ov_b;
+            auto rot_ws_for = [&](const ::ftq_cuda_moe_table *mt) -> ftq_status {
+                if (!mt) return FTQ_OK;
+                size_t xr = 0u, yr = 0u;
+                if (mt->has_rot_in && !align256_size(n_pairs * size_t(mt->pc_max) * sizeof(float), &xr)) return FTQ_ERROR_BAD_SHAPE;
+                if (mt->has_rot_out && !align256_size(n_pairs * size_t(mt->pr_max) * sizeof(float), &yr)) return FTQ_ERROR_BAD_SHAPE;
+                est_ws += xr + yr;
+                return FTQ_OK;
+            };
+            FTQ_RETURN_IF_ERROR(rot_ws_for(tbl));
+            if (out->has_epi && epi->glu_op != FTQ_GLU_NONE) {
+                FTQ_RETURN_IF_ERROR(rot_ws_for(tbl_gate));
+                size_t glu_b = 0u;
+                if (!align256_size(n_pairs * size_t(tbl->rows) * (out->is_packed ? 1u : 2u) * sizeof(float), &glu_b)) {
+                    return FTQ_ERROR_BAD_SHAPE;
+                }
+                est_ws += glu_b;
+            }
+        }
+    } else if (prefill_force || op->n_tokens > 4u || n_pairs > 64u || out->has_epi) {
+        size_t base_prefill = 0u, y_rot_pf = 0u;
         if (!align256_size(n_pairs * size_t(tbl->pc_max) * sizeof(float), &base_prefill)) return FTQ_ERROR_BAD_SHAPE;
-        est_ws += base_prefill + 65536u;
+        if (tbl->has_rot_out && !align256_size(n_pairs * size_t(tbl->pr_max) * sizeof(float), &y_rot_pf)) return FTQ_ERROR_BAD_SHAPE;
+        est_ws += base_prefill + y_rot_pf + 65536u;
         if (out->has_epi && epi->glu_op != FTQ_GLU_NONE) {
             size_t glu_b = 0u;
             if (!align256_size(n_pairs * size_t(tbl->rows) * (out->is_packed ? 1u : 2u) * sizeof(float), &glu_b)) {
@@ -2307,7 +2416,7 @@ ftq_status cuda_moe_routed_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, ftq_pro
             d_x_f32, eff_x_slot_b, eff_x_tok_b,
             cuda_buf_ptr<const float>(op->probs), op->probs_slot_stride_bytes, op->probs_token_stride_bytes,
             cuda_buf_ptr<const float>(op->residual), op->residual_row_stride_bytes,
-            d_y_stage, eff_y_tok_b, stream);
+            d_y_stage, eff_y_tok_b, stream, &arena);
         if (st == FTQ_OK && !direct_y_f32) {
             const float *src_slice = d_y_stage + res.row_begin;
             if (op->y_dtype == FTQ_DTYPE_F32) {

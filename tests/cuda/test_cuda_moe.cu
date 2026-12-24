@@ -2593,6 +2593,218 @@ int ftq_test_cuda_moe(void) {
         cudaFree(d_arena);
     }
 
+    /* 9e. Explicit execution_mode contract (FTQ_EXEC_DECODE 0-ULP batch & hot-expert routing invariance + FTQ_EXEC_PREFILL) */
+    {
+        ftq::ThreadPool pool(2);
+        ftq_encode_opts eo = fast_test_encode_opts();
+        const uint32_t NSLOTS = 4u, TOPK = 2u, R = 256u, C = 1024u, LDX = C + 1u;
+        const uint32_t dec_pf = FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8;
+        const uint32_t dec_f32 = FTQ_EXEC_DECODE | FTQ_PREC_F32;
+
+        std::vector<ftq::OwnedTensor> eu, eg;
+        for (uint32_t s = 0u; s < NSLOTS; ++s) {
+            std::vector<float> Wu((size_t)R * C), Wg((size_t)R * C);
+            for (size_t i = 0; i < Wu.size(); ++i) {
+                Wu[i] = 0.25f * std::sin((float)(i * (3u + s) + s * 17u));
+                Wg[i] = 0.22f * std::cos((float)(i * (5u + s) + s * 23u));
+            }
+            eu.push_back(ftq::encode_f32(Wu.data(), R, C, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool, &eo));
+            eg.push_back(ftq::encode_f32(Wg.data(), R, C, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool, &eo));
+        }
+        ftq_tensor tv0 = eu[0].view();
+        uint64_t bsz = 0u;
+        CCHECK(ftq_blob_size(&tv0, &bsz) == FTQ_OK, "9e blob_size");
+        const size_t st_b = (size_t)((bsz + 15ull) & ~15ull);
+        std::vector<uint8_t> h_bu(NSLOTS * st_b, 0u), h_bg(NSLOTS * st_b, 0u);
+        for (uint32_t s = 0u; s < NSLOTS; ++s) {
+            ftq_tensor tu = eu[s].view(), tg = eg[s].view();
+            uint64_t wu_b = 0u, wg_b = 0u;
+            CCHECK(ftq_blob_write(&tu, h_bu.data() + s * st_b, bsz, &wu_b) == FTQ_OK &&
+                   ftq_blob_write(&tg, h_bg.data() + s * st_b, bsz, &wg_b) == FTQ_OK, "9e blob_write");
+        }
+        void *d_bu = nullptr, *d_bg = nullptr;
+        CCHECK(cudaMalloc(&d_bu, h_bu.size()) == cudaSuccess &&
+               cudaMalloc(&d_bg, h_bg.size()) == cudaSuccess, "9e arena malloc");
+        CCHECK(cudaMemcpy(d_bu, h_bu.data(), h_bu.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_bg, h_bg.data(), h_bg.size(), cudaMemcpyHostToDevice) == cudaSuccess, "9e arena h2d");
+
+        ftq_moe_part_desc pds[2]{};
+        ftq_moe_part_desc_init(&pds[0]);
+        pds[0].base = ftq_buf_ptr(d_bu, h_bu.size());
+        pds[0].stride_bytes = st_b;
+        ftq_moe_part_desc_init(&pds[1]);
+        pds[1].base = ftq_buf_ptr(d_bg, h_bg.size());
+        pds[1].stride_bytes = st_b;
+        ftq_moe_table_desc td{};
+        ftq_moe_table_desc_init(&td);
+        td.mode = FTQ_MOE_TABLE_STATIC;
+        td.n_slots = NSLOTS;
+        td.n_parts = 2u;
+        td.parts = pds;
+        ftq_moe_table *mtbl = nullptr;
+        CCHECK(ftq_moe_table_create(ctx, &td, &mtbl) == FTQ_OK, "9e moe_table_create");
+
+        /* Skewed hot-expert routing: expert 0 hit on EVERY token (count=5, 8, 16 crosses select_slot_bucket FP16/W8A8 thresholds!) */
+        std::vector<int32_t> h_ids(16u * TOPK), h_ids_alt(16u * TOPK);
+        std::vector<float> h_x(16u * LDX), h_prb(16u * TOPK), h_res(16u * R);
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            h_ids[2u * t + 0u] = 0;
+            h_ids[2u * t + 1u] = int32_t(1u + (t % (NSLOTS - 1u)));
+            /* Alternate peer draft routing for tokens 1..15 while keeping token 0 identical */
+            h_ids_alt[2u * t + 0u] = (t == 0u) ? 0 : 3;
+            h_ids_alt[2u * t + 1u] = (t == 0u) ? h_ids[1] : 2;
+            h_prb[2u * t + 0u] = 0.65f;
+            h_prb[2u * t + 1u] = 0.35f;
+        }
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.35f * std::sin((float)(i * 19 + 3));
+        for (size_t i = 0; i < h_res.size(); ++i) h_res[i] = 0.08f * std::cos((float)(i * 5 + 1));
+
+        int32_t *d_ids = nullptr, *d_ids_alt = nullptr, *d_ids1 = nullptr;
+        float *d_x = nullptr, *d_prb = nullptr, *d_res = nullptr, *d_y = nullptr, *d_x1 = nullptr, *d_y1 = nullptr;
+        CCHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)) == cudaSuccess &&
+               cudaMalloc(&d_ids_alt, h_ids_alt.size() * sizeof(int32_t)) == cudaSuccess &&
+               cudaMalloc(&d_ids1, TOPK * sizeof(int32_t)) == cudaSuccess &&
+               cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess &&
+               cudaMalloc(&d_prb, h_prb.size() * sizeof(float)) == cudaSuccess &&
+               cudaMalloc(&d_res, h_res.size() * sizeof(float)) == cudaSuccess &&
+               cudaMalloc(&d_y, 16u * TOPK * R * sizeof(float)) == cudaSuccess &&
+               cudaMalloc(&d_x1, C * sizeof(float)) == cudaSuccess &&
+               cudaMalloc(&d_y1, TOPK * R * sizeof(float)) == cudaSuccess, "9e io malloc");
+        CCHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_ids_alt, h_ids_alt.data(), h_ids_alt.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_prb, h_prb.data(), h_prb.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_res, h_res.data(), h_res.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "9e io h2d");
+
+        ftq_cmd cmd_s = ftq_cmd_cuda(stream, ftq_buf_null(), 0u);
+
+        /* Validation & FTQ_EXEC_PREFILL override at M=2 (<= 4 decode threshold) */
+        {
+            ftq_moe_routed_op rop{};
+            ftq_moe_routed_op_init(&rop);
+            rop.n_tokens = 2u;
+            rop.top_k = TOPK;
+            rop.n_x_slots = 1u;
+            rop.ids = ftq_buf_ptr(d_ids, 2u * TOPK * sizeof(int32_t));
+            rop.x = ftq_buf_ptr(d_x1, C * sizeof(float));
+            rop.y = ftq_buf_ptr(d_y, 2u * TOPK * R * sizeof(float));
+            ftq_op_check_arg ca{};
+            ftq_op_check_arg_init(&ca, FTQ_OP_MOE_ROUTED);
+            ca.moe_proj = ftq_proj(mtbl, 0u);
+            ca.op_desc = &rop;
+            ftq_op_requirements rq{};
+            ftq_op_requirements_init(&rq);
+
+            rop.prec_flags = FTQ_EXEC_MODE_MASK;
+            CCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                   rq.reject_reason == FTQ_ERROR_UNSUPPORTED, "9e op_check rejects mode 3");
+            CCHECK(ftq_moe_routed(ctx, &cmd_s, ftq_proj(mtbl, 0u), &rop) == FTQ_ERROR_UNSUPPORTED, "9e exec rejects mode 3");
+
+            rop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+            CCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                   rq.reject_reason == FTQ_ERROR_INVALID_ARG, "9e op_check rejects DECODE|STRICT_I8");
+            CCHECK(ftq_moe_routed(ctx, &cmd_s, ftq_proj(mtbl, 0u), &rop) == FTQ_ERROR_INVALID_ARG, "9e exec rejects DECODE|STRICT_I8");
+
+            rop.x = ftq_buf_ptr(d_x, ((size_t)LDX + C) * sizeof(float));
+            rop.x_token_stride_bytes = (uint64_t)LDX * sizeof(float);
+            rop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16;
+            CCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 1u &&
+                   rq.selected_path == FTQ_PATH_W8A8_MMA, "9e MoE EXEC_PREFILL selects W8A8_MMA at M=2");
+            CCHECK(ftq_moe_routed(ctx, &cmd_s, ftq_proj(mtbl, 0u), &rop) == FTQ_OK, "9e MoE EXEC_PREFILL M=2 run");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9e MoE EXEC_PREFILL sync");
+        }
+
+        /* 0-ULP bit-identity across M=1 vs M={2,5,8,16} + peer-token routing invariance */
+        for (int mmode = 0; mmode < 4; ++mmode) {
+            /* 0: OUT_SLOTS ALLOW_FP16|W8A8; 1: OUT_SLOTS F32; 2: OUT_SLOTS dual SwiGLU; 3: OUT_WEIGHTED_REDUCE */
+            const uint32_t pf = (mmode == 1) ? dec_f32 : dec_pf;
+            const uint32_t per_tok = (mmode == 3) ? R : (TOPK * R);
+            std::vector<float> y_m1(16u * per_tok, 0.0f), y_got(16u * per_tok, 0.0f), y_alt(16u * per_tok, 0.0f);
+            ftq_epilogue mep{};
+            ftq_epilogue_init(&mep);
+            mep.glu_op = FTQ_GLU_SWIGLU;
+            mep.gate_proj = ftq_proj(mtbl, 1u);
+
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                CCHECK(cudaMemcpyAsync(d_ids1, h_ids.data() + (size_t)t * TOPK, TOPK * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+                       cudaMemcpyAsync(d_x1, h_x.data() + (size_t)t * LDX, C * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream) == cudaSuccess, "9e m1 h2d");
+                ftq_moe_routed_op r1{};
+                ftq_moe_routed_op_init(&r1);
+                r1.n_tokens = 1u;
+                r1.top_k = TOPK;
+                r1.n_x_slots = 1u;
+                r1.prec_flags = pf;
+                r1.ids = ftq_buf_ptr(d_ids1, TOPK * sizeof(int32_t));
+                r1.x = ftq_buf_ptr(d_x1, C * sizeof(float));
+                r1.y = ftq_buf_ptr(d_y1, per_tok * sizeof(float));
+                if (mmode == 2) {
+                    r1.epilogue = &mep;
+                } else if (mmode == 3) {
+                    r1.output_mode = FTQ_MOE_OUT_WEIGHTED_REDUCE;
+                    r1.probs = ftq_buf_ptr(d_prb + (size_t)t * TOPK, TOPK * sizeof(float));
+                    r1.residual = ftq_buf_ptr(d_res + (size_t)t * R, R * sizeof(float));
+                }
+                CCHECK(ftq_moe_routed(ctx, &cmd_s, ftq_proj(mtbl, 0u), &r1) == FTQ_OK, "9e M=1 moe");
+                CCHECK(cudaMemcpyAsync(y_m1.data() + (size_t)t * per_tok, d_y1, per_tok * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9e M=1 d2h");
+            }
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9e M=1 sync");
+
+            for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                ftq_moe_routed_op rop{};
+                ftq_moe_routed_op_init(&rop);
+                rop.n_tokens = M;
+                rop.top_k = TOPK;
+                rop.n_x_slots = 1u;
+                rop.prec_flags = pf;
+                rop.x_token_stride_bytes = (uint64_t)LDX * sizeof(float);
+                rop.ids = ftq_buf_ptr(d_ids, (size_t)M * TOPK * sizeof(int32_t));
+                rop.x = ftq_buf_ptr(d_x, ((size_t)(M - 1u) * LDX + C) * sizeof(float));
+                rop.y = ftq_buf_ptr(d_y, (size_t)M * per_tok * sizeof(float));
+                if (mmode == 2) {
+                    rop.epilogue = &mep;
+                } else if (mmode == 3) {
+                    rop.output_mode = FTQ_MOE_OUT_WEIGHTED_REDUCE;
+                    rop.probs = ftq_buf_ptr(d_prb, (size_t)M * TOPK * sizeof(float));
+                    rop.residual = ftq_buf_ptr(d_res, (size_t)M * R * sizeof(float));
+                }
+                ftq_op_check_arg ca{};
+                ftq_op_check_arg_init(&ca, FTQ_OP_MOE_ROUTED);
+                ca.moe_proj = ftq_proj(mtbl, 0u);
+                ca.op_desc = &rop;
+                ftq_op_requirements rq{};
+                ftq_op_requirements_init(&rq);
+                CCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 1u, "9e op_check decode");
+                void *d_scr = nullptr;
+                if (rq.scratch_bytes > 0u) CCHECK(cudaMalloc(&d_scr, size_t(rq.scratch_bytes)) == cudaSuccess, "9e scr");
+                ftq_cmd gcmd = ftq_cmd_cuda(stream, d_scr ? ftq_buf_ptr(d_scr, rq.scratch_bytes) : ftq_buf_null(),
+                                            FTQ_CMD_DEBUG_ASSERT_GRAPH);
+                CCHECK(ftq_moe_routed(ctx, &gcmd, ftq_proj(mtbl, 0u), &rop) == FTQ_OK, "9e batched moe decode");
+                CCHECK(cudaMemcpy(y_got.data(), d_y, (size_t)M * per_tok * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "9e d2h");
+                CCHECK(std::memcmp(y_got.data(), y_m1.data(), (size_t)M * per_tok * sizeof(float)) == 0,
+                       "9e CUDA MoE EXEC_DECODE 0-ULP bit-exact vs M=1");
+
+                /* Mutate peer tokens 1..M-1 routing and verify token 0 output is 0-ULP invariant */
+                if (M == 16u) {
+                    rop.ids = ftq_buf_ptr(d_ids_alt, (size_t)M * TOPK * sizeof(int32_t));
+                    CCHECK(ftq_moe_routed(ctx, &gcmd, ftq_proj(mtbl, 0u), &rop) == FTQ_OK, "9e alt routing");
+                    CCHECK(cudaMemcpy(y_alt.data(), d_y, (size_t)M * per_tok * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "9e alt d2h");
+                    CCHECK(std::memcmp(y_alt.data(), y_m1.data(), per_tok * sizeof(float)) == 0,
+                           "9e CUDA MoE EXEC_DECODE token 0 0-ULP routing-invariant under peer routing change");
+                }
+                if (d_scr) cudaFree(d_scr);
+            }
+        }
+
+        cudaFree(d_y1); cudaFree(d_x1); cudaFree(d_y); cudaFree(d_res); cudaFree(d_prb);
+        cudaFree(d_x); cudaFree(d_ids1); cudaFree(d_ids_alt); cudaFree(d_ids);
+        ftq_moe_table_destroy(mtbl);
+        cudaFree(d_bg); cudaFree(d_bu);
+        std::printf("[PASS] 9e. FTQ_EXEC_DECODE 0-ULP batch & hot-expert routing invariance + FTQ_EXEC_PREFILL on CUDA MoE verified\n");
+    }
+
     cudaStreamDestroy(stream);
     ftq_ctx_destroy(ctx);
     std::printf("[PASS] 9. Stage 2 MoE v2 ftq_moe_table_create & ftq_moe_routed (heterogeneous, 3-tier, routing, tight/strided, overlap, +159, odd, epilogue, 3-part bundle, F16/BLOCK_I8/beta/slice) verified\n");

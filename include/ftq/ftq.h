@@ -47,6 +47,18 @@ extern "C" {
 #define FTQ_PREC_ALLOW_W8A8 (1u << 1)
 #define FTQ_PREC_STRICT_I8  (1u << 2) /* Requires native W8A8; forbids fallback (must pair with ALLOW_W8A8) */
 
+/* Execution phase contract encoded in prec_flags bits 4..5 (zero ABI break on FTQ_ABI_VERSION = 1).
+ *   FTQ_EXEC_AUTO    (0): default batch-threshold heuristic dispatch.
+ *   FTQ_EXEC_DECODE  (1 << 4): deterministic batch/routing-invariant decode & multi-token verification;
+ *                              every token 0..M-1 produces bit-identical output to single-token M=1 decode.
+ *   FTQ_EXEC_PREFILL (2 << 4): throughput-oriented batched MMA / W8A8 prefill regardless of small M. */
+#define FTQ_EXEC_MODE_SHIFT 4u
+#define FTQ_EXEC_MODE_MASK  (3u << FTQ_EXEC_MODE_SHIFT)
+#define FTQ_EXEC_AUTO       (0u << FTQ_EXEC_MODE_SHIFT)
+#define FTQ_EXEC_DECODE     (1u << FTQ_EXEC_MODE_SHIFT)
+#define FTQ_EXEC_PREFILL    (2u << FTQ_EXEC_MODE_SHIFT)
+#define FTQ_EXEC_MODE(pf)   ((uint32_t)(pf) & FTQ_EXEC_MODE_MASK)
+
 /* Operation identifiers (for ftq_op_check and ftq_workspace_size) */
 #define FTQ_OP_LINEAR       1u
 #define FTQ_OP_MOE_ROUTED   2u

@@ -823,6 +823,61 @@ int ftq_test_cuda_moe_grouped(void) {
                 cudaFree(d_y16);
             }
 
+            /* (j3) FTQ_EXEC_* contract validation & 0-ULP group-count invariance on ftq_moe_grouped */
+            {
+                ftq_moe_grouped_op gde = gds;
+                ftq_op_check_arg gca{};
+                ftq_op_check_arg_init(&gca, FTQ_OP_MOE_GROUPED);
+                gca.op_desc = &gde;
+                ftq_op_requirements grq{};
+                ftq_op_requirements_init(&grq);
+
+                gde.prec_flags = FTQ_EXEC_MODE_MASK;
+                CCHECK(ftq_op_check(ctx, &gca, &grq) == FTQ_OK && grq.supported == 0u &&
+                       grq.reject_reason == FTQ_ERROR_UNSUPPORTED, "j3 grouped op_check rejects mode 3");
+                CCHECK(ftq_moe_grouped(ctx, &cmd, &gde) == FTQ_ERROR_UNSUPPORTED, "j3 grouped exec rejects mode 3");
+
+                gde.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+                CCHECK(ftq_op_check(ctx, &gca, &grq) == FTQ_OK && grq.supported == 0u &&
+                       grq.reject_reason == FTQ_ERROR_INVALID_ARG, "j3 grouped op_check rejects DECODE|STRICT_I8");
+                CCHECK(ftq_moe_grouped(ctx, &cmd, &gde) == FTQ_ERROR_INVALID_ARG, "j3 grouped exec rejects DECODE|STRICT_I8");
+
+                std::vector<float> y_dec((size_t)Ts * yf, -1.0f), y_pre((size_t)Ts * yf, -2.0f);
+                gde.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8;
+                CCHECK(ftq_op_check(ctx, &gca, &grq) == FTQ_OK && grq.supported == 1u, "j3 grouped op_check DECODE");
+                CCHECK(ftq_moe_grouped(ctx, &cmd, &gde) == FTQ_OK, "j3 grouped DECODE launch");
+                CCHECK(cudaMemcpy(y_dec.data(), d_y, y_dec.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "j3 d2h dec");
+
+                gde.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8;
+                CCHECK(ftq_op_check(ctx, &gca, &grq) == FTQ_OK && grq.supported == 1u, "j3 grouped op_check PREFILL");
+                CCHECK(ftq_moe_grouped(ctx, &cmd, &gde) == FTQ_OK, "j3 grouped PREFILL launch");
+                CCHECK(cudaMemcpy(y_pre.data(), d_y, y_pre.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "j3 d2h pre");
+                CCHECK(std::memcmp(y_dec.data(), y_pre.data(), y_dec.size() * sizeof(float)) == 0,
+                       "j3 grouped DECODE vs PREFILL 0-ULP bit-exact");
+
+                /* Compare entry 0 output when group 0 has 1 entry vs full batch */
+                int32_t st_single[3] = {0, 1, 1};
+                int32_t *d_st1 = nullptr;
+                float *d_y1 = nullptr;
+                CCHECK(cudaMalloc(&d_st1, sizeof(st_single)) == cudaSuccess &&
+                       cudaMalloc(&d_y1, (size_t)Ts * yf * sizeof(float)) == cudaSuccess, "j3 st1 malloc");
+                CCHECK(cudaMemcpy(d_st1, st_single, sizeof(st_single), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemset(d_y1, 0, (size_t)Ts * yf * sizeof(float)) == cudaSuccess, "j3 st1 h2d");
+                ftq_moe_grouped_op gd1 = gde;
+                gd1.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8;
+                gd1.group_starts = ftq_buf_ptr(d_st1, sizeof(st_single));
+                gd1.y = ftq_buf_ptr(d_y1, (size_t)Ts * yf * sizeof(float));
+                CCHECK(ftq_moe_grouped(ctx, &cmd, &gd1) == FTQ_OK, "j3 single-entry grouped launch");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "j3 single-entry sync");
+                std::vector<float> y1_all((size_t)Ts * yf, 0.0f);
+                CCHECK(cudaMemcpy(y1_all.data(), d_y1, y1_all.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "j3 y1 d2h");
+                const size_t dst0 = gc.null_tok_dst ? size_t(0) : size_t(h_ds[0]);
+                CCHECK(std::memcmp(&y_dec[dst0 * yf], &y1_all[dst0 * yf], Rs * sizeof(float)) == 0,
+                       "j3 grouped EXEC_DECODE 0-ULP entry invariance");
+                cudaFree(d_y1);
+                cudaFree(d_st1);
+            }
+
             for (uint32_t g = 0; g < Gs; ++g) { cudaFree(du[g]); cudaFree(dg[g]); }
             cudaFree(d_pu); cudaFree(d_pg); cudaFree(d_st); cudaFree(d_tk); cudaFree(d_ds);
             cudaFree(d_x); cudaFree(d_y); cudaFree(d_stat);

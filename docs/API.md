@@ -32,7 +32,7 @@
   - `ftq_op_check(ctx, &arg, &req)` — Validates support using the same internal dispatch predicate, reports `selected_path` (`FTQ_PATH_*`, including `FTQ_PATH_PASSTHROUGH_F32 (8u)`, `FTQ_PATH_PASSTHROUGH_FP16_MMA (9u)`, `FTQ_PATH_PASSTHROUGH_W8A8_MMA (10u)`, and reserved `FTQ_PATH_PASSTHROUGH_NATIVE (11u)`), `capturable`, `extra_launches`, and exact `scratch_bytes` / `scratch_align`.
 
 ### 7 Unified Compute Verbs + CPU View Fast Path
-1. `ftq_linear(ctx, cmd, w, op)` — Dense GEMV/GEMM (`FTQ_DTYPE_F32 | F16 | I8 | BLOCK_I8` inputs, `FTQ_DTYPE_F32 | F16` outputs, `prec_flags` `FTQ_PREC_F32` / `FTQ_PREC_ALLOW_FP16` / `FTQ_PREC_ALLOW_W8A8` / `FTQ_PREC_STRICT_I8`, optional `[row_begin, row_end)` slice, CPU scattered pointers, and optional `ftq_epilogue`).
+1. `ftq_linear(ctx, cmd, w, op)` — Dense GEMV/GEMM (`FTQ_DTYPE_F32 | F16 | I8 | BLOCK_I8` inputs, `FTQ_DTYPE_F32 | F16` outputs, `prec_flags` `FTQ_PREC_F32` / `FTQ_PREC_ALLOW_FP16` / `FTQ_PREC_ALLOW_W8A8` / `FTQ_PREC_STRICT_I8` combined with execution phase `FTQ_EXEC_AUTO` / `FTQ_EXEC_DECODE` / `FTQ_EXEC_PREFILL` in bits `4..5` across `ftq_linear`, `ftq_moe_routed`, and `ftq_moe_grouped`, optional `[row_begin, row_end)` slice, CPU scattered pointers, and optional `ftq_epilogue`).
 2. `ftq_moe_routed(ctx, cmd, proj, op)` — Slot-indexed routed MoE (`FTQ_MOE_OUT_SLOTS` or `FTQ_MOE_OUT_WEIGHTED_REDUCE`, optional `expert_to_slot`, `FTQ_MOE_SKIP_MISSING`, `FTQ_MOE_KEEP_ROT_OUT`, `FTQ_MOE_MISSING_IS_ERROR`, optional sticky `status`, optional `ftq_epilogue`).
 3. `ftq_moe_grouped(ctx, cmd, op)` — Pointer-driven CSR grouped MoE (`FTQ_ROUTE_DOMAIN_DEVICE_CSR` / `FTQ_ROUTE_DOMAIN_HOST_CSR`, `group_ptrs`, optional `gate_group_ptrs`, `group_starts`, `d_n_groups`, `entry_tok`, `entry_dst`, `weight_class`, optional `ftq_epilogue`).
 4. `ftq_get_rows(ctx, cmd, w, op)` — Gather-decodes arbitrary `row_ids` into dense `F32`/`F16` rows for both `FTQ_FLAG_ROW_TILE` (`1×128`) and standard `16×16` tensors (default OOB zero-fill; `FTQ_GET_ROWS_STRICT_OOB` for strict OOB error/status).
@@ -102,6 +102,10 @@ All GPU backends share the unified `ftq_weight`, `ftq_moe_table`, `ftq_op_check`
 ### Apple Metal ([include/ftq/ftq_metal.h](../include/ftq/ftq_metal.h))
 - `ftq_ctx_create_metal(void *mtl_device, ftq_ctx **out_ctx)` (`NULL` uses default system `MTLDevice`)
 - `ftq_metal_device(const ftq_ctx *ctx)` — Borrows `id<MTLDevice>`.
+- Zero-copy mmap & page-aligned host `MTLBuffer` helpers (`+1` retained; release with `ftq_metal_buffer_release`, while bound `ftq_weight` handles and in-flight command buffers retain the buffer independently):
+  - `ftq_metal_buffer_from_mmap_file(ctx, path, file_offset, length, &mtl_buf, &mapped_bytes)` — Read-only `mmap` (`file_offset` OS-page-aligned, `length == 0` maps through EOF; rounds `MTLBuffer` span up to VM page multiples internally without trailing file padding and writes exact unpadded `mapped_bytes`).
+  - `ftq_metal_buffer_from_host_nocopy(ctx, page_aligned_ptr, page_aligned_bytes, deallocator, user, &mtl_buf)` — Wraps an existing page-aligned VM region via `newBufferWithBytesNoCopy:` with optional C `ftq_metal_deallocator_fn`.
+  - `ftq_metal_buffer_release(mtl_buf)` — Releases `+1` retained `id<MTLBuffer>` handle (`NULL`-safe).
 - Inline helpers: `ftq_buf_mtl(mtl_buf, offset, size_bytes)`, `ftq_cmd_metal(mtl_cmd_buf, mtl_compute_encoder, scratch, flags)` (pass `FTQ_CMD_MTL_CONCURRENT` for `MTLDispatchTypeConcurrent` encoders).
 
 ### NVIDIA CUDA ([include/ftq/ftq_cuda.h](../include/ftq/ftq_cuda.h))
@@ -126,7 +130,7 @@ All GPU backends share the unified `ftq_weight`, `ftq_moe_table`, `ftq_op_check`
 
 ## 3. C++17, Python & Rust Bindings
 - **C++17 (`include/ftq/ftq.hpp`)**: Header-only RAII wrappers `ftq::Context`, `ftq::Weight`, `ftq::MoeTable`, `ftq::OwnedTensor`, `ftq::ThreadPool`, `ftq::Workspace`, and `ftq::Error`.
-- **Python (`bindings/python/ftq`)**: `ftq.encode(W, bpw=..., row_tile=..., lut_kind=..., custom_lut=...)`, `ftq.encode_torch(W_torch, bpw=..., row_tile=..., custom_lut=...)` (optional `torch>=2.10` extra; PyTorch + Triton CUDA / MPS GPU encoder supporting FP32/BF16/FP16/FP8/MXFP4/NVFP4), `t.decode()`, `t.get_rows(row_ids, dtype="f32"|"f16")`, `t.gemv(x)`, `t.dequant_i8(padded=...)`, `ftq.SafetensorsWriter` (including `shared_signs_in`, `shared_signs_out`, `rotation_group` deduplication) / `ftq.FtqBlobWriter` / unified `ftq.open_reader(path)`, and reference `ftq.nn.FTQLinear`. Automatically releases the Python GIL during C calls.
+- **Python (`bindings/python/ftq`)**: `ftq.encode(W, bpw=..., row_tile=..., lut_kind=..., custom_lut=...)`, `ftq.encode_torch(W_torch, bpw=..., row_tile=..., custom_lut=...)` (optional `torch>=2.10` extra; PyTorch + Triton CUDA / MPS GPU encoder supporting FP32/BF16/FP16/FP8/MXFP4/NVFP4), `t.decode()`, `t.get_rows(row_ids, dtype="f32"|"f16")`, `t.gemv(x)`, `t.dequant_i8(padded=...)`, `ftq.SafetensorsWriter` (including `shared_signs_in`, `shared_signs_out`, `rotation_group` deduplication, and `header_align=FTQ_SAFETENSORS_HEADER_ALIGNMENT` defaulting to `16384` B) / `ftq.FtqBlobWriter` / unified `ftq.open_reader(path)`, and reference `ftq.nn.FTQLinear`. Automatically releases the Python GIL during C calls.
   - **Pass-through wrappers (`lut=None`)**:
     - `ftq.wrap_mxfp4(weight_packed, scales_e8m0, *, cols=None)` — Zero-copy wrapper for packed E2M1 (`uint8`/`int8`) + E8M0 `(1, 32)` scales.
     - `ftq.wrap_nvfp4(weight_packed, scales_e4m3, global_scale, *, scale_mode, cols=None)` — Zero-copy wrapper for packed E2M1 + FP8 E4M3 `(1, 16)` scales + finite positive `global_scale`; `scale_mode` is required and must be `"mul"` or `"div"`.
@@ -173,7 +177,7 @@ Metal pass-through batch thresholds (default execution mode): dense W8A8 require
 
 | Operation / Feature | CPU | Apple Metal | CUDA / Vulkan / WebGPU |
 |---|---|---|---|
-| `ftq_weight_bind` (blob & sections) | Full (zero-copy or `FTQ_BIND_COPY`) | Full (shared `MTLBuffer` zero-copy for blobs; `FTQ_BIND_FROM_SECTIONS` stages into owned Metal buffers) | `FTQ_ERROR_UNSUPPORTED` (central gate + first-line guards) |
+| `ftq_weight_bind` (blob & sections) | Full (zero-copy or `FTQ_BIND_COPY`) | Full (shared `MTLBuffer` zero-copy for blobs & `FTQ_BIND_FROM_SECTIONS` when `!FTQ_BIND_COPY`; copies into owned Metal buffers under `FTQ_BIND_COPY` or `FTQ_BIND_FROM_HOST_TENSOR`) | `FTQ_ERROR_UNSUPPORTED` (central gate + first-line guards) |
 | `ftq_linear` `F32 → F32` | Full (`beta`, slices, scattered, `GLU_*`, `EXT_UP`, `PACKED_GATE_UP`, `BIAS_BCAST` / `BIAS_FULL`; excludes `FTQ_BIAS_EXPERT`) | Full (`beta == 0`, full rows, non-scattered, `GLU_*`, `PACKED_GATE_UP`, `EXT_UP`, `BIAS_BCAST` / `BIAS_FULL`; excludes `FTQ_BIAS_EXPERT`; batched FP32 for `batch > 8`; `TM=32 × TN=64` FP16 `matmul2d` with `scale_dot` flush) | `FTQ_ERROR_UNSUPPORTED` |
 | `ftq_linear` `F16 → F16` | Full | `batch == 1`, `epilogue == NULL` | `FTQ_ERROR_UNSUPPORTED` |
 | `ftq_linear` `I8` / `BLOCK_I8` inputs | Supported | `FTQ_ERROR_UNSUPPORTED` | `FTQ_ERROR_UNSUPPORTED` |

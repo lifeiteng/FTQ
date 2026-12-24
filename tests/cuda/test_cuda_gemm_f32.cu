@@ -1497,6 +1497,338 @@ int ftq_test_cuda_gemm_f32(void) {
             ftq_weight_destroy(ct_eu_rot);
             ftq_weight_destroy(ct_eu);
         }
+
+        /* 9b. Explicit execution_mode contract (FTQ_EXEC_DECODE 0-ULP invariance & FTQ_EXEC_PREFILL at M=1) */
+        {
+            const uint32_t R = 64u, C = 1024u, LDX = C + 1u;
+            const uint32_t dec_pf = FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8;
+            const uint32_t dec_f32 = FTQ_EXEC_DECODE | FTQ_PREC_F32;
+
+            std::vector<float> Wu((size_t)R * C), Wg((size_t)R * C), Wp((size_t)(2u * R) * C);
+            for (size_t i = 0; i < Wu.size(); ++i) {
+                Wu[i] = 0.25f * std::sin((float)(i * 7 + 3));
+                Wg[i] = 0.22f * std::cos((float)(i * 11 + 5));
+            }
+            for (size_t i = 0; i < Wp.size(); ++i) Wp[i] = 0.20f * std::sin((float)(i * 13 + 9));
+
+            auto enc_u = ftq::encode_f32(Wu.data(), R, C, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool, &eo);
+            auto enc_g = ftq::encode_f32(Wg.data(), R, C, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool, &eo);
+            auto enc_r = ftq::encode_f32(Wu.data(), R, C, FTQ_BPW_3_000, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo);
+            auto enc_p = ftq::encode_f32(Wp.data(), 2u * R, C, FTQ_BPW_4_000, 0u, FTQ_QUALITY_FAST, &pool, &eo);
+            ftq_tensor tv_u = enc_u.view(), tv_g = enc_g.view(), tv_r = enc_r.view(), tv_p = enc_p.view();
+
+            ftq_weight *cw_u = nullptr, *cw_g = nullptr, *cw_r = nullptr, *cw_p = nullptr;
+            CCHECK(bind_host_tensor(ctx, &tv_u, &cw_u) == FTQ_OK &&
+                   bind_host_tensor(ctx, &tv_g, &cw_g) == FTQ_OK &&
+                   bind_host_tensor(ctx, &tv_r, &cw_r) == FTQ_OK &&
+                   bind_host_tensor(ctx, &tv_p, &cw_p) == FTQ_OK, "9b bind weights");
+
+            std::vector<float> hx16(16u * LDX), hbias(16u * R), hgbias(R);
+            std::vector<uint16_t> hx16_h(16u * LDX);
+            for (size_t i = 0; i < hx16.size(); ++i) {
+                hx16[i] = 0.4f * std::sin((float)(i * 17 + 1));
+                hx16_h[i] = f32_to_f16(hx16[i]);
+            }
+            for (size_t i = 0; i < hbias.size(); ++i) hbias[i] = 0.05f * std::cos((float)(i * 3 + 2));
+            for (size_t i = 0; i < hgbias.size(); ++i) hgbias[i] = -0.03f * std::sin((float)(i + 4));
+
+            float *dx = nullptr, *dy = nullptr, *db = nullptr, *dgb = nullptr, *dx1 = nullptr, *dy1 = nullptr;
+            uint16_t *dxh = nullptr, *dyh = nullptr, *dxh1 = nullptr, *dyh1 = nullptr;
+            CCHECK(cudaMalloc(&dx, hx16.size() * sizeof(float)) == cudaSuccess &&
+                   cudaMalloc(&dy, 16u * R * sizeof(float)) == cudaSuccess &&
+                   cudaMalloc(&db, hbias.size() * sizeof(float)) == cudaSuccess &&
+                   cudaMalloc(&dgb, hgbias.size() * sizeof(float)) == cudaSuccess &&
+                   cudaMalloc(&dx1, C * sizeof(float)) == cudaSuccess &&
+                   cudaMalloc(&dy1, R * sizeof(float)) == cudaSuccess &&
+                   cudaMalloc(&dxh, hx16_h.size() * sizeof(uint16_t)) == cudaSuccess &&
+                   cudaMalloc(&dyh, 16u * R * sizeof(uint16_t)) == cudaSuccess &&
+                   cudaMalloc(&dxh1, C * sizeof(uint16_t)) == cudaSuccess &&
+                   cudaMalloc(&dyh1, R * sizeof(uint16_t)) == cudaSuccess, "9b malloc");
+            CCHECK(cudaMemcpy(dx, hx16.data(), hx16.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                   cudaMemcpy(db, hbias.data(), hbias.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                   cudaMemcpy(dgb, hgbias.data(), hgbias.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                   cudaMemcpy(dxh, hx16_h.data(), hx16_h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess,
+                   "9b h2d");
+
+            ftq_cmd cmd_s = ftq_cmd_cuda(stream, ftq_buf_null(), 0u);
+
+            /* Validation & FTQ_EXEC_PREFILL override at M=1 */
+            {
+                ftq_linear_op lop{};
+                ftq_linear_op_init(&lop);
+                lop.batch = 1u;
+                lop.x = ftq_buf_ptr(dx1, C * sizeof(float));
+                lop.y = ftq_buf_ptr(dy1, R * sizeof(float));
+                ftq_op_check_arg ca{};
+                ftq_op_check_arg_init(&ca, FTQ_OP_LINEAR);
+                ca.weight = cw_u;
+                ca.op_desc = &lop;
+                ftq_op_requirements rq{};
+                ftq_op_requirements_init(&rq);
+
+                lop.prec_flags = FTQ_EXEC_MODE_MASK;
+                CCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                       rq.reject_reason == FTQ_ERROR_UNSUPPORTED, "9b op_check rejects mode 3");
+                CCHECK(ftq_linear(ctx, &cmd_s, cw_u, &lop) == FTQ_ERROR_UNSUPPORTED, "9b exec rejects mode 3");
+
+                lop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+                CCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                       rq.reject_reason == FTQ_ERROR_INVALID_ARG, "9b op_check rejects DECODE|STRICT_I8 on F32");
+                CCHECK(ftq_linear(ctx, &cmd_s, cw_u, &lop) == FTQ_ERROR_INVALID_ARG, "9b exec rejects DECODE|STRICT_I8 on F32");
+
+                lop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16;
+                CCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 1u &&
+                       rq.selected_path == FTQ_PATH_W8A8_MMA, "9b EXEC_PREFILL selects W8A8_MMA at M=1");
+                CCHECK(cudaMemcpy(dx1, hx16.data(), C * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "9b x1");
+                CCHECK(ftq_linear(ctx, &cmd_s, cw_u, &lop) == FTQ_OK, "9b EXEC_PREFILL M=1 run");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9b EXEC_PREFILL M=1 sync");
+            }
+
+            /* Unfused F32 0-ULP bit-identity across M=1 vs M={2,5,8,16} (4B stride + 2D overlap + caller scratch + CUDA Graph) */
+            for (const ftq_weight *wt : {cw_u, cw_r}) {
+                for (uint32_t pf : {dec_pf, dec_f32}) {
+                    std::vector<float> y_m1(16u * R, 0.0f), y_got(16u * R, 0.0f);
+                    for (uint32_t m = 0u; m < 16u; ++m) {
+                        CCHECK(cudaMemcpyAsync(dx1, hx16.data() + (size_t)m * LDX, C * sizeof(float),
+                                               cudaMemcpyHostToDevice, stream) == cudaSuccess, "9b m1 h2d");
+                        ftq_linear_op l1{};
+                        ftq_linear_op_init(&l1);
+                        l1.batch = 1u;
+                        l1.prec_flags = pf;
+                        l1.x = ftq_buf_ptr(dx1, C * sizeof(float));
+                        l1.y = ftq_buf_ptr(dy1, R * sizeof(float));
+                        CCHECK(ftq_linear(ctx, &cmd_s, wt, &l1) == FTQ_OK, "9b M=1 unfused");
+                        CCHECK(cudaMemcpyAsync(y_m1.data() + (size_t)m * R, dy1, R * sizeof(float),
+                                               cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9b m1 d2h");
+                    }
+                    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9b m1 sync");
+
+                    for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                        ftq_linear_op lop{};
+                        ftq_linear_op_init(&lop);
+                        lop.batch = M;
+                        lop.prec_flags = pf;
+                        lop.x_row_stride_bytes = (uint64_t)LDX * sizeof(float);
+                        lop.x = ftq_buf_ptr(dx, ((size_t)(M - 1u) * LDX + C) * sizeof(float));
+                        lop.y = ftq_buf_ptr(dy, (size_t)M * R * sizeof(float));
+                        ftq_op_check_arg ca{};
+                        ftq_op_check_arg_init(&ca, FTQ_OP_LINEAR);
+                        ca.weight = wt;
+                        ca.op_desc = &lop;
+                        ftq_op_requirements rq{};
+                        ftq_op_requirements_init(&rq);
+                        CCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 1u, "9b op_check decode");
+
+                        void *d_scr = nullptr;
+                        if (rq.scratch_bytes > 0u) {
+                            CCHECK(cudaMalloc(&d_scr, size_t(rq.scratch_bytes)) == cudaSuccess, "9b scr");
+                        }
+                        ftq_cmd gcmd = ftq_cmd_cuda(stream,
+                                                    d_scr ? ftq_buf_ptr(d_scr, rq.scratch_bytes) : ftq_buf_null(),
+                                                    FTQ_CMD_DEBUG_ASSERT_GRAPH);
+
+                        /* Eager + CUDA Graph capture at M=5 */
+                        if (M == 5u) {
+                            cudaGraph_t gr = nullptr;
+                            cudaGraphExec_t gex = nullptr;
+                            CCHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess, "9b cap beg");
+                            CCHECK(ftq_linear(ctx, &gcmd, wt, &lop) == FTQ_OK, "9b cap linear");
+                            CCHECK(cudaStreamEndCapture(stream, &gr) == cudaSuccess, "9b cap end");
+                            CCHECK(cudaGraphInstantiate(&gex, gr, nullptr, nullptr, 0) == cudaSuccess, "9b cap inst");
+                            CCHECK(cudaGraphLaunch(gex, stream) == cudaSuccess, "9b cap launch");
+                            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9b cap sync");
+                            cudaGraphExecDestroy(gex);
+                            cudaGraphDestroy(gr);
+                        } else {
+                            CCHECK(ftq_linear(ctx, &gcmd, wt, &lop) == FTQ_OK, "9b eager linear");
+                        }
+                        CCHECK(cudaMemcpy(y_got.data(), dy, (size_t)M * R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "9b d2h");
+                        CCHECK(std::memcmp(y_got.data(), y_m1.data(), (size_t)M * R * sizeof(float)) == 0,
+                               "9b CUDA unfused EXEC_DECODE 0-ULP bit-exact vs M=1");
+                        if (d_scr) cudaFree(d_scr);
+
+                        /* 2D in-place overlap safety & 0-ULP parity */
+                        const size_t ov_b = std::max<size_t>((size_t)M * LDX * sizeof(float), (size_t)M * R * sizeof(float));
+                        void *d_xy = nullptr;
+                        CCHECK(cudaMalloc(&d_xy, ov_b) == cudaSuccess, "9b ov malloc");
+                        CCHECK(cudaMemcpy(d_xy, hx16.data(), (size_t)M * LDX * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "9b ov h2d");
+                        lop.x = ftq_buf_ptr(d_xy, ((size_t)(M - 1u) * LDX + C) * sizeof(float));
+                        lop.y = ftq_buf_ptr(d_xy, (size_t)M * R * sizeof(float));
+                        CCHECK(ftq_op_check(ctx, &ca, &rq) == FTQ_OK && rq.supported == 1u, "9b ov op_check");
+                        void *d_oscr = nullptr;
+                        if (rq.scratch_bytes > 0u) CCHECK(cudaMalloc(&d_oscr, size_t(rq.scratch_bytes)) == cudaSuccess, "9b oscr");
+                        ftq_cmd ocmd = ftq_cmd_cuda(stream, d_oscr ? ftq_buf_ptr(d_oscr, rq.scratch_bytes) : ftq_buf_null(), 0u);
+                        CCHECK(ftq_linear(ctx, &ocmd, wt, &lop) == FTQ_OK, "9b ov linear");
+                        CCHECK(cudaMemcpy(y_got.data(), d_xy, (size_t)M * R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "9b ov d2h");
+                        CCHECK(std::memcmp(y_got.data(), y_m1.data(), (size_t)M * R * sizeof(float)) == 0,
+                               "9b CUDA overlap EXEC_DECODE 0-ULP bit-exact vs M=1");
+                        if (d_oscr) cudaFree(d_oscr);
+                        cudaFree(d_xy);
+                    }
+                }
+            }
+
+            /* F16 in/out 0-ULP bit-identity across M=1 vs M={2,5,8,16} */
+            {
+                std::vector<uint16_t> yh_m1(16u * R, 0u), yh_got(16u * R, 0u);
+                for (uint32_t m = 0u; m < 16u; ++m) {
+                    CCHECK(cudaMemcpyAsync(dxh1, hx16_h.data() + (size_t)m * LDX, C * sizeof(uint16_t),
+                                           cudaMemcpyHostToDevice, stream) == cudaSuccess, "9b f16 m1 h2d");
+                    ftq_linear_op l1{};
+                    ftq_linear_op_init(&l1);
+                    l1.batch = 1u;
+                    l1.x_dtype = FTQ_DTYPE_F16;
+                    l1.y_dtype = FTQ_DTYPE_F16;
+                    l1.prec_flags = dec_pf;
+                    l1.x = ftq_buf_ptr(dxh1, C * sizeof(uint16_t));
+                    l1.y = ftq_buf_ptr(dyh1, R * sizeof(uint16_t));
+                    CCHECK(ftq_linear(ctx, &cmd_s, cw_u, &l1) == FTQ_OK, "9b f16 m1");
+                    CCHECK(cudaMemcpyAsync(yh_m1.data() + (size_t)m * R, dyh1, R * sizeof(uint16_t),
+                                           cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9b f16 m1 d2h");
+                }
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9b f16 sync");
+                for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                    ftq_linear_op lop{};
+                    ftq_linear_op_init(&lop);
+                    lop.batch = M;
+                    lop.x_dtype = FTQ_DTYPE_F16;
+                    lop.y_dtype = FTQ_DTYPE_F16;
+                    lop.prec_flags = dec_pf;
+                    lop.x_row_stride_bytes = (uint64_t)LDX * sizeof(uint16_t);
+                    lop.x = ftq_buf_ptr(dxh, ((size_t)(M - 1u) * LDX + C) * sizeof(uint16_t));
+                    lop.y = ftq_buf_ptr(dyh, (size_t)M * R * sizeof(uint16_t));
+                    CCHECK(ftq_linear(ctx, &cmd_s, cw_u, &lop) == FTQ_OK, "9b f16 batched");
+                    CCHECK(cudaMemcpy(yh_got.data(), dyh, (size_t)M * R * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess, "9b f16 d2h");
+                    CCHECK(std::memcmp(yh_got.data(), yh_m1.data(), (size_t)M * R * sizeof(uint16_t)) == 0,
+                           "9b CUDA F16 EXEC_DECODE 0-ULP bit-exact vs M=1");
+                }
+            }
+
+            /* Pre-quantized I8 input with EXEC_DECODE | STRICT_I8 | ALLOW_W8A8: 0-ULP across M=1 vs M={2,8,16,33} */
+            {
+                const uint32_t MI8 = 33u;
+                std::vector<int8_t> hq((size_t)MI8 * C);
+                std::vector<float> hsc(MI8);
+                for (uint32_t m = 0u; m < MI8; ++m) {
+                    hsc[m] = 0.02f * float(1u + (m % 7u));
+                    for (uint32_t c = 0u; c < C; ++c) hq[(size_t)m * C + c] = int8_t((int((m * 13u + c * 5u) % 251u)) - 125);
+                }
+                int8_t *dq = nullptr;
+                float *dsc = nullptr, *dy_i8 = nullptr;
+                CCHECK(cudaMalloc(&dq, hq.size()) == cudaSuccess &&
+                       cudaMalloc(&dsc, hsc.size() * sizeof(float)) == cudaSuccess &&
+                       cudaMalloc(&dy_i8, (size_t)MI8 * R * sizeof(float)) == cudaSuccess, "9b i8 malloc");
+                CCHECK(cudaMemcpy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(dsc, hsc.data(), hsc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "9b i8 h2d");
+                ftq_act_i8_desc ad{};
+                ftq_act_i8_desc_init(&ad);
+                ad.domain = FTQ_DOMAIN_LOGICAL;
+                std::vector<float> yi8_m1((size_t)MI8 * R), yi8_got((size_t)MI8 * R);
+                const uint32_t i8_pf = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+                for (uint32_t m = 0u; m < MI8; ++m) {
+                    ftq_linear_op l1{};
+                    ftq_linear_op_init(&l1);
+                    l1.batch = 1u;
+                    l1.x_dtype = FTQ_DTYPE_I8;
+                    l1.prec_flags = i8_pf;
+                    l1.act_i8 = &ad;
+                    l1.x = ftq_buf_ptr(dq + (size_t)m * C, C);
+                    l1.x_scales = ftq_buf_ptr(dsc + m, sizeof(float));
+                    l1.y = ftq_buf_ptr(dy1, R * sizeof(float));
+                    CCHECK(ftq_linear(ctx, &cmd_s, cw_u, &l1) == FTQ_OK, "9b i8 m1");
+                    CCHECK(cudaMemcpy(yi8_m1.data() + (size_t)m * R, dy1, R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "9b i8 m1 d2h");
+                }
+                for (uint32_t M : {2u, 8u, 16u, 33u}) {
+                    ftq_linear_op lop{};
+                    ftq_linear_op_init(&lop);
+                    lop.batch = M;
+                    lop.x_dtype = FTQ_DTYPE_I8;
+                    lop.prec_flags = i8_pf;
+                    lop.act_i8 = &ad;
+                    lop.x = ftq_buf_ptr(dq, (size_t)M * C);
+                    lop.x_scales = ftq_buf_ptr(dsc, (size_t)M * sizeof(float));
+                    lop.y = ftq_buf_ptr(dy_i8, (size_t)M * R * sizeof(float));
+                    CCHECK(ftq_linear(ctx, &cmd_s, cw_u, &lop) == FTQ_OK, "9b i8 batched");
+                    CCHECK(cudaMemcpy(yi8_got.data(), dy_i8, (size_t)M * R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "9b i8 d2h");
+                    CCHECK(std::memcmp(yi8_got.data(), yi8_m1.data(), (size_t)M * R * sizeof(float)) == 0,
+                           "9b CUDA I8 STRICT_I8 EXEC_DECODE 0-ULP bit-exact vs M=1");
+                }
+                cudaFree(dy_i8); cudaFree(dsc); cudaFree(dq);
+            }
+
+            /* Fused dense epilogues (bias, dual SwiGLU, packed SwiGLU) 0-ULP vs M=1 */
+            for (int ecase = 0; ecase < 3; ++ecase) {
+                const ftq_weight *wt = (ecase == 2) ? cw_p : cw_u;
+                std::vector<float> y_m1(16u * R, 0.0f), y_got(16u * R, 0.0f);
+                for (uint32_t m = 0u; m < 16u; ++m) {
+                    CCHECK(cudaMemcpyAsync(dx1, hx16.data() + (size_t)m * LDX, C * sizeof(float),
+                                           cudaMemcpyHostToDevice, stream) == cudaSuccess, "9b ep m1 h2d");
+                    ftq_epilogue ep1{};
+                    ftq_epilogue_init(&ep1);
+                    if (ecase == 0) {
+                        ep1.bias_kind = FTQ_BIAS_FULL;
+                        ep1.bias = ftq_buf_ptr(db + (size_t)m * R, R * sizeof(float));
+                    } else if (ecase == 1) {
+                        ep1.glu_op = FTQ_GLU_SWIGLU;
+                        ep1.w_gate = cw_g;
+                        ep1.bias_kind = FTQ_BIAS_FULL;
+                        ep1.bias = ftq_buf_ptr(db + (size_t)m * R, R * sizeof(float));
+                        ep1.gate_bias_kind = FTQ_BIAS_BCAST;
+                        ep1.gate_bias = ftq_buf_ptr(dgb, R * sizeof(float));
+                    } else {
+                        ep1.glu_op = FTQ_GLU_SWIGLU;
+                        ep1.flags = FTQ_EPI_PACKED_GATE_UP;
+                    }
+                    ftq_linear_op l1{};
+                    ftq_linear_op_init(&l1);
+                    l1.batch = 1u;
+                    l1.prec_flags = dec_pf;
+                    l1.x = ftq_buf_ptr(dx1, C * sizeof(float));
+                    l1.y = ftq_buf_ptr(dy1, R * sizeof(float));
+                    l1.epilogue = &ep1;
+                    CCHECK(ftq_linear(ctx, &cmd_s, wt, &l1) == FTQ_OK, "9b ep m1");
+                    CCHECK(cudaMemcpyAsync(y_m1.data() + (size_t)m * R, dy1, R * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9b ep m1 d2h");
+                }
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9b ep m1 sync");
+
+                for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                    ftq_epilogue ep{};
+                    ftq_epilogue_init(&ep);
+                    if (ecase == 0) {
+                        ep.bias_kind = FTQ_BIAS_FULL;
+                        ep.bias = ftq_buf_ptr(db, (size_t)M * R * sizeof(float));
+                    } else if (ecase == 1) {
+                        ep.glu_op = FTQ_GLU_SWIGLU;
+                        ep.w_gate = cw_g;
+                        ep.bias_kind = FTQ_BIAS_FULL;
+                        ep.bias = ftq_buf_ptr(db, (size_t)M * R * sizeof(float));
+                        ep.gate_bias_kind = FTQ_BIAS_BCAST;
+                        ep.gate_bias = ftq_buf_ptr(dgb, R * sizeof(float));
+                    } else {
+                        ep.glu_op = FTQ_GLU_SWIGLU;
+                        ep.flags = FTQ_EPI_PACKED_GATE_UP;
+                    }
+                    ftq_linear_op lop{};
+                    ftq_linear_op_init(&lop);
+                    lop.batch = M;
+                    lop.prec_flags = dec_pf;
+                    lop.x_row_stride_bytes = (uint64_t)LDX * sizeof(float);
+                    lop.x = ftq_buf_ptr(dx, ((size_t)(M - 1u) * LDX + C) * sizeof(float));
+                    lop.y = ftq_buf_ptr(dy, (size_t)M * R * sizeof(float));
+                    lop.epilogue = &ep;
+                    CCHECK(ftq_linear(ctx, &cmd_s, wt, &lop) == FTQ_OK, "9b ep batched");
+                    CCHECK(cudaMemcpy(y_got.data(), dy, (size_t)M * R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "9b ep d2h");
+                    CCHECK(std::memcmp(y_got.data(), y_m1.data(), (size_t)M * R * sizeof(float)) == 0,
+                           "9b CUDA epilogue EXEC_DECODE 0-ULP bit-exact vs M=1");
+                }
+            }
+
+            cudaFree(dyh1); cudaFree(dxh1); cudaFree(dyh); cudaFree(dxh);
+            cudaFree(dy1); cudaFree(dx1); cudaFree(dgb); cudaFree(db); cudaFree(dy); cudaFree(dx);
+            ftq_weight_destroy(cw_p); ftq_weight_destroy(cw_r); ftq_weight_destroy(cw_g); ftq_weight_destroy(cw_u);
+            std::printf("[PASS] 9b. FTQ_EXEC_DECODE 0-ULP batch invariance & FTQ_EXEC_PREFILL on CUDA ftq_linear verified\n");
+        }
     }
 
     cudaStreamDestroy(stream);

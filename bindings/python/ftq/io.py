@@ -61,6 +61,7 @@ from . import (
 )
 
 FTQ_SAFETENSORS_SCHEMA_VERSION = "1"
+FTQ_SAFETENSORS_HEADER_ALIGNMENT = 16384
 
 _MAX_ST_HEADER_BYTES = 100 * 1024 * 1024
 _ST_DTYPE_SIZES = {
@@ -250,7 +251,23 @@ class SafetensorsWriter:
         self._phys_keys.add(name)
         self._raw_entries[name] = (st_dtype, list(arr.shape), raw)
 
-    def write(self, path: Union[str, os.PathLike], *, extra_metadata: Optional[Dict[str, str]] = None) -> int:
+    def write(
+        self,
+        path: Union[str, os.PathLike],
+        *,
+        extra_metadata: Optional[Dict[str, str]] = None,
+        header_align: int = FTQ_SAFETENSORS_HEADER_ALIGNMENT,
+    ) -> int:
+        if (
+            isinstance(header_align, bool)
+            or not isinstance(header_align, int)
+            or header_align < 16
+            or header_align > (1 << 20)
+            or (header_align & (header_align - 1)) != 0
+        ):
+            raise ValueError(
+                f"header_align must be a power-of-two integer in [16, 1048576], got {header_align!r}"
+            )
         header: Dict[str, object] = {}
         manifest: Dict[str, dict] = {}
         pending_chunks: List[Tuple[int, int, int, str, str, List[int], bytes]] = []
@@ -547,9 +564,10 @@ class SafetensorsWriter:
         meta["ftq.manifest"] = json.dumps(manifest, separators=(",", ":"), sort_keys=True)
         header["__metadata__"] = meta
 
-        # Pad JSON header with spaces so data section starts on a 16-byte file offset (8 + hdr_len % 16 == 0)
+        # Pad JSON header with ASCII spaces (0x20) so the data section starts on a page/SIMD-aligned
+        # file offset (default 16 KiB = 16,384 B; zero trailing file padding).
         hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-        hdr_pad = (-(8 + len(hdr_bytes))) & 15
+        hdr_pad = (-(8 + len(hdr_bytes))) & (header_align - 1)
         if hdr_pad:
             hdr_bytes += b" " * hdr_pad
 

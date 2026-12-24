@@ -1424,4 +1424,90 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_exec_mode_contract_and_batch_invariance() {
+        assert_eq!(sys::FTQ_EXEC_AUTO, 0);
+        assert_eq!(sys::FTQ_EXEC_DECODE, 1 << 4);
+        assert_eq!(sys::FTQ_EXEC_PREFILL, 2 << 4);
+        assert_eq!(
+            sys::ftq_exec_mode(sys::FTQ_EXEC_DECODE | sys::FTQ_PREC_ALLOW_FP16 | sys::FTQ_PREC_ALLOW_W8A8),
+            sys::FTQ_EXEC_DECODE
+        );
+
+        let ctx = Context::create_cpu(1).unwrap();
+        let rows = 32u32;
+        let cols = 64u32;
+        let w_host: Vec<f32> = (0..(rows * cols))
+            .map(|i| ((i as f32) * 0.13).sin() * 0.4)
+            .collect();
+        let mut opts = EncodeOptions::default();
+        opts.rate_q3 = 24;
+        opts.quality = sys::FTQ_QUALITY_FAST;
+        opts.refine_iters = 1;
+        let owned = OwnedTensor::encode_f32(&w_host, rows, cols, &opts, None).unwrap();
+        let view = owned.as_view();
+        let w = ctx.bind_view(&view, 1).unwrap();
+
+        let batch = 5u32;
+        let x_batch: Vec<f32> = (0..(batch * cols))
+            .map(|i| ((i as f32) * 0.17 + 0.3).cos() * 0.9)
+            .collect();
+        let mut y_batch = vec![0.0f32; (batch * rows) as usize];
+
+        let mut lop = sys::ftq_linear_op::default();
+        lop.batch = batch;
+        lop.x_dtype = sys::FTQ_DTYPE_F32;
+        lop.y_dtype = sys::FTQ_DTYPE_F32;
+        lop.x = sys::ftq_buf_ptr(x_batch.as_ptr().cast(), (x_batch.len() * 4) as u64);
+        lop.y = sys::ftq_buf_ptr(y_batch.as_mut_ptr().cast(), (y_batch.len() * 4) as u64);
+
+        // Reserved mode (3 << 4) must be rejected with FTQ_ERROR_UNSUPPORTED.
+        lop.prec_flags = sys::FTQ_EXEC_MODE_MASK;
+        let mut chk = sys::ftq_op_check_arg::default();
+        chk.op_kind = sys::FTQ_OP_LINEAR;
+        chk.weight = w.raw();
+        chk.op_desc = (&lop as *const sys::ftq_linear_op).cast();
+        let mut req = sys::ftq_op_requirements::default();
+        assert_eq!(unsafe { sys::ftq_op_check(ctx.raw(), &chk, &mut req) }, sys::FTQ_OK);
+        assert_eq!(req.supported, 0);
+        assert_eq!(req.reject_reason, sys::FTQ_ERROR_UNSUPPORTED);
+        let cmd = sys::ftq_cmd_cpu(None, ptr::null_mut(), 1, sys::ftq_buf_null());
+        assert_eq!(
+            unsafe { sys::ftq_linear(ctx.raw(), &cmd, w.raw(), &lop) },
+            sys::FTQ_ERROR_UNSUPPORTED
+        );
+
+        // Contradictory FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8 on F32 -> INVALID_ARG.
+        lop.prec_flags = sys::FTQ_EXEC_DECODE | sys::FTQ_PREC_STRICT_I8 | sys::FTQ_PREC_ALLOW_W8A8;
+        assert_eq!(unsafe { sys::ftq_op_check(ctx.raw(), &chk, &mut req) }, sys::FTQ_OK);
+        assert_eq!(req.supported, 0);
+        assert_eq!(req.reject_reason, sys::FTQ_ERROR_INVALID_ARG);
+        assert_eq!(
+            unsafe { sys::ftq_linear(ctx.raw(), &cmd, w.raw(), &lop) },
+            sys::FTQ_ERROR_INVALID_ARG
+        );
+
+        // Valid FTQ_EXEC_DECODE | ALLOW_FP16 | ALLOW_W8A8 must be 0-ULP bit-identical to M=1 per row.
+        lop.prec_flags = sys::FTQ_EXEC_DECODE | sys::FTQ_PREC_ALLOW_FP16 | sys::FTQ_PREC_ALLOW_W8A8;
+        assert_eq!(unsafe { sys::ftq_op_check(ctx.raw(), &chk, &mut req) }, sys::FTQ_OK);
+        assert_eq!(req.supported, 1);
+        assert_eq!(unsafe { sys::ftq_linear(ctx.raw(), &cmd, w.raw(), &lop) }, sys::FTQ_OK);
+
+        for m in 0..batch {
+            let xm = &x_batch[(m * cols) as usize..((m + 1) * cols) as usize];
+            let mut y1 = vec![0.0f32; rows as usize];
+            let mut lop1 = lop;
+            lop1.batch = 1;
+            lop1.x = sys::ftq_buf_ptr(xm.as_ptr().cast(), (cols * 4) as u64);
+            lop1.y = sys::ftq_buf_ptr(y1.as_mut_ptr().cast(), (rows * 4) as u64);
+            assert_eq!(unsafe { sys::ftq_linear(ctx.raw(), &cmd, w.raw(), &lop1) }, sys::FTQ_OK);
+            for r in 0..(rows as usize) {
+                assert_eq!(
+                    y_batch[(m as usize) * (rows as usize) + r].to_bits(),
+                    y1[r].to_bits()
+                );
+            }
+        }
+    }
 }

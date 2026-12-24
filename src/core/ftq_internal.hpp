@@ -35,6 +35,19 @@ static inline ftq_status validate_ext_struct(const void *p, uint32_t struct_size
     return FTQ_OK;
 }
 
+static inline ftq_status validate_exec_and_prec_flags(uint32_t prec_flags, bool x_is_i8) {
+    constexpr uint32_t kKnown = FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 |
+                                FTQ_PREC_STRICT_I8 | FTQ_EXEC_MODE_MASK;
+    if ((prec_flags & ~kKnown) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const uint32_t emode = FTQ_EXEC_MODE(prec_flags);
+    if (emode == FTQ_EXEC_MODE_MASK) return FTQ_ERROR_UNSUPPORTED;
+    if ((prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
+        if ((prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) return FTQ_ERROR_INVALID_ARG;
+        if (emode == FTQ_EXEC_DECODE && !x_is_i8) return FTQ_ERROR_INVALID_ARG;
+    }
+    return FTQ_OK;
+}
+
 static inline bool safe_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
     if (a != 0u && b > UINT64_MAX / a) return false;
     *out = a * b;

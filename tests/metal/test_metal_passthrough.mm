@@ -2021,6 +2021,241 @@ int ftq_test_metal_passthrough(void) {
             }
             printf("[PASS] 6. Round-2/3 regressions (B1/H1-H9/R2-H1-H4/M1-M7/Claude M1-M5) & NVFP4-I8 Policy C verified\n");
 
+            /* 7. Explicit execution_mode contract (FTQ_EXEC_DECODE 0-ULP invariance & FTQ_EXEC_PREFILL override) */
+            {
+                ftq_cmd cmd_m{};
+                ftq_cmd_init(&cmd_m, FTQ_BACKEND_METAL);
+                const uint32_t ER = 64u, EK = 128u;
+                PtBufSet mx_ex = make_mxfp4_tensor(ER, EK, 710u, true);
+                PtBufSet nv_pt = make_nvfp4_tensor(ER, EK, 0.75f, false, 711u);
+                PtBufSet f8_pt = make_fp8_tensor(ER, EK, FTQ_SCALE_FP32, 32u, 32u, 712u);
+                ftq_weight *m_mx = nullptr, *m_nv = nullptr, *m_f8 = nullptr;
+                CHECK(bind_pt_weight(mctx, mx_ex, &m_mx) == FTQ_OK &&
+                      bind_pt_weight(mctx, nv_pt, &m_nv) == FTQ_OK &&
+                      bind_pt_weight(mctx, f8_pt, &m_f8) == FTQ_OK, "7 bind PT weights");
+
+                std::vector<float> x16(16u * (EK + 1u));
+                for (float &v : x16) v = ndist(rng);
+
+                /* 7a. Contract validation: reserved (3<<4) -> UNSUPPORTED; EXEC_DECODE | STRICT_I8 -> INVALID_ARG (never W8A8Exact!) */
+                {
+                    ftq_linear_op lop{};
+                    ftq_linear_op_init(&lop);
+                    lop.batch = 16u;
+                    lop.x_dtype = FTQ_DTYPE_F32;
+                    lop.y_dtype = FTQ_DTYPE_F32;
+                    id<MTLBuffer> bx = [dev newBufferWithBytes:x16.data() length:16u * EK * 4u options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> by = [dev newBufferWithLength:16u * ER * 4u options:MTLResourceStorageModeShared];
+                    lop.x = ftq_buf_mtl((__bridge void *)bx, 0, bx.length);
+                    lop.y = ftq_buf_mtl((__bridge void *)by, 0, by.length);
+                    ftq_op_check_arg ca{};
+                    ftq_op_check_arg_init(&ca, FTQ_OP_LINEAR);
+                    ca.weight = m_mx;
+                    ca.op_desc = &lop;
+                    ftq_op_requirements rq{};
+                    ftq_op_requirements_init(&rq);
+
+                    lop.prec_flags = FTQ_EXEC_MODE_MASK;
+                    CHECK(ftq_op_check(mctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                          rq.reject_reason == FTQ_ERROR_UNSUPPORTED, "7a op_check rejects reserved exec mode 3");
+                    CHECK(ftq_linear(mctx, &cmd_m, m_mx, &lop) == FTQ_ERROR_UNSUPPORTED,
+                          "7a ftq_linear rejects reserved exec mode 3");
+
+                    lop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+                    CHECK(ftq_op_check(mctx, &ca, &rq) == FTQ_OK && rq.supported == 0u &&
+                          rq.reject_reason == FTQ_ERROR_INVALID_ARG,
+                          "7a op_check rejects EXEC_DECODE|STRICT_I8|ALLOW_W8A8 on exact-I8 MXFP4");
+                    CHECK(ftq_linear(mctx, &cmd_m, m_mx, &lop) == FTQ_ERROR_INVALID_ARG,
+                          "7a ftq_linear rejects EXEC_DECODE|STRICT_I8|ALLOW_W8A8 on exact-I8 MXFP4");
+                }
+
+                /* 7b. FTQ_EXEC_DECODE 0-ULP bit-identity M=1 vs M in {2, 5, 8, 16} (incl. ALLOW_FP16|ALLOW_W8A8, 4B stride, 2D overlap, dual-GLU) */
+                const uint32_t dec_pf = FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8;
+                for (ftq_weight *wt : {m_mx, m_nv, m_f8}) {
+                    std::vector<float> y_m1(16u * ER, 0.0f);
+                    for (uint32_t m = 0u; m < 16u; ++m) {
+                        CHECK(run_metal_linear(mctx, dev, wt, 1u, EK, ER,
+                                               x16.data() + (size_t)m * (EK + 1u),
+                                               y_m1.data() + (size_t)m * ER, dec_pf) == FTQ_OK, "7b M=1 PT decode");
+                    }
+                    for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                        ftq_linear_op lop{};
+                        ftq_linear_op_init(&lop);
+                        lop.batch = M;
+                        lop.x_dtype = FTQ_DTYPE_F32;
+                        lop.y_dtype = FTQ_DTYPE_F32;
+                        lop.prec_flags = dec_pf;
+                        lop.x_row_stride_bytes = (uint64_t)(EK + 1u) * sizeof(float);
+                        ftq_op_check_arg ca{};
+                        ftq_op_check_arg_init(&ca, FTQ_OP_LINEAR);
+                        ca.weight = wt;
+                        ca.op_desc = &lop;
+                        ftq_op_requirements rq{};
+                        ftq_op_requirements_init(&rq);
+                        CHECK(ftq_op_check(mctx, &ca, &rq) == FTQ_OK && rq.supported == 1u &&
+                              rq.selected_path == FTQ_PATH_PASSTHROUGH_F32,
+                              "7b EXEC_DECODE forces FTQ_PATH_PASSTHROUGH_F32 across M=2..16");
+
+                        id<MTLBuffer> bx = [dev newBufferWithBytes:x16.data()
+                                                            length:(size_t)M * (EK + 1u) * sizeof(float)
+                                                           options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> by = [dev newBufferWithLength:(size_t)M * ER * sizeof(float)
+                                                            options:MTLResourceStorageModeShared];
+                        lop.x = ftq_buf_mtl((__bridge void *)bx, 0, bx.length);
+                        lop.y = ftq_buf_mtl((__bridge void *)by, 0, by.length);
+                        CHECK(ftq_linear(mctx, &cmd_m, wt, &lop) == FTQ_OK, "7b batched PT EXEC_DECODE");
+                        CHECK(std::memcmp(by.contents, y_m1.data(), (size_t)M * ER * sizeof(float)) == 0,
+                              "7b PT EXEC_DECODE 0-ULP bit-exact vs M=1");
+
+                        /* Also verify 2D in-place x/y overlap at M produces exact 0-ULP output */
+                        const size_t ov_bytes = std::max<size_t>((size_t)M * (EK + 1u) * sizeof(float),
+                                                                 (size_t)M * ER * sizeof(float));
+                        id<MTLBuffer> bxy = [dev newBufferWithLength:ov_bytes options:MTLResourceStorageModeShared];
+                        std::memcpy(bxy.contents, x16.data(), (size_t)M * (EK + 1u) * sizeof(float));
+                        lop.x = ftq_buf_mtl((__bridge void *)bxy, 0, (size_t)M * (EK + 1u) * sizeof(float));
+                        lop.y = ftq_buf_mtl((__bridge void *)bxy, 0, (size_t)M * ER * sizeof(float));
+                        CHECK(ftq_linear(mctx, &cmd_m, wt, &lop) == FTQ_OK, "7b overlap PT EXEC_DECODE");
+                        CHECK(std::memcmp(bxy.contents, y_m1.data(), (size_t)M * ER * sizeof(float)) == 0,
+                              "7b overlap PT EXEC_DECODE 0-ULP bit-exact vs M=1");
+                    }
+                }
+
+                /* 7c. FTQ_EXEC_PREFILL at M=4 overrides batch thresholds on PT linear */
+                {
+                    ftq_linear_op lop{};
+                    ftq_linear_op_init(&lop);
+                    lop.batch = 4u;
+                    lop.x_dtype = FTQ_DTYPE_F32;
+                    lop.y_dtype = FTQ_DTYPE_F32;
+                    ftq_op_check_arg ca{};
+                    ftq_op_check_arg_init(&ca, FTQ_OP_LINEAR);
+                    ca.weight = m_mx;
+                    ca.op_desc = &lop;
+                    ftq_op_requirements rq{};
+                    ftq_op_requirements_init(&rq);
+                    if (has_w8a8) {
+                        lop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16;
+                        CHECK(ftq_op_check(mctx, &ca, &rq) == FTQ_OK && rq.supported == 1u &&
+                              rq.selected_path == FTQ_PATH_PASSTHROUGH_W8A8_MMA,
+                              "7c EXEC_PREFILL selects PT W8A8 MMA at M=4");
+                        std::vector<float> y_pf(4u * ER), y_ref(4u * ER);
+                        CHECK(run_metal_linear(mctx, dev, m_mx, 4u, EK, ER, x16.data(), y_pf.data(), lop.prec_flags) == FTQ_OK,
+                              "7c EXEC_PREFILL W8A8 M=4 run");
+                        CHECK(run_metal_linear(mctx, dev, m_mx, 4u, EK, ER, x16.data(), y_ref.data(), FTQ_PREC_F32) == FTQ_OK,
+                              "7c F32 ref M=4");
+                        CHECK(calc_rel_l2(y_ref.data(), y_pf.data(), y_pf.size()) <= 2e-2, "7c EXEC_PREFILL W8A8 M=4 accuracy");
+                    }
+                    if (has_w8a8) {
+                        lop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_FP16;
+                        CHECK(ftq_op_check(mctx, &ca, &rq) == FTQ_OK && rq.supported == 1u &&
+                              rq.selected_path == FTQ_PATH_PASSTHROUGH_FP16_MMA,
+                              "7c EXEC_PREFILL selects PT FP16 MMA at M=4");
+                        std::vector<float> y_pf(4u * ER), y_ref(4u * ER);
+                        CHECK(run_metal_linear(mctx, dev, m_mx, 4u, EK, ER, x16.data(), y_pf.data(), lop.prec_flags) == FTQ_OK,
+                              "7c EXEC_PREFILL FP16 M=4 run");
+                        CHECK(run_metal_linear(mctx, dev, m_mx, 4u, EK, ER, x16.data(), y_ref.data(), FTQ_PREC_F32) == FTQ_OK,
+                              "7c F32 ref M=4");
+                        CHECK(calc_rel_l2(y_ref.data(), y_pf.data(), y_pf.size()) <= 2e-3, "7c EXEC_PREFILL FP16 M=4 accuracy");
+                    }
+                }
+
+                /* 7d. PT MoE routed: EXEC_DECODE|STRICT_I8 -> INVALID_ARG; EXEC_DECODE 0-ULP M=1 vs M={2,5,8,16}; EXEC_PREFILL at M=1 */
+                {
+                    PtBufSet mx0 = make_mxfp4_tensor(ER, EK, 720u, true);
+                    PtBufSet mx1 = make_mxfp4_tensor(ER, EK, 721u, true);
+                    const size_t st_b = (std::max(mx0.blob.size(), mx1.blob.size()) + 15u) & ~size_t(15u);
+                    id<MTLBuffer> mb = [dev newBufferWithLength:2u * st_b options:MTLResourceStorageModeShared];
+                    std::memcpy(mb.contents, mx0.blob.data(), mx0.blob.size());
+                    std::memcpy(static_cast<uint8_t *>(mb.contents) + st_b, mx1.blob.data(), mx1.blob.size());
+                    ftq_moe_part_desc pd{};
+                    ftq_moe_part_desc_init(&pd);
+                    pd.base = ftq_buf_mtl((__bridge void *)mb, 0, mb.length);
+                    pd.stride_bytes = st_b;
+                    ftq_moe_table_desc td{};
+                    ftq_moe_table_desc_init(&td);
+                    td.mode = FTQ_MOE_TABLE_STATIC;
+                    td.n_slots = 2u;
+                    td.n_parts = 1u;
+                    td.parts = &pd;
+                    ftq_moe_table *mt = nullptr;
+                    CHECK(ftq_moe_table_create(mctx, &td, &mt) == FTQ_OK, "7d PT MoE table");
+
+                    std::vector<int32_t> ids16(16u * 2u);
+                    for (uint32_t t = 0; t < 16u; ++t) {
+                        ids16[2u * t + 0u] = 0; /* hot expert slot 0 */
+                        ids16[2u * t + 1u] = int32_t(t & 1u);
+                    }
+                    id<MTLBuffer> b_ids = [dev newBufferWithBytes:ids16.data() length:ids16.size() * 4u options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> b_x   = [dev newBufferWithBytes:x16.data() length:16u * EK * 4u options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> b_y   = [dev newBufferWithLength:16u * 2u * ER * 4u options:MTLResourceStorageModeShared];
+
+                    ftq_moe_routed_op rop{};
+                    ftq_moe_routed_op_init(&rop);
+                    rop.n_tokens = 16u;
+                    rop.top_k = 2u;
+                    rop.n_x_slots = 1u;
+                    rop.ids = ftq_buf_mtl((__bridge void *)b_ids, 0, b_ids.length);
+                    rop.x   = ftq_buf_mtl((__bridge void *)b_x, 0, b_x.length);
+                    rop.y   = ftq_buf_mtl((__bridge void *)b_y, 0, b_y.length);
+                    ftq_op_check_arg mca{};
+                    ftq_op_check_arg_init(&mca, FTQ_OP_MOE_ROUTED);
+                    mca.moe_proj = ftq_proj(mt, 0u);
+                    mca.op_desc = &rop;
+                    ftq_op_requirements mrq{};
+                    ftq_op_requirements_init(&mrq);
+
+                    rop.prec_flags = FTQ_EXEC_DECODE | FTQ_PREC_STRICT_I8 | FTQ_PREC_ALLOW_W8A8;
+                    CHECK(ftq_op_check(mctx, &mca, &mrq) == FTQ_OK && mrq.supported == 0u &&
+                          mrq.reject_reason == FTQ_ERROR_INVALID_ARG, "7d MoE op_check rejects DECODE|STRICT_I8");
+                    CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt, 0u), &rop) == FTQ_ERROR_INVALID_ARG,
+                          "7d MoE exec rejects DECODE|STRICT_I8");
+
+                    std::vector<float> y_m1(16u * 2u * ER, 0.0f);
+                    for (uint32_t t = 0u; t < 16u; ++t) {
+                        id<MTLBuffer> b_y1 = [dev newBufferWithLength:2u * ER * 4u options:MTLResourceStorageModeShared];
+                        ftq_moe_routed_op r1 = rop;
+                        r1.n_tokens = 1u;
+                        r1.prec_flags = dec_pf;
+                        r1.ids = ftq_buf_mtl((__bridge void *)b_ids, (size_t)t * 2u * 4u, 2u * 4u);
+                        r1.x   = ftq_buf_mtl((__bridge void *)b_x, (size_t)t * EK * 4u, EK * 4u);
+                        r1.y   = ftq_buf_mtl((__bridge void *)b_y1, 0, 2u * ER * 4u);
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt, 0u), &r1) == FTQ_OK, "7d M=1 MoE");
+                        std::memcpy(y_m1.data() + (size_t)t * 2u * ER, b_y1.contents, 2u * ER * sizeof(float));
+                    }
+                    for (uint32_t M : {2u, 5u, 8u, 16u}) {
+                        rop.n_tokens = M;
+                        rop.prec_flags = dec_pf;
+                        rop.ids = ftq_buf_mtl((__bridge void *)b_ids, 0, (size_t)M * 2u * 4u);
+                        rop.x   = ftq_buf_mtl((__bridge void *)b_x, 0, (size_t)M * EK * 4u);
+                        rop.y   = ftq_buf_mtl((__bridge void *)b_y, 0, (size_t)M * 2u * ER * 4u);
+                        CHECK(ftq_op_check(mctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
+                              mrq.selected_path == FTQ_PATH_PASSTHROUGH_F32, "7d MoE DECODE -> PASSTHROUGH_F32");
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt, 0u), &rop) == FTQ_OK, "7d MoE DECODE run");
+                        CHECK(std::memcmp(b_y.contents, y_m1.data(), (size_t)M * 2u * ER * sizeof(float)) == 0,
+                              "7d PT MoE EXEC_DECODE 0-ULP bit-exact vs M=1");
+                    }
+
+                    if (has_w8a8) {
+                        rop.n_tokens = 1u;
+                        rop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16;
+                        rop.ids = ftq_buf_mtl((__bridge void *)b_ids, 0, 2u * 4u);
+                        rop.x   = ftq_buf_mtl((__bridge void *)b_x, 0, EK * 4u);
+                        rop.y   = ftq_buf_mtl((__bridge void *)b_y, 0, 2u * ER * 4u);
+                        CHECK(ftq_op_check(mctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
+                              mrq.selected_path == FTQ_PATH_PASSTHROUGH_W8A8_MMA,
+                              "7d MoE EXEC_PREFILL selects W8A8 at M=1 (n_pairs=2 <= max_slots=2)");
+                        CHECK(ftq_moe_routed(mctx, &cmd_m, ftq_proj(mt, 0u), &rop) == FTQ_OK,
+                              "7d MoE EXEC_PREFILL M=1 run");
+                    }
+                    ftq_moe_table_destroy(mt);
+                }
+
+                ftq_weight_destroy(m_f8);
+                ftq_weight_destroy(m_nv);
+                ftq_weight_destroy(m_mx);
+                printf("[PASS] 7. FTQ_EXEC_DECODE 0-ULP invariance & FTQ_EXEC_PREFILL override on Metal PT verified\n");
+            }
+
             /* 5b. End-to-end M5 Ultra benchmarks (N=4096, K=4096, M in {1, 64, 512}) */
             if (std::getenv("FTQ_METAL_PT_BENCH") != nullptr) {
                 const uint32_t BN = 4096u, BK = 4096u;

@@ -794,10 +794,12 @@ void launch_moe_gemv_h2(
     const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_x_rot,
     float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
     unsigned eff_rows, unsigned eff_cols,
-    bool skip_missing, unsigned sm_count, cudaStream_t stream) {
+    bool skip_missing, unsigned sm_count, cudaStream_t stream,
+    uint32_t pairs_for_occ) {
+    const uint32_t occ_pairs = (pairs_for_occ > 0u) ? pairs_for_occ : n_pairs;
     const unsigned rows_per_cta = (tbl->pc_max >= 1024u)
-        ? ((tr_dec >= 128u && (tr_dec / 2u) * n_pairs >= sm_count * 4u) ? 2u : 1u)
-        : ((tr_dec >= 64u && (tr_dec / 2u) * n_pairs >= sm_count * 8u) ? 2u : 1u);
+        ? ((tr_dec >= 128u && (tr_dec / 2u) * occ_pairs >= sm_count * 4u) ? 2u : 1u)
+        : ((tr_dec >= 64u && (tr_dec / 2u) * occ_pairs >= sm_count * 8u) ? 2u : 1u);
     const unsigned gx = (tr_dec + rows_per_cta - 1u) / rows_per_cta;
     const dim3 g(gx, n_pairs);
     const bool rot_in_uniform = (!tbl->has_rot_in) || tbl->uniform_all_rot_in;
@@ -808,7 +810,7 @@ void launch_moe_gemv_h2(
     const bool full_aligned = tbl->uniform_fixed && ((tbl->pc_max % 32u) == 0u) &&
                               rot_in_uniform && (tbl->has_rot_in || eff_cols == tbl->pc_max) && x_aligned16;
     if (!d_x_rot && !d_y_rot && full_aligned && tbl->uniform_lut_h2 != nullptr && n_pairs <= 65535u) {
-        const bool fast_w8 = (tbl->pc_max >= 1024u) && (uint64_t(tr_dec) * n_pairs <= uint64_t(sm_count) * 6u);
+        const bool fast_w8 = (tbl->pc_max >= 1024u) && (uint64_t(tr_dec) * occ_pairs <= uint64_t(sm_count) * 6u);
         const bool ok = fast_w8
             ? try_dispatch_moe_gemv_h2_fast<8>(
                   tbl, tr_dec, n_pairs, top_k, n_x_slots, n_logical_experts,
@@ -822,7 +824,7 @@ void launch_moe_gemv_h2(
                   eff_rows, skip_missing, stream);
         if (ok) return;
     }
-    const bool use_w8 = (tbl->pc_max >= 1024u) && (uint64_t(gx) * n_pairs <= uint64_t(sm_count) * 6u);
+    const bool use_w8 = (tbl->pc_max >= 1024u) && (uint64_t(gx) * occ_pairs <= uint64_t(sm_count) * 6u);
     if (use_w8) {
         dispatch_moe_gemv_h2_warps<8>(
             tbl, g, n_pairs, top_k, n_x_slots, n_logical_experts,

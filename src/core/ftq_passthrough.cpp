@@ -973,15 +973,23 @@ ftq_status pt_sym_i8_row_scale_and_quant(const float *w_row, uint32_t cols,
 ftq_status pt_resolve_prec(uint32_t prec_flags, bool is_cpu,
                            bool fp16_safe, bool exact_i8,
                            PtExecPath *out_path) {
-    const uint32_t known = FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
+    const uint32_t known = FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 |
+                           FTQ_PREC_STRICT_I8 | FTQ_EXEC_MODE_MASK;
     if ((prec_flags & ~known) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const uint32_t emode = FTQ_EXEC_MODE(prec_flags);
+    if (emode == FTQ_EXEC_MODE_MASK) return FTQ_ERROR_UNSUPPORTED;
     if ((prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
         if ((prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) return FTQ_ERROR_INVALID_ARG;
+        if (emode == FTQ_EXEC_DECODE) return FTQ_ERROR_INVALID_ARG;
         if (!is_cpu && exact_i8) {
             if (out_path) *out_path = PtExecPath::ExactI8;
             return FTQ_OK;
         }
         return FTQ_ERROR_UNSUPPORTED;
+    }
+    if (emode == FTQ_EXEC_DECODE) {
+        if (out_path) *out_path = PtExecPath::F32;
+        return FTQ_OK;
     }
     if ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) {
         if (!is_cpu && exact_i8) {

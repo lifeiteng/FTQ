@@ -627,16 +627,20 @@ static inline ftq_status metal_pt_resolve_plan(uint32_t prec_flags,
                                                MetalPtExecPlan *out_plan) {
     if (!out_plan) return FTQ_ERROR_INVALID_ARG;
     *out_plan = MetalPtExecPlan{};
-    constexpr uint32_t kKnown = FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8;
-    if ((prec_flags & ~kKnown) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    ftq_status vst = ftq_internal::validate_exec_and_prec_flags(prec_flags, /*x_is_i8=*/false);
+    if (vst != FTQ_OK) return vst;
 
+    const uint32_t exec_mode = FTQ_EXEC_MODE(prec_flags);
     const bool allow_fp16 = (prec_flags & FTQ_PREC_ALLOW_FP16) != 0u;
     const bool allow_w8a8 = (prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u;
     const bool strict_i8  = (prec_flags & FTQ_PREC_STRICT_I8) != 0u;
 
-    if (strict_i8 && !allow_w8a8) {
-        return FTQ_ERROR_INVALID_ARG;
+    if (exec_mode == FTQ_EXEC_DECODE) {
+        out_plan->kind = MetalPtExecKind::F32;
+        out_plan->selected_path = FTQ_PATH_PASSTHROUGH_F32;
+        return FTQ_OK;
     }
+
     if (strict_i8) {
         /* STRICT_I8 | ALLOW_W8A8: lossless native INT8 (MXFP4 PT_EXACT_I8) only. */
         if (pt_exact_i8 && w8a8_pipe_ok && w8a8_k_ok) {
@@ -647,7 +651,10 @@ static inline ftq_status metal_pt_resolve_plan(uint32_t prec_flags,
         return FTQ_ERROR_UNSUPPORTED;
     }
 
-    if (allow_w8a8 && allow_w8a8_batch && w8a8_pipe_ok && w8a8_k_ok) {
+    const bool eff_w8a8_batch = (exec_mode == FTQ_EXEC_PREFILL) ? true : allow_w8a8_batch;
+    const bool eff_fp16_batch = (exec_mode == FTQ_EXEC_PREFILL) ? true : allow_fp16_batch;
+
+    if (allow_w8a8 && eff_w8a8_batch && w8a8_pipe_ok && w8a8_k_ok) {
         if (pt_exact_i8) {
             out_plan->kind = MetalPtExecKind::W8A8Exact;
             out_plan->selected_path = FTQ_PATH_PASSTHROUGH_W8A8_MMA;
@@ -661,7 +668,7 @@ static inline ftq_status metal_pt_resolve_plan(uint32_t prec_flags,
     }
 
     /* ALLOW_FP16 is an independent permission bit: ALLOW_W8A8 alone NEVER falls back to FP16. */
-    if (allow_fp16 && allow_fp16_batch && pt_fp16_safe && fp16_pipe_ok) {
+    if (allow_fp16 && eff_fp16_batch && pt_fp16_safe && fp16_pipe_ok) {
         out_plan->kind = MetalPtExecKind::Fp16Mma;
         out_plan->selected_path = FTQ_PATH_PASSTHROUGH_FP16_MMA;
         return FTQ_OK;

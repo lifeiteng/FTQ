@@ -477,11 +477,9 @@ ftq_status validate_grouped_args(
     GroupedResolved *out) {
     if (!ctx || !op || !out) return FTQ_ERROR_INVALID_ARG;
     *out = GroupedResolved{};
-    if ((op->prec_flags & ~(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_STRICT_I8)) != 0u) {
-        return FTQ_ERROR_UNSUPPORTED;
-    }
+    FTQ_RETURN_IF_ERROR(ftq_internal::validate_exec_and_prec_flags(op->prec_flags, false));
     if ((op->prec_flags & FTQ_PREC_STRICT_I8) != 0u) {
-        return ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) == 0u) ? FTQ_ERROR_INVALID_ARG : FTQ_ERROR_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
     if (op->x_dtype != FTQ_DTYPE_F32 && op->x_dtype != FTQ_DTYPE_F16 && op->x_dtype != FTQ_DTYPE_BLOCK_I8) {
         return FTQ_ERROR_UNSUPPORTED;

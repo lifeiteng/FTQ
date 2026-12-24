@@ -821,6 +821,90 @@ class BindingSafetyTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _ = w_dangling.info()
 
+    def test_safetensors_16kib_header_alignment_and_legacy_compat(self):
+        import json
+        import struct
+        import tempfile
+        from pathlib import Path
+
+        self.assertEqual(ftq.FTQ_SAFETENSORS_HEADER_ALIGNMENT, 16384)
+        self.assertIn("FTQ_SAFETENSORS_HEADER_ALIGNMENT", ftq.__all__)
+
+        rng = np.random.default_rng(16384)
+        W = rng.standard_normal((32, 64), dtype=np.float32)
+        t_tr = ftq.encode(W, bpw=3.0, hadamard=True, quality=ftq.FTQ_QUALITY_FAST)
+        p_mx = rng.integers(0, 256, size=(3, 17), dtype=np.uint8)  # 51 B odd tail
+        sc_mx = rng.integers(120, 132, size=(3, 2), dtype=np.uint8)
+        t_mx = ftq.wrap_mxfp4(p_mx, sc_mx)
+
+        try:
+            from safetensors.numpy import load_file as st_load_file
+        except ImportError:
+            st_load_file = None
+
+        page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Default writer aligns (8 + hdr_len) to 16 KiB with zero trailing file padding
+            p_16k = Path(td) / "default_16k.safetensors"
+            sw = ftq.SafetensorsWriter()
+            sw.add_tensor("layer0.trellis", t_tr)
+            sw.add_tensor("layer0.mxfp4", t_mx)
+            written = sw.write(p_16k)
+
+            raw = p_16k.read_bytes()
+            self.assertEqual(len(raw), written)
+            hdr_len = struct.unpack("<Q", raw[:8])[0]
+            data_base = 8 + hdr_len
+            self.assertEqual(data_base % 16384, 0)
+            hdr = json.loads(raw[8:data_base].decode("utf-8"))
+            max_end = max(
+                info["data_offsets"][1]
+                for k, info in hdr.items()
+                if k != "__metadata__"
+            )
+            # No trailing file padding allowed by official safetensors spec
+            self.assertEqual(len(raw), data_base + max_end)
+            self.assertNotEqual(len(raw) % 16384, 0)
+
+            if st_load_file is not None:
+                st_loaded = st_load_file(str(p_16k))
+                self.assertIn("layer0.trellis.ftq.payload", st_loaded)
+                self.assertIn("layer0.mxfp4.ftq.payload", st_loaded)
+
+            with ftq.open_reader(p_16k) as r:
+                got_tr = r.get_tensor("layer0.trellis", zero_copy=True)
+                got_mx = r.get_tensor("layer0.mxfp4", zero_copy=True)
+                if page_sz in (4096, 16384):
+                    # First emitted chunk (4B-aligned trellis payload at data_offsets[0] == 0) sits on an exact OS page boundary
+                    self.assertEqual(got_tr.payload.ctypes.data % page_sz, 0)
+                np.testing.assert_array_equal(got_tr.decode(), t_tr.decode())
+                np.testing.assert_array_equal(got_mx.decode(), t_mx.decode())
+                del got_tr, got_mx
+            gc.collect()
+
+            # 2. Explicit header_align=16 produces compact 16-byte header padding & loads identically
+            p_16b = Path(td) / "compact_16b.safetensors"
+            sw16 = ftq.SafetensorsWriter()
+            sw16.add_tensor("layer0.trellis", t_tr)
+            sw16.write(p_16b, header_align=16)
+            raw16 = p_16b.read_bytes()
+            hdr_len16 = struct.unpack("<Q", raw16[:8])[0]
+            self.assertEqual((8 + hdr_len16) % 16, 0)
+            self.assertLess(8 + hdr_len16, 16384)
+            if st_load_file is not None:
+                self.assertIn("layer0.trellis.ftq.payload", st_load_file(str(p_16b)))
+            with ftq.open_reader(p_16b) as r16:
+                got16 = r16.get_tensor("layer0.trellis", zero_copy=True)
+                np.testing.assert_array_equal(got16.decode(), t_tr.decode())
+                del got16
+            gc.collect()
+
+            # 3. Invalid header_align values rejected (non-power-of-two, < 16, > 1 MiB, bool, non-int)
+            for bad_align in (0, 8, 15, 24, 1000, -16, True, False, (1 << 20) * 2, "16384", 16.0):
+                with self.subTest(bad_align=bad_align), self.assertRaises(ValueError):
+                    sw16.write(Path(td) / "bad.safetensors", header_align=bad_align)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     main()

@@ -2663,7 +2663,7 @@ ftq_status cuda_moe_gemm_f32_weighted_reduce(
     const float *d_probs, uint64_t probs_slot_stride_bytes, uint64_t probs_token_stride_bytes,
     const float *d_residual, uint64_t residual_row_stride_bytes,
     float *d_y, uint64_t y_token_stride_bytes,
-    cudaStream_t stream);
+    cudaStream_t stream, CudaScratchArena *arena = nullptr);
 ftq_status cuda_linear_check(const ::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
                              const ftq_linear_op *op, ftq_op_requirements *out_req);
 ftq_status cuda_linear_exec(::ftq_cuda_ctx *ctx, const ftq_cmd *cmd, const ::ftq_cuda_tensor *w,
@@ -2775,12 +2775,14 @@ ftq_status launch_gemm_w8a8_strided(
     const int8_t *q_x, size_t qx_row_stride_bytes,
     const float *x_scales, size_t x_scale_stride_elems,
     const float *x_scale_post, size_t x_scale_post_stride_elems,
-    void *y, ptrdiff_t ld_y, unsigned ny, bool y_is_f64, cudaStream_t stream);
+    void *y, ptrdiff_t ld_y, unsigned ny, bool y_is_f64, cudaStream_t stream,
+    bool force_m1_tile = false);
 ftq_status launch_gemm_f16_strided(
     Weights v, unsigned pr, uint32_t batch,
     const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
     void *y, ptrdiff_t ld_y, unsigned ny, bool allow_mma, cudaStream_t stream,
-    const float *x_scales, size_t x_scale_stride_elems, bool ieee_f64_epilogue, bool y_is_f64);
+    const float *x_scales, size_t x_scale_stride_elems, bool ieee_f64_epilogue, bool y_is_f64,
+    bool force_m1_tile = false);
 ftq_status launch_gemm_f32_simt_strided(
     Weights v, unsigned pr, uint32_t batch,
     const void *d_x, ptrdiff_t ld_x, unsigned nx, int x_kind, /* 0=f32, 1=i8, 2=f64 */
@@ -2829,7 +2831,8 @@ void launch_moe_gemv_h2(
     const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_x_rot,
     float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
     unsigned eff_rows, unsigned eff_cols,
-    bool skip_missing, unsigned sm_count, cudaStream_t stream);
+    bool skip_missing, unsigned sm_count, cudaStream_t stream,
+    uint32_t pairs_for_occ = 0u);
 void launch_moe_fwht_pre_pairs_f32(
     const ::ftq_cuda_moe_table *tbl, uint32_t n_pairs, uint32_t top_k,
     uint32_t n_x_slots, uint32_t n_logical_experts,

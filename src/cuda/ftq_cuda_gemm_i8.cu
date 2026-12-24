@@ -951,12 +951,11 @@ ftq_status cuda_gemm_i8_device(
                                                      : (y_row_stride_bytes / ptrdiff_t(sizeof(float)));
     if (ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_ERROR_INVALID_ARG;
 
-    const uint32_t allowed = FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16 | FTQ_PREC_STRICT_I8;
-    if ((prec_flags & ~allowed) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    FTQ_RETURN_IF_ERROR(ftq_internal::validate_exec_and_prec_flags(prec_flags, true));
+    const bool force_m1_tile = (FTQ_EXEC_MODE(prec_flags) == FTQ_EXEC_DECODE);
     const bool strict_i8 = (prec_flags & FTQ_PREC_STRICT_I8) != 0u;
     const bool allow_w8 = (prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u;
     const bool allow_fp16 = (prec_flags & FTQ_PREC_ALLOW_FP16) != 0u;
-    if (strict_i8 && !allow_w8) return FTQ_ERROR_INVALID_ARG;
 
     if (batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
     uint64_t span_qx = 0u, span_xs = 0u, span_y = 0u;
@@ -1081,7 +1080,7 @@ ftq_status cuda_gemm_i8_device(
         FTQ_RETURN_IF_ERROR(launch_gemm_w8a8_strided(
             w->view(), w->pr, batch, q_in, q_stride,
             d_x_scales, eff_xs_stride_elems, nullptr, 1u,
-            out_ptr, out_ld, ny_out, need_f64_rot_out, stream));
+            out_ptr, out_ld, ny_out, need_f64_rot_out, stream, force_m1_tile));
     } else if (use_path_2a) {
         int8_t *q_rot = reinterpret_cast<int8_t *>(in_buf);
         quantize_rot128_i8_kernel<int8_t><<<grid(batch), gemv_threads, 0, stream>>>(
@@ -1091,7 +1090,7 @@ ftq_status cuda_gemm_i8_device(
         FTQ_RETURN_IF_ERROR(launch_gemm_w8a8_strided(
             w->view(), w->pr, batch, q_rot, size_t(w->pc),
             rot_sc, 1u, d_x_scales, eff_xs_stride_elems,
-            out_ptr, out_ld, ny_out, need_f64_rot_out, stream));
+            out_ptr, out_ld, ny_out, need_f64_rot_out, stream, force_m1_tile));
     } else if (use_path_2b) {
         uint16_t *x16 = reinterpret_cast<uint16_t *>(in_buf);
         const unsigned nx_16 = domain_matched ? effective_cols : w->pc;
@@ -1108,7 +1107,7 @@ ftq_status cuda_gemm_i8_device(
         FTQ_RETURN_IF_ERROR(launch_gemm_f16_strided(
             w->view(), w->pr, batch, x16, ptrdiff_t(nx_16), nx_16,
             out_ptr, out_ld, ny_out, /*allow_mma=*/true, stream,
-            d_x_scales, eff_xs_stride_elems, /*ieee_f64_epilogue=*/true, need_f64_rot_out));
+            d_x_scales, eff_xs_stride_elems, /*ieee_f64_epilogue=*/true, need_f64_rot_out, force_m1_tile));
     } else {
         const void *x_simt = d_qx;
         ptrdiff_t ld_simt = ptrdiff_t(eff_q_stride_bytes);
