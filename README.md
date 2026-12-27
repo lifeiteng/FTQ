@@ -100,6 +100,67 @@ cmake --build ../llama-ftq/build --target llama-server -j 4
 | :--- | :--- | :--- |
 | [Qwen4-35B-A3B](https://huggingface.co/FIT17/Qwen4-35B-A3B-FTQ-GGUF) | [FTQ GGUF](https://huggingface.co/FIT17/Qwen4-35B-A3B-FTQ-GGUF/tree/main) | Load the main GGUF with `-m` and the n-gram file with `--ple`. For image input, add `--mmproj`. |
 
+### Tuned `llama-server` Inference Configurations
+
+The launch presets below were tuned on **Apple M5 Ultra (80-core GPU, Metal)** with `Qwen4-35B-A3B-FTQ-10GiB-MTP.gguf` + `--ple ngram-Qwen4-35B-A3B-IQ4_NL.gguf` (text-only serving, omitting `--mmproj`). Replace the relative model paths with your local checkout directory.
+
+**1. Interactive / Single-Stream Low Latency (`-np 1`)**
+
+Uses `q8_0` KV cache for minimal memory footprint (`~11.2 GiB` RSS at `64K` context) and Flash Attention.
+
+```bash
+llama-server \
+  -m ./Qwen4-35B-A3B-FTQ-10GiB-MTP.gguf \
+  --ple ./ngram-Qwen4-35B-A3B-IQ4_NL.gguf \
+  -ngl 99 -c 65536 -np 1 -kvu -cb \
+  -b 4096 -ub 1024 -fa on \
+  -ctk q8_0 -ctv q8_0 -t 12 -tb 16 -cram 32768 \
+  --host 127.0.0.1 --port 8080
+```
+
+**2. High-Throughput Multi-Slot Serving (`-np 24`, Structured Generation / Batch)**
+
+Sizing `-c` to match active slot demand (`~4K` tokens/slot × `24` = `98304`) and enabling `--spec-type draft-mtp --spec-draft-n-max 5` turns FTQ decoding into multi-token batched verification, lifting aggregate throughput by **`+71.4%`** over the non-MTP baseline while staying under **`19.1 GiB` RSS**.
+
+```bash
+llama-server \
+  -m ./Qwen4-35B-A3B-FTQ-10GiB-MTP.gguf \
+  --ple ./ngram-Qwen4-35B-A3B-IQ4_NL.gguf \
+  --spec-type draft-mtp --spec-draft-n-max 5 \
+  -ngl 99 -c 98304 -np 24 -kvu -cb \
+  -b 4096 -ub 1024 -fa on \
+  -ctk q8_0 -ctv q8_0 -t 12 -tb 16 -cram 32768 \
+  --host 127.0.0.1 --port 8080
+```
+
+**Measured Apple M5 Ultra (Metal) Scaling — `Qwen4-35B-A3B-FTQ-10GiB-MTP`**
+
+Workload: shared-prefix JSON generation (`enable_thinking=false`, `cache_prompt=true`, `response_format={"type":"json_object"}`). Rows with `max_tokens=512` show lower `json_ok` counts due to output-length truncation; the `draft-mtp` peak sweep used `max_tokens=768` (`100%` valid JSON).
+
+| Configuration | `-np` | `-c` | KV | Speculative Decoding | Conc | `max_tok` | Slot tok/s | Aggregate tok/s | Valid JSON | RSS |
+| :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `np1_f16kv_nomtp` | 1 | 65,536 | `f16` | off | 1 | 512 | 87.6 | 85.6 | 0/1 | 12.0 GiB |
+| `np1_q8kv_nomtp` | 1 | 65,536 | `q8_0` | off | 1 | 512 | 86.7 | 84.6 | 1/1 | 11.2 GiB |
+| `np1_f16kv_mtp3` | 1 | 65,536 | `f16` | `draft-mtp (n=3)` | 1 | 512 | 85.8 | 83.7 | 1/1 | 13.0 GiB |
+| `np1_f16kv_mtp5` | 1 | 65,536 | `f16` | `draft-mtp (n=5)` | 1 | 512 | 68.6 | 67.3 | 0/1 | 13.0 GiB |
+| `np16_q8kv` | 16 | 65,536 | `q8_0` | off | 8 | 512 | 20.9 | 134.4 | 7/8 | 13.2 GiB |
+| `np16_q8kv` | 16 | 65,536 | `q8_0` | off | 16 | 512 | 14.6 | 206.5 | 9/16 | 14.7 GiB |
+| `np16_f16kv` | 16 | 65,536 | `f16` | off | 16 | 512 | 14.6 | 206.3 | 11/16 | 15.4 GiB |
+| `np16_q8kv_w8a8` (`GGML_METAL_FTQ_W8A8=1`) | 16 | 65,536 | `q8_0` | off | 16 | 512 | 14.0 | 190.9 | 13/16 | 14.4 GiB |
+| `np16_q8kv_mtp2` | 16 | 65,536 | `q8_0` | `draft-mtp (n=2)` | 16 | 768 | 18.0 | 212.7 | 16/16 | 15.8 GiB |
+| `np16_q8kv_mtp3` | 16 | 65,536 | `q8_0` | `draft-mtp (n=3)` | 16 | 512 | 22.7 | 286.1 | 13/16 | 16.1 GiB |
+| `np16_f16kv_mtp3` | 16 | 65,536 | `f16` | `draft-mtp (n=3)` | 16 | 768 | 22.1 | 258.0 | 16/16 | 16.8 GiB |
+| `np16_q8kv_mtp5` | 16 | 65,536 | `q8_0` | `draft-mtp (n=5)` | 16 | 768 | 20.3 | 260.2 | 16/16 | 16.4 GiB |
+| `np24_q8kv` | 24 | 98,304 | `q8_0` | off | 24 | 512 | 10.3 | 212.4 | 18/24 | 16.9 GiB |
+| `np24_q8kv_mtp3` | 24 | 98,304 | `q8_0` | `draft-mtp (n=3)` | 24 | 768 | 17.5 | 344.3 | 24/24 | 18.9 GiB |
+| **`np24_q8kv_mtp5`** | **24** | **98,304** | **`q8_0`** | **`draft-mtp (n=5)`** | **24** | **768** | **19.2** | **364.0** | **24/24** | **19.1 GiB** |
+
+**Key tuning takeaways on Apple M5 Ultra (Metal):**
+- **MTP helps FTQ at high concurrency, not just `M=1`:** With `draft-mtp`, FTQ jumps from `206.5` to `286.1 tok/s` (`+38.5%`) at `conc=16` (`n=3`) and from `212.4` to **`364.0 tok/s` (`+71.4%`)** at `conc=24` (`n=5`). In contrast, at `conc=1` on this short JSON task, `nomtp` (`87.6 tok/s`) and `mtp3` (`85.8 tok/s`) are effectively tied while `mtp5` drops to `68.6 tok/s`.
+- **Prefer `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`) for multi-slot serving:** It saves ~`0.7 GiB` RSS at `-np 16` with identical non-MTP throughput (`206.5` vs `206.3 tok/s`) and outperforms `f16` KV under `draft-mtp (n=3)` (`286.1` vs `258.0 tok/s`).
+- **Keep `GGML_METAL_FTQ_W8A8` disabled by default for decode-bound serving:** On this workload `GGML_METAL_FTQ_W8A8=1` measured `190.9 tok/s` vs `206.5 tok/s` (`-7.6%`) at `conc=16`. Reserve W8A8 for prefill-heavy workloads after separate numerical verification.
+- **Avoid two competing 35B instances on one host and omit `--mmproj` for text-only serving:** Consolidating onto a single tuned FTQ-10GiB instance with compact `-c` keeps memory at `19.1 GiB` RSS (full-context dual-instance setups easily exceed `100 GiB` RSS while competing for Metal bandwidth).
+
 ---
 
 ## Native Support for Irregular Tensor Shapes
