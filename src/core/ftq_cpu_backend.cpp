@@ -155,19 +155,6 @@ static void recompute_part_packed_glu_cap(CpuMoeTableImpl *tbl, uint32_t p) {
     pm.caps.store(cur, std::memory_order_release);
 }
 
-// The four canonical v1 tables are immutable across contexts and experts.
-static const PairLutF32 *builtin_pair_lut(uint8_t kind) {
-    struct Tables {
-        PairLutF32 values[FTQ_LUT_FP16_512 + 1u];
-        Tables() {
-            for (uint8_t k = 0; k <= FTQ_LUT_FP16_512; ++k)
-                resolve_lut_f32_from_raw(k, nullptr, values[k]);
-        }
-    };
-    static const Tables tables;
-    return kind <= FTQ_LUT_FP16_512 ? &tables.values[kind] : nullptr;
-}
-
 static void free_weight_data(CpuWeightData *wd) {
     if (!wd) return;
     if (wd->tensor.fmt.flags & FTQ_FLAG_CUSTOM_LUT) delete wd->lut;

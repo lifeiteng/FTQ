@@ -586,7 +586,27 @@ static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_pt
     populate_lut_ab(out);
 }
 
+// The four canonical v1 tables are immutable across contexts and experts.
+inline const PairLutF32 *builtin_pair_lut(uint8_t kind) {
+    struct Tables {
+        PairLutF32 values[FTQ_LUT_FP16_512 + 1u];
+        Tables() {
+            for (uint8_t k = 0; k <= FTQ_LUT_FP16_512; ++k)
+                resolve_lut_f32_from_raw(k, nullptr, values[k]);
+        }
+    };
+    static const Tables tables;
+    return kind <= FTQ_LUT_FP16_512 ? &tables.values[kind] : nullptr;
+}
+
 static inline void resolve_lut_f32(const ftq_tensor *t, PairLutF32 &out_lut) {
+    if (!(t->fmt.flags & FTQ_FLAG_CUSTOM_LUT) &&
+        t->lut == ftq_builtin_lut_resolve(t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version)) {
+        if (const auto *lut = builtin_pair_lut(t->fmt.lut_kind)) {
+            out_lut = *lut;
+            return;
+        }
+    }
     resolve_lut_f32_from_raw(t->fmt.lut_kind, t->lut, out_lut);
 }
 

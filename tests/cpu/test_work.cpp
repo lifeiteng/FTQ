@@ -56,6 +56,7 @@ static void gather(ftq_ctx *ctx, uint32_t rows) {
     const ftq_test_snapshot borrowed;
     for (int i = 0; i < repeats; ++i) REQUIRE(t.get_rows_f32(ids, 16) == expected);
     REQUIRE(borrowed.delta(FTQ_TEST_VALIDATE) == 0);
+    REQUIRE(borrowed.delta(FTQ_TEST_LUT) == 0);
     REQUIRE(borrowed.delta(FTQ_TEST_SCALES) == 16 * repeats);
     REQUIRE(borrowed.delta(FTQ_TEST_ROW_LOAD) == 32 * repeats);
     REQUIRE(borrowed.delta(FTQ_TEST_BIND) == 0 && borrowed.delta(FTQ_TEST_CONTEXT) == 0);
