@@ -6,6 +6,11 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FTQ_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=FTQ_TEST_COUNTERS");
+    println!("cargo:rustc-check-cfg=cfg(ftq_test_counters)");
+    if env::var("FTQ_TEST_COUNTERS").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=ftq_test_counters");
+    }
     let dir = env::var("FTQ_LIB_DIR").ok().map(PathBuf::from).or_else(|| {
         let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
         let repo_root = manifest_dir.parent()?.parent()?.parent()?.to_path_buf();

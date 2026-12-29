@@ -1125,6 +1125,32 @@ mod tests {
         assert!(outputs.iter().all(|(v, _)| v == &expected));
     }
 
+    // Run alone because native counters include all threads in the process.
+    #[cfg(ftq_test_counters)]
+    #[test]
+    #[ignore]
+    fn native_cpu_work() {
+        extern "C" {
+            fn ftq_test_read(event: i32) -> u64;
+        }
+        // First six entries of ftq_test_event.
+        let snapshot = || -> [u64; 6] {
+            std::array::from_fn(|i| unsafe { ftq_test_read(i as i32) })
+        };
+        let t = OwnedTensor::encode_f32(&[1.0; 256], 16, 16, &Default::default(), None).unwrap();
+        let before = snapshot();
+        let expected = t.decode_f32().unwrap();
+        let warm = snapshot();
+        assert_eq!(warm[1] - before[1], 1);
+        for i in 0..100 {
+            let row = i % 16;
+            let out = t.as_view().get_rows_f32(&[row as i32], true).unwrap();
+            assert_eq!(out, &expected[row * 16..(row + 1) * 16]);
+            t.gemv_f32(&[1.0; 16]).unwrap();
+        }
+        assert_eq!(snapshot(), warm);
+    }
+
     #[test]
     fn repeated_cpu_binding() {
         let t = OwnedTensor::encode_f32(&[1.0; 256], 16, 16, &Default::default(), None).unwrap();
