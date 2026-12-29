@@ -22,7 +22,7 @@ jobs:
           cmake -S . -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_STATIC=OFF \
             -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_TESTS=ON
           cmake --build build/work --target test_ftq_work test_ftq_cpu_wire -j 4
-          ctest --test-dir build/work -R '^test_ftq_(work|cpu_wire)$' --no-tests=error --output-on-failure
+          FTQ_TEST_LARGE_TABLE=1 ctest --test-dir build/work -R '^test_ftq_(work|cpu_wire)$' --no-tests=error --output-on-failure
       - name: Prove the guard rejects repeated validation
         run: |
           if FTQ_TEST_INJECT_REVALIDATION=1 build/work/test_ftq_work >negative.log 2>&1; then

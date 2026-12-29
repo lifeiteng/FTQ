@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <vector>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 #define REQUIRE(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
 
@@ -19,11 +22,9 @@ static ftq::OwnedTensor fixture(uint32_t rows) {
     return t;
 }
 
-static void gather(ftq_ctx *ctx, uint32_t rows, bool inject_validation) {
-    auto t = fixture(rows);
-    // Give the low IDs a different trellis pattern from the high IDs.
-    std::fill_n(t.payload.begin(), 16 * 16, 0x5a);
-    auto view = t.view();
+template<class ReadRows>
+static void check_gather(ftq_ctx *ctx, ftq_tensor view, bool inject_validation, ReadRows read_rows) {
+    const uint32_t rows = view.fmt.rows;
     int32_t ids[16];
     for (int i = 0; i < 16; ++i) ids[i] = int32_t(rows - 1) - i;
     const ftq_test_snapshot cold;
@@ -51,7 +52,7 @@ static void gather(ftq_ctx *ctx, uint32_t rows, bool inject_validation) {
         for (int i = 0; i < 16; ++i) ids[i] = low ? i : int32_t(rows - 1) - i;
     };
     select(true);
-    const auto low = t.get_rows_f32(ids, 16);
+    const auto low = read_rows(ids);
     REQUIRE(high != low);
     const ftq_test_snapshot warm;
     for (int i = 0; i < repeats; ++i) {
@@ -66,7 +67,7 @@ static void gather(ftq_ctx *ctx, uint32_t rows, bool inject_validation) {
     const ftq_test_snapshot borrowed;
     for (int i = 0; i < repeats; ++i) {
         select(i % 2);
-        REQUIRE(t.get_rows_f32(ids, 16) == (i % 2 ? low : high));
+        REQUIRE(read_rows(ids) == (i % 2 ? low : high));
     }
     REQUIRE(borrowed.delta(FTQ_TEST_VALIDATE) == 0);
     REQUIRE(borrowed.delta(FTQ_TEST_LUT) == 0);
@@ -78,6 +79,49 @@ static void gather(ftq_ctx *ctx, uint32_t rows, bool inject_validation) {
                 (unsigned long long)borrowed.delta(FTQ_TEST_SCALES));
     ftq_weight_destroy(w);
 }
+
+static void gather(ftq_ctx *ctx, uint32_t rows, bool inject_validation) {
+    auto t = fixture(rows);
+    // Give the low IDs a different trellis pattern from the high IDs.
+    std::fill_n(t.payload.begin(), 16 * 16, 0x5a);
+    auto view = t.view();
+    check_gather(ctx, view, inject_validation, [&](int32_t *ids) { return t.get_rows_f32(ids, 16); });
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+// Reserve the issue-sized table without committing gigabytes of physical memory.
+// Anonymous pages read as zero. Only the first tile needs nonzero scales.
+static void large_gather(ftq_ctx *ctx) {
+    constexpr uint32_t rows = 160000000;
+    const size_t bytes = size_t(rows) * 18;
+    auto *p = static_cast<uint8_t *>(mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(p != MAP_FAILED);
+    ftq_tensor view{};
+    ftq_format_init(&view.fmt, rows, 128, 8);
+    view.fmt.flags = FTQ_FLAG_ROW_TILE;
+    view.lut = ftq_builtin_lut_resolve(view.fmt.lut_kind, view.fmt.lut_id, view.fmt.lut_version);
+    std::fill_n(p, 16 * 16, 0x5a);
+    view.payload = p;
+    view.payload_bytes = size_t(rows) * 16;
+    auto *scales = p + view.payload_bytes;
+    view.scales = scales;
+    view.scales_bytes = size_t(rows) * 2;
+    for (int i = 0; i < 16; ++i) scales[2 * i + 1] = 0x3c;
+    check_gather(ctx, view, false, [&](int32_t *ids) {
+        std::vector<float> out(16 * 128);
+        ftq_get_rows_op op{};
+        ftq_get_rows_op_init(&op);
+        op.n_rows = 16;
+        op.dst_dtype = FTQ_DTYPE_F32;
+        op.row_ids = ftq_buf_ptr(ids, 16 * sizeof(int32_t));
+        op.dst = ftq_buf_ptr(out.data(), out.size() * sizeof(float));
+        REQUIRE(ftq_cpu_get_rows_view(&view, &op, nullptr) == FTQ_OK);
+        return out;
+    });
+    REQUIRE(munmap(p, bytes) == 0);
+}
+#endif
 
 static void projections(ftq_ctx *ctx, uint32_t experts) {
     auto t = fixture(16);
@@ -148,6 +192,9 @@ int main() {
     const bool inject = std::getenv("FTQ_TEST_INJECT_REVALIDATION") != nullptr;
     for (auto n : {1024u, 65536u, 1048576u}) gather(ctx, n, inject);
     REQUIRE(start.delta(FTQ_TEST_LUT) > 0);
+#if defined(__unix__) || defined(__APPLE__)
+    if (std::getenv("FTQ_TEST_LARGE_TABLE")) large_gather(ctx);
+#endif
     for (auto n : {2u, 128u}) projections(ctx, n);
     ftq_ctx_destroy(ctx);
 }
