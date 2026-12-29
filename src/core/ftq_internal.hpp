@@ -600,8 +600,8 @@ inline const PairLutF32 *builtin_pair_lut(uint8_t kind) {
 }
 
 static inline void resolve_lut_f32(const ftq_tensor *t, PairLutF32 &out_lut) {
-    if (!(t->fmt.flags & FTQ_FLAG_CUSTOM_LUT) &&
-        t->lut == ftq_builtin_lut_resolve(t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version)) {
+    // Validation checks byte equality even for bindings with a private LUT copy.
+    if (!(t->fmt.flags & FTQ_FLAG_CUSTOM_LUT)) {
         if (const auto *lut = builtin_pair_lut(t->fmt.lut_kind)) {
             out_lut = *lut;
             return;

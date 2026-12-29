@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
+import ctypes
 import gc
 import json
 import os
@@ -55,6 +56,31 @@ class BindingSafetyTests(unittest.TestCase):
         t.scales.view(np.uint8).reshape(-1)[:2] = 255
         t.get_rows([1])
         self.assertEqual(t.get_rows(np.empty(0, dtype=np.int32)).shape, (0, 128))
+        with self.assertRaises(ftq.FtqError):
+            t.get_rows([0])
+
+    @unittest.skipUnless(os.getenv("FTQ_TEST_COUNTERS") == "1", "requires instrumented FTQ")
+    def test_native_row_work(self):
+        read = ftq._lib().ftq_test_read
+        read.argtypes = [ctypes.c_int]
+        read.restype = ctypes.c_uint64
+        # First six entries of ftq_test_event, checked against actual scale work.
+        def snapshot():
+            return [read(i) for i in range(6)]
+
+        t = ftq.encode(self.w, bpw=2, row_tile=True, hadamard=False, quality=ftq.FTQ_QUALITY_FAST)
+        ref = t.decode()
+        before = snapshot()
+        for i in range(100):
+            row = 16 if i % 2 else 0
+            np.testing.assert_array_equal(t.get_rows([row]), ref[[row]])
+        self.assertEqual([a - b for a, b in zip(snapshot(), before)], [0, 0, 0, 0, 100, 0])
+        t.lut = t.lut.copy()
+        t.lut[0] ^= 1
+        with self.assertRaises(ftq.FtqError):
+            t.get_rows([0])
+        t.lut[0] ^= 1
+        t.scales.view(np.uint8).reshape(-1)[:2] = 255
         with self.assertRaises(ftq.FtqError):
             t.get_rows([0])
 
