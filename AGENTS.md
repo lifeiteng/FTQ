@@ -77,3 +77,11 @@ ctest --preset linux-x64-cuda-full
 
 ## Git
 - English commit messages. Never discard others' uncommitted work (`git stash` / `reset --hard` / `clean` / `checkout --`). Never push without explicit maintainer approval.
+
+## Inference work and cache lifetime
+
+- Validate untrusted blobs, layout, scales and LUTs at load or bind. Reuse an immutable bound weight for its owner’s lifetime. Borrowed mutable views must still check the accessed data on every call. Never cache by address alone or skip validation to reduce counters.
+- Keep context creation, full scans, LUT expansion, binds, MoE table construction and weight transfers out of resident execution. Count work at the primitive that actually performs it, including fallback paths. Exclude changing inputs and output transfers from weight counters.
+- For new operators, backends or bindings, add a cold positive control, numeric checks and 100 warm repetitions. Vary row IDs and table size at fixed request size, and expert count at fixed top-k. Test writes, destruction, address reuse and bounded eviction where applicable. Keep malformed-input tests.
+- Reproduce regressions before changing code. Use an isolated test build with `-DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_TESTS=ON`. Run `python3 tests/check_hot_paths.py`, `test_ftq_work`, the affected backend suite and binding checks in `.github/workflows/ftq-work.yml`. The injected revalidation must fail for the expected reason. Keep counters off in release builds and out of the public ABI.
+- For shared changes also run the llama.cpp fork’s `test-ftq-work` and `test-ftq` against this checkout. Report hardware skips explicitly. Measure throughput separately on matching hardware, model and settings.
