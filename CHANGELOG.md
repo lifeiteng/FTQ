@@ -4,7 +4,12 @@ All notable changes to **FTQ (Flexible Trellis Quantization)** are documented in
 
 ## [Unreleased]
 
+### Added
+- CPU codec views (`FTQ_HAS_CPU_CODEC_VIEW`) allow synchronous `ftq_cpu_get_rows_view` and `ftq_cpu_decode_view` calls without temporary bindings. ROW_TILE gather checks only the requested scales.
+
 ### Changed
+- CPU gather and decode reject misaligned typed buffers. Align row IDs and FP32 outputs to four bytes and FP16 outputs to two bytes.
+- Rust tensor operations reuse successful CPU bindings. Python and C++ can read mutable row tiles without binding the full table.
 - **Public API naming (source- and link-breaking, no aliases; numeric values and struct layouts are unchanged, but the five renamed functions are new exported symbols, so callers must be recompiled and relinked)**:
   - Status codes: `FTQ_E_*` → `FTQ_ERROR_*` (e.g. `FTQ_ERROR_INVALID_ARG`, `FTQ_ERROR_UNSUPPORTED`).
   - Format flags (`ftq_format.flags`): `FTQ_F_*` → `FTQ_FLAG_*` (e.g. `FTQ_FLAG_ROT_IN_128`, `FTQ_FLAG_VAR_RATE`, `FTQ_FLAG_CUSTOM_LUT`).

@@ -39,6 +39,7 @@
 5. `ftq_decode(ctx, cmd, w, op)` — Tile-range dequantization to `FTQ_DTYPE_F32`, `FTQ_DTYPE_F16`, or `FTQ_DTYPE_I8` (with explicit `FTQ_DOMAIN_LOGICAL` or `FTQ_DOMAIN_STORED`, `FTQ_DECODE_KEEP_ROTATED`, `FTQ_DECODE_PADDED`, and `dst_scales` for `I8`). Grid rows use `stored_row_scale / 64` and saturate to `[-127, 127]` by default; with `FTQ_VERIFY_I8_OVERFLOW=ON`, overflowing rows use `absmax / 127` (off-grid rows use that fallback in both builds).
 6. `ftq_fwht128(ctx, cmd, op)` — Batched in-place 128-point FWHT (`FTQ_DTYPE_F32 | F16`, optional packed `signs` bits and `pre_sign`).
 7. `ftq_quantize_act(ctx, cmd, op)` — Dynamic per-token symmetric INT8 activation quantization (`FTQ_DTYPE_F32 | F16` to `out_qx` + `out_scales`, optional `w_rot_ref` stored-domain rotation, populates `ftq_act_i8_desc`).
+- `ftq_cpu_get_rows_view(w, op, cmd)` and `ftq_cpu_decode_view(w, op, cmd)` run synchronously on borrowed CPU tensors when `FTQ_HAS_CPU_CODEC_VIEW` is defined. Keep all sections stable until return. Neither function retains a binding. Decode validates the tensor. ROW_TILE gather validates the layout and only the requested scales, including no scales for an empty selection. Use `ftq_tensor_validate(w)` for a full scan of untrusted data.
 - `ftq_cpu_linear_view(w, w_gate, op, cmd)` — Direct CPU linear/dual-GLU path over borrowed `ftq_tensor` views without binding an `ftq_weight` (uses `cmd->scratch` when large enough, otherwise falls back to temporary host allocation).
 
 ### Epilogue Semantics (`ftq_epilogue`)
