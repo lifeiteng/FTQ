@@ -3,6 +3,7 @@
 
 #include "ftq/ftq.h"
 #include "ftq_backend_vtable.h"
+#include "../../src/core/ftq_internal.hpp"
 #include "../fixtures/golden_blobs.hpp"
 
 #include <cmath>
@@ -68,6 +69,15 @@ static int verify_golden_fixture(ftq_ctx *ctx, const char *name,
     ftq_status st = ftq_weight_bind_blob(ctx, ftq_buf_ptr(blob, blob_bytes), nullptr, 1u, FTQ_BIND_VERIFY_CRC, &w);
     CHECK(st == FTQ_OK && w != nullptr, name);
 
+    if (!(lay.fmt.flags & (FTQ_FLAG_CUSTOM_LUT | FTQ_FLAG_PASSTHROUGH))) {
+        ftq_weight *other = nullptr;
+        CHECK(ftq_weight_bind_blob(ctx, ftq_buf_ptr(blob, blob_bytes), nullptr, 2u, FTQ_BIND_DEFAULT, &other) == FTQ_OK, name);
+        const auto *a = static_cast<const ftq_internal::CpuWeightData *>(w->impl);
+        const auto *b = static_cast<const ftq_internal::CpuWeightData *>(other->impl);
+        const bool shared = sizeof(*a) < sizeof(ftq_internal::PairLutF32) && a->lut && a->lut == b->lut;
+        ftq_weight_destroy(other);
+        CHECK(shared, "CPU weights must share the expanded built-in LUT");
+    }
     std::vector<float> dec(expected_count, 0.0f);
     ftq_decode_op dop{};
     ftq_decode_op_init(&dop);

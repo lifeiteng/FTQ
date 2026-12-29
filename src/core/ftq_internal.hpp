@@ -935,7 +935,7 @@ static inline ftq_status exec_from_cmd(const ftq_cmd *cmd, ftq_exec *out) {
 
 struct CpuWeightData {
     ftq_tensor      tensor;
-    PairLutF32      lut;
+    const PairLutF32 *lut;
     uint32_t        padded_rows;
     uint32_t        padded_cols;
     uint32_t        caps;

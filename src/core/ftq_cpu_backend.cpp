@@ -152,8 +152,22 @@ static void recompute_part_packed_glu_cap(CpuMoeTableImpl *tbl, uint32_t p) {
     pm.caps.store(cur, std::memory_order_release);
 }
 
+// The four canonical v1 tables are immutable across contexts and experts.
+static const PairLutF32 *builtin_pair_lut(uint8_t kind) {
+    struct Tables {
+        PairLutF32 values[FTQ_LUT_FP16_512 + 1u];
+        Tables() {
+            for (uint8_t k = 0; k <= FTQ_LUT_FP16_512; ++k)
+                resolve_lut_f32_from_raw(k, nullptr, values[k]);
+        }
+    };
+    static const Tables tables;
+    return kind <= FTQ_LUT_FP16_512 ? &tables.values[kind] : nullptr;
+}
+
 static void free_weight_data(CpuWeightData *wd) {
     if (!wd) return;
+    if (wd->tensor.fmt.flags & FTQ_FLAG_CUSTOM_LUT) delete wd->lut;
     if (wd->owned_blob) {
         std::free(wd->owned_blob);
         wd->owned_blob = nullptr;
@@ -284,12 +298,20 @@ static ftq_status cpu_weight_bind(void * /*ctx_impl*/, const ftq_weight_bind_des
     }
 
     if (ftq_format_is_passthrough(&wd->tensor.fmt)) {
-        std::memset(&wd->lut, 0, sizeof(wd->lut));
+        wd->lut = nullptr;
         wd->padded_rows = wd->tensor.fmt.rows;
         wd->padded_cols = wd->tensor.fmt.cols;
         wd->caps = pt_compute_weight_caps(&wd->tensor);
     } else {
-        resolve_lut_f32(&wd->tensor, wd->lut);
+        if (wd->tensor.fmt.flags & FTQ_FLAG_CUSTOM_LUT) {
+            auto *lut = new (std::nothrow) PairLutF32;
+            if (!lut) { free_weight_data(wd); return FTQ_ERROR_OUT_OF_MEMORY; }
+            resolve_lut_f32(&wd->tensor, *lut);
+            wd->lut = lut;
+        } else {
+            wd->lut = builtin_pair_lut(wd->tensor.fmt.lut_kind);
+            if (!wd->lut) { free_weight_data(wd); return FTQ_ERROR_UNSUPPORTED; }
+        }
         wd->padded_rows = padded_rows_for(wd->tensor.fmt);
         wd->padded_cols = padded_cols_for(wd->tensor.fmt);
         wd->caps = compute_weight_caps(wd->tensor.fmt);
@@ -837,8 +859,8 @@ static ftq_status cpu_linear(void *ctx_impl, const ftq_cmd *cmd,
         ? static_cast<const CpuWeightData *>(op->epilogue->w_gate->impl)
         : nullptr;
     ftq_cmd eff_cmd = resolve_effective_cmd(ctx, cmd);
-    return cpu_linear_impl(&wd->tensor, &wd->lut,
-                           gd ? &gd->tensor : nullptr, gd ? &gd->lut : nullptr,
+    return cpu_linear_impl(&wd->tensor, wd->lut,
+                           gd ? &gd->tensor : nullptr, gd ? gd->lut : nullptr,
                            op, &eff_cmd, false);
 }
 
@@ -1429,7 +1451,7 @@ static ftq_status cpu_get_rows(void *ctx_impl, const ftq_cmd *cmd,
     const auto *ctx = static_cast<const CpuCtxImpl *>(ctx_impl);
     const auto *wd = static_cast<const CpuWeightData *>(w->impl);
     ftq_cmd eff_cmd = resolve_effective_cmd(ctx, cmd);
-    return cpu_get_rows_impl(&wd->tensor, &wd->lut, op, &eff_cmd, false);
+    return cpu_get_rows_impl(&wd->tensor, wd->lut, op, &eff_cmd, false);
 }
 
 static ftq_status cpu_decode(void *ctx_impl, const ftq_cmd *cmd,
@@ -1437,7 +1459,7 @@ static ftq_status cpu_decode(void *ctx_impl, const ftq_cmd *cmd,
     const auto *ctx = static_cast<const CpuCtxImpl *>(ctx_impl);
     const auto *wd = static_cast<const CpuWeightData *>(w->impl);
     ftq_cmd eff_cmd = resolve_effective_cmd(ctx, cmd);
-    return cpu_decode_impl(&wd->tensor, &wd->lut, op, &eff_cmd, false);
+    return cpu_decode_impl(&wd->tensor, wd->lut, op, &eff_cmd, false);
 }
 
 static ftq_status cpu_fwht128(void * /*ctx_impl*/, const ftq_cmd * /*cmd*/,
