@@ -7,7 +7,7 @@
 inline bool ftq_test_snapshot::steady(const char *label) const {
     static const char *const names[] = {
         "context creates", "weight binds", "MoE table creates", "full validations",
-        "scale checks", "LUT expansions", "weight upload bytes", "weight download bytes"
+        "scale checks", "LUT expansions", "weight upload bytes", "weight download bytes", "capacity evictions"
     };
     static_assert(sizeof(names) / sizeof(*names) == FTQ_TEST_ROW_LOAD, "missing counter");
     bool ok = true;

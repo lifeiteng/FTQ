@@ -2,6 +2,9 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq/ftq.hpp"
+#ifdef FTQ_TEST_COUNTERS
+#include "ftq_test_budget.hpp"
+#endif
 #include "test_webgpu_v2_helpers.hpp"
 #include "test_common.hpp"
 
@@ -1816,9 +1819,15 @@ int test_webgpu_abi_and_op_check(ftq_ctx *ctx) {
     bd.flags = FTQ_BIND_FROM_HOST_TENSOR;
     bd.host_tensor = &enc_u.view;
     ftq_weight *wu = nullptr, *wg = nullptr;
+#ifdef FTQ_TEST_COUNTERS
+    const ftq_test_snapshot cold;
+#endif
     CHECK(ftq_weight_bind(ctx, &bd, &wu) == FTQ_OK && wu != nullptr, "v2_wgpu bind wu");
     bd.host_tensor = &enc_g.view;
     CHECK(ftq_weight_bind(ctx, &bd, &wg) == FTQ_OK && wg != nullptr, "v2_wgpu bind wg");
+#ifdef FTQ_TEST_COUNTERS
+    CHECK(cold.delta(FTQ_TEST_UPLOAD) > 0 && cold.delta(FTQ_TEST_BIND) == 2, "WebGPU cold weights");
+#endif
 
     ftq_weight_info wi{};
     ftq_weight_info_init(&wi);
@@ -1936,6 +1945,13 @@ int test_webgpu_abi_and_op_check(ftq_ctx *ctx) {
 
         ftq_cmd sync_cmd = ftq_cmd_webgpu(nullptr, ftq_buf_null());
         CHECK(ftq_linear(ctx, &sync_cmd, wu, &lop) == FTQ_OK, "v2_wgpu SITU sync ftq_linear");
+#ifdef FTQ_TEST_COUNTERS
+        const ftq_test_snapshot warm;
+        for (int i = 0; i < 100; ++i) {
+            CHECK(ftq_linear(ctx, &sync_cmd, wu, &lop) == FTQ_OK, "WebGPU repeated linear");
+        }
+        CHECK(warm.steady("WebGPU linear"), "WebGPU repeated weight preparation");
+#endif
         std::vector<float> ref_situ(size_t(B) * R), got_situ(size_t(B) * R);
         ftq_epilogue ep_situ_cpu = ep;
         ep_situ_cpu.w_gate = nullptr;

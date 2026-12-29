@@ -45,6 +45,9 @@ Pipeline pipeline(ftq_metal_ctx *c, id<MTLLibrary> library, NSString *name, MTLF
 Buffer allocate(ftq_metal_ctx *c, size_t bytes, const void *source) {
     if (!bytes || bytes > c->device.maxBufferLength)
         return nil;
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_UPLOAD, source ? bytes : 0);
+#endif
     return source ? [c->device newBufferWithBytes:source length:bytes options:MTLResourceStorageModeShared]
                   : [c->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
 }

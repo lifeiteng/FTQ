@@ -689,6 +689,10 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
     std::vector<uint8_t> pl_host(size_t(pl_pad_bytes), 0u);
     std::memcpy(pl_host.data(), host_tensor->payload, size_t(host_tensor->payload_bytes));
     t->payload_bytes = pl_pad_bytes;
+
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_UPLOAD, pl_pad_bytes);
+#endif
     t->payload = create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                                pl_pad_bytes, pl_host.data());
     if (!t->payload) {
@@ -706,6 +710,10 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
     for (uint32_t r = 0u; r < pr; ++r) {
         scales_f32[r] = ftq_internal::load_row_scale(host_tensor, r);
     }
+
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_UPLOAD, t->scales_bytes);
+#endif
     t->scales = create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                               t->scales_bytes, scales_f32.data());
     if (!t->scales) {
@@ -721,6 +729,10 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
         return FTQ_ERROR_UNSUPPORTED;
     }
     t->lut_bytes = uint64_t(t->lut_entries) * sizeof(uint32_t);
+
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_UPLOAD, t->lut_bytes);
+#endif
     t->lut_h2 = create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                               t->lut_bytes, lut_h2_host);
     if (!t->lut_h2) {
@@ -772,6 +784,10 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
             t->static_nc = spec.nc;
             t->static_fb = spec.fine_bits;
         }
+
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_UPLOAD, t->row_rates_bytes);
+#endif
         t->row_rates = create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                                      t->row_rates_bytes, rates.data());
         if (!t->row_rates) {
@@ -794,6 +810,10 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
         std::vector<uint8_t> tmp(size_t(sb_pad), 0u);
         std::memcpy(tmp.data(), host_tensor->signs_in, size_t(sb));
         t->signs_in_bytes = sb;
+
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_UPLOAD, sb_pad);
+#endif
         t->signs_in = create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                                     sb_pad, tmp.data());
         if (!t->signs_in) {
@@ -811,6 +831,10 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
         std::vector<uint8_t> tmp(size_t(sb_pad), 0u);
         std::memcpy(tmp.data(), host_tensor->signs_out, size_t(sb));
         t->signs_out_bytes = sb;
+
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_UPLOAD, sb_pad);
+#endif
         t->signs_out = create_buffer(ctx, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                                      sb_pad, tmp.data());
         if (!t->signs_out) {

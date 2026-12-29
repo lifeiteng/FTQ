@@ -319,6 +319,9 @@ ftq_status vulkan_tensor_bind_impl(void *ctx_impl, const ftq_weight_bind_desc *d
             return FTQ_ERROR_OUT_OF_MEMORY;
         }
 
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_UPLOAD, written);
+#endif
         ftq_status st = upload_to_device_buffer(
             ctx, blob.get(), written, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, t->owned_blob);
         if (st != FTQ_OK) {

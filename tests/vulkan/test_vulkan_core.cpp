@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
+#ifdef FTQ_TEST_COUNTERS
+#include "ftq_test_budget.hpp"
+#endif
 #include "test_common.hpp"
 #include "test_vulkan_v2_helpers.hpp"
 #include <vulkan/vulkan.h>
@@ -853,10 +856,23 @@ int test_vk03_grid_stride_workgroup_clamping(ftq_ctx *vctx, const ftq_vulkan_dev
         ftq::OwnedTensor rt = make_synthetic_tensor(128u, 128u, 16u, FTQ_FLAG_ROT_OUT_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 305u);
         auto rtv = rt.view();
         ftq_weight *wrt = nullptr;
+#ifdef FTQ_TEST_COUNTERS
+        const ftq_test_snapshot cold;
+#endif
         CHECK(ftq_vulkan_tensor_create(env.ctx, &rtv, &wrt) == FTQ_OK, "vk03 clamped cols wrt");
+#ifdef FTQ_TEST_COUNTERS
+        CHECK(cold.delta(FTQ_TEST_UPLOAD) > 0 && cold.delta(FTQ_TEST_BIND) == 1, "Vulkan cold weight");
+#endif
         std::vector<float> cpu_rt(128u * 128u), gpu_rt(128u * 128u);
         CHECK(ftq_test::cpu_decode_f32(&rtv, 0, 0, cpu_rt.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk03 cols cpu");
         CHECK(ftq_vulkan_decode_f32(env.ctx, wrt, gpu_rt.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk03 cols vk");
+#ifdef FTQ_TEST_COUNTERS
+        const ftq_test_snapshot warm;
+        for (int rep = 0; rep < 100; ++rep) {
+            CHECK(ftq_vulkan_decode_f32(env.ctx, wrt, gpu_rt.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "vk03 cols vk");
+        }
+        CHECK(warm.steady("Vulkan"), "Vulkan repeated work");
+#endif
         for (size_t i = 0; i < cpu_rt.size(); ++i) {
             CHECK(std::fabs(cpu_rt[i] - gpu_rt[i]) <= 1e-4f * (1.0f + std::fabs(cpu_rt[i])), "vk03 clamped fwht128_cols matches CPU");
         }

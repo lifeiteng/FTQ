@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
+#ifdef FTQ_TEST_COUNTERS
+#include "ftq_test_budget.hpp"
+#endif
 #include "test_common.hpp"
 #include "test_metal_v2_helpers.hpp"
 
@@ -76,7 +79,13 @@ int ftq_test_metal_suite(void) {
                 auto enc = ftq::encode_f32(W.data(), mR, mC, q3, flg, FTQ_QUALITY_FAST, &pool, nullptr, lk);
                 auto tv = enc.view();
                 ftq_weight *mt = nullptr;
+#ifdef FTQ_TEST_COUNTERS
+                const ftq_test_snapshot cold;
+#endif
                 CHECK(bind_host_weight(mctx, &tv, &mt) == FTQ_OK, "metal_weight_bind");
+#ifdef FTQ_TEST_COUNTERS
+                CHECK(cold.delta(FTQ_TEST_UPLOAD) > 0 && cold.delta(FTQ_TEST_BIND) == 1, "Metal cold weight");
+#endif
 
                 std::vector<float> cpu_rot((size_t)mR * mC), gpu_rot((size_t)mR * mC);
                 CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_rot.data(), (ptrdiff_t)mC * sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu dec");
@@ -87,6 +96,13 @@ int ftq_test_metal_suite(void) {
                 std::vector<float> cpu_y(mR), gpu_y(mR);
                 CHECK(ftq_test::cpu_gemv_f32(&tv, x.data(), cpu_y.data(), nullptr) == FTQ_OK, "cpu gemv");
                 CHECK(metal_gemv_f32_sync(mctx, mt, x.data(), gpu_y.data()) == FTQ_OK, "metal gemv f32");
+#ifdef FTQ_TEST_COUNTERS
+                const ftq_test_snapshot warm;
+                for (int rep = 0; rep < 100; ++rep) {
+                    CHECK(metal_gemv_f32_sync(mctx, mt, x.data(), gpu_y.data()) == FTQ_OK, "metal gemv f32");
+                }
+                CHECK(warm.steady("Metal"), "Metal repeated work");
+#endif
                 double gerr = 0, gnorm = 0;
                 for (uint32_t r = 0; r < mR; r++) {
                     double d = cpu_y[r] - gpu_y[r];
@@ -102,6 +118,13 @@ int ftq_test_metal_suite(void) {
                 CHECK(std::memcmp(cpu_q8.data(), gpu_q8.data(), cpu_q8.size()) == 0, "Metal dequant_i8 matches CPU bit-for-bit");
                 for (uint32_t r = 0; r < mR; r++) CHECK(std::fabs(cpu_sc[r] - gpu_sc[r]) <= 1e-6f * (1.0f + std::fabs(cpu_sc[r])), "Metal dequant_i8 scales match CPU");
                 ftq_weight_destroy(mt);
+#ifdef FTQ_TEST_COUNTERS
+                const char *section = std::getenv("FTQ_METAL_SECTION");
+                if (section && std::strcmp(section, "work") == 0) {
+                    ftq_ctx_destroy(mctx);
+                    return 0;
+                }
+#endif
             }
 
             /* Off-grid fine_delta=0.1f INT8 LUT parity + Metal F16 GEMV overflow (strict prec_flags=0 vs ALLOW_FP16) */
