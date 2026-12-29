@@ -51,7 +51,9 @@ double invphi(double p) {
  */
 struct CanonicalTables {
     int8_t   fib1024_i8[FTQ_LUT_FIB1024 * 2u];
+    int8_t   mag1024_a[FTQ_LUT_FIB1024], mag1024_b[FTQ_LUT_FIB1024];
     int8_t   fib512_i8[FTQ_LUT_FIB512 * 2u];
+    int8_t   mag512_a[FTQ_LUT_FIB512], mag512_b[FTQ_LUT_FIB512];
     uint16_t fib1024_fp16[FTQ_LUT_FIB1024 * 2u];
     uint16_t fib512_fp16[FTQ_LUT_FIB512 * 2u];
     float    fib1024_i8_a[FTQ_LUT_FIB1024];
@@ -90,8 +92,8 @@ struct CanonicalTables {
             int qb = (int)std::floor(raw1024_b[m] / sc1024 + 0.5);
             if (qa < 0) qa = 0; else if (qa > 127) qa = 127;
             if (qb < 0) qb = 0; else if (qb > 127) qb = 127;
-            fib1024_i8[2u * m + 0u] = (int8_t)qa;
-            fib1024_i8[2u * m + 1u] = (int8_t)qb;
+            fib1024_i8[2u * m + 0u] = mag1024_a[m] = (int8_t)qa;
+            fib1024_i8[2u * m + 1u] = mag1024_b[m] = (int8_t)qb;
             fib1024_i8_a[m] = (float)qa * dyadic;
             fib1024_i8_b[m] = (float)qb * dyadic;
         }
@@ -119,8 +121,8 @@ struct CanonicalTables {
             int qb = (int)std::floor(raw512_b[m] / sc512 + 0.5);
             if (qa < 0) qa = 0; else if (qa > 127) qa = 127;
             if (qb < 0) qb = 0; else if (qb > 127) qb = 127;
-            fib512_i8[2u * m + 0u] = (int8_t)qa;
-            fib512_i8[2u * m + 1u] = (int8_t)qb;
+            fib512_i8[2u * m + 0u] = mag512_a[m] = (int8_t)qa;
+            fib512_i8[2u * m + 1u] = mag512_b[m] = (int8_t)qb;
             fib512_i8_a[m] = (float)qa * dyadic;
             fib512_i8_b[m] = (float)qb * dyadic;
         }
@@ -166,16 +168,25 @@ void resolve_lut_i8(const ftq_tensor *t, int8_t out_a[FTQ_LUT_MAX_ENTRIES],
                     int8_t out_b[FTQ_LUT_MAX_ENTRIES], uint32_t *out_shift, uint32_t *out_mask) {
     const auto &ct = canonical_tables();
     const uint32_t M = (t->fmt.lut_kind == FTQ_LUT_INT8_1024) ? FTQ_LUT_FIB1024 : FTQ_LUT_FIB512;
+    if (out_shift) *out_shift = (M == FTQ_LUT_FIB1024) ? 21u : 22u;
+    if (out_mask)  *out_mask  = M - 1u;
+    if (!(t->fmt.flags & FTQ_FLAG_CUSTOM_LUT)) {
+        const bool large = M == FTQ_LUT_FIB1024;
+        std::memcpy(out_a, large ? ct.mag1024_a : ct.mag512_a, M);
+        std::memcpy(out_b, large ? ct.mag1024_b : ct.mag512_b, M);
+        return;
+    }
     const int8_t *p = t->lut ? static_cast<const int8_t *>(t->lut)
                              : ((M == FTQ_LUT_FIB1024) ? ct.fib1024_i8 : ct.fib512_i8);
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_LUT, 1);
+#endif
     for (uint32_t m = 0; m < M; m++) {
         int qa = p[2u * m + 0u]; if (qa < 0) qa = -qa; if (qa > 127) qa = 127;
         int qb = p[2u * m + 1u]; if (qb < 0) qb = -qb; if (qb > 127) qb = 127;
         out_a[m] = (int8_t)qa;
         out_b[m] = (int8_t)qb;
     }
-    if (out_shift) *out_shift = (M == FTQ_LUT_FIB1024) ? 21u : 22u;
-    if (out_mask)  *out_mask  = M - 1u;
 }
 
 } // namespace ftq_internal

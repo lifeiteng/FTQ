@@ -3,6 +3,7 @@
 #include "ftq_test_budget.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
 #include <vector>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -126,6 +127,8 @@ static void large_gather(ftq_ctx *ctx) {
 static void projections(ftq_ctx *ctx, uint32_t experts) {
     auto t = fixture(16);
     t.fmt.flags = 0;
+    std::fill(t.payload.begin(), t.payload.end(), 0x5a);
+    t.fmt.lut_kind = experts == 2 ? FTQ_LUT_INT8_512 : FTQ_LUT_INT8_1024;
     auto view = t.view();
     uint64_t size = 0, written = 0;
     REQUIRE(ftq_blob_size(&view, &size) == FTQ_OK);
@@ -156,6 +159,14 @@ static void projections(ftq_ctx *ctx, uint32_t experts) {
     ftq_decode_op_init(&dec);
     dec.dst_dtype = FTQ_DTYPE_F32;
     dec.dst = ftq_buf_ptr(decoded, sizeof(decoded));
+    int8_t q8[16 * 128]{};
+    float scales[16]{};
+    auto dq = dec;
+    dq.domain = FTQ_DOMAIN_STORED;
+    dq.flags = FTQ_DECODE_KEEP_ROTATED;
+    dq.dst_dtype = FTQ_DTYPE_I8;
+    dq.dst = ftq_buf_ptr(q8, sizeof(q8));
+    dq.dst_scales = ftq_buf_ptr(scales, sizeof(scales));
     ftq_linear_op linear{};
     ftq_linear_op_init(&linear);
     linear.batch = 1;
@@ -171,11 +182,13 @@ static void projections(ftq_ctx *ctx, uint32_t experts) {
     moe.y = ftq_buf_ptr(out, sizeof(out));
     auto run = [&] {
         REQUIRE(ftq_decode(ctx, nullptr, w, &dec) == FTQ_OK);
+        REQUIRE(ftq_decode(ctx, nullptr, w, &dq) == FTQ_OK);
         REQUIRE(ftq_linear(ctx, nullptr, w, &linear) == FTQ_OK);
         REQUIRE(ftq_moe_routed(ctx, nullptr, ftq_proj(table, 0), &moe) == FTQ_OK);
         REQUIRE(std::equal(y, y + 16, out) && std::equal(y, y + 16, out + 16));
     };
     run();
+    for (int i = 0; i < 16 * 128; ++i) REQUIRE(std::abs(decoded[i] - q8[i] * scales[i / 128]) < 1e-6f);
     const ftq_test_snapshot warm;
     for (int i = 0; i < repeats; ++i) run();
     REQUIRE(warm.steady("decode/linear/routed MoE"));
