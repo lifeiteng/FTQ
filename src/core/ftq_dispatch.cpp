@@ -581,6 +581,14 @@ FTQ_API ftq_status ftq_quantize_act(ftq_ctx *ctx, const ftq_cmd *cmd,
     return ctx->vtbl->quantize_act(ctx->impl, cmd, op);
 }
 
+FTQ_API ftq_status ftq_cpu_get_rows_view(const ftq_tensor *w, const ftq_get_rows_op *op, const ftq_cmd *cmd) {
+    return ftq_internal::cpu_get_rows_impl(w, nullptr, op, cmd, true);
+}
+
+FTQ_API ftq_status ftq_cpu_decode_view(const ftq_tensor *w, const ftq_decode_op *op, const ftq_cmd *cmd) {
+    return ftq_internal::cpu_decode_impl(w, nullptr, op, cmd, true);
+}
+
 FTQ_API ftq_status ftq_cpu_linear_view(const ftq_tensor *w, const ftq_tensor *w_gate,
                                        const ftq_linear_op *op, const ftq_cmd *cmd) {
     if (!op) return FTQ_ERROR_INVALID_ARG;

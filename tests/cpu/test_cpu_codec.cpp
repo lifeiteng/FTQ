@@ -880,6 +880,22 @@ int ftq_test_cpu_codec(void) {
 
             /* ftq_get_rows F32 & F16 with duplicate/reordered IDs & padded dst stride */
             const int32_t ids[] = {5, 0, 6, 2, 0};
+            // A mutable row lookup must validate only the rows it consumes.
+            auto changed = enc;
+            changed.scales[0] = changed.scales[1] = 0xff;
+            try {
+                auto row = changed.get_rows_f32(ids, 1u);
+                CHECK(!std::memcmp(row.data(), dec32.data() + 5 * rc.C, rc.C * sizeof(float)), "unrelated scale");
+            } catch (const ftq::Error &) {
+                CHECK(false, "row lookup scanned unrelated scales");
+            }
+            bool rejected = false;
+            try {
+                changed.get_rows_f32(ids + 1, 1u);
+            } catch (const ftq::Error &e) {
+                rejected = e.code() == FTQ_ERROR_CORRUPT;
+            }
+            CHECK(rejected, "selected scale must be checked");
             const uint32_t n_ids = 5u;
             const uint32_t dst_cols = rc.C + 11u;
             std::vector<float> gr32((size_t)n_ids * dst_cols, -99.0f);

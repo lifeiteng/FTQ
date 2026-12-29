@@ -100,6 +100,32 @@ static int verify_golden_fixture(ftq_ctx *ctx, const char *name,
     /* 2. Verify re-serialization emits FTQ1 wire header constants (size=32, abi=1) */
     ftq_tensor tv{};
     CHECK(ftq_blob_read(blob, blob_bytes, &tv) == FTQ_OK, name);
+    std::vector<float> decoded(expected_count);
+    dop.dst = ftq_buf_ptr(decoded.data(), expected_count * sizeof(float));
+    CHECK(ftq_cpu_decode_view(&tv, &dop, nullptr) == FTQ_OK, name);
+    CHECK(std::memcmp(decoded.data(), dec.data(), expected_count * sizeof(float)) == 0, "decode view");
+    int32_t ids[] = {static_cast<int32_t>(tv.fmt.rows - 1), 0};
+    std::vector<float> gathered(2u * tv.fmt.cols);
+    ftq_get_rows_op rows{};
+    ftq_get_rows_op_init(&rows);
+    rows.n_rows = 2;
+    rows.dst_dtype = FTQ_DTYPE_F32;
+    rows.row_ids = ftq_buf_ptr(ids, sizeof(ids));
+    rows.dst = ftq_buf_ptr(gathered.data(), gathered.size() * sizeof(float));
+    CHECK(ftq_cpu_get_rows_view(&tv, &rows, nullptr) == FTQ_OK, name);
+    std::vector<float> bound(gathered.size());
+    rows.dst = ftq_buf_ptr(bound.data(), bound.size() * sizeof(float));
+    CHECK(ftq_get_rows(ctx, nullptr, w, &rows) == FTQ_OK, name);
+    CHECK(std::memcmp(gathered.data(), bound.data(), bound.size() * sizeof(float)) == 0, name);
+    // With both rotations the gather and full decode apply transforms in different orders.
+    for (size_t i = 0; i < 2; ++i) {
+        for (size_t j = 0; j < tv.fmt.cols; ++j) {
+            const float ref = dec[size_t(ids[i]) * tv.fmt.cols + j];
+            CHECK(std::fabs(gathered[i * tv.fmt.cols + j] - ref) <= 1e-5f * (1.0f + std::fabs(ref)), name);
+        }
+    }
+    rows.row_ids = ftq_buf_ptr(ids, sizeof(int32_t));
+    CHECK(ftq_cpu_get_rows_view(&tv, &rows, nullptr) != FTQ_OK, "short row IDs");
     uint64_t out_sz = 0u;
     CHECK(ftq_blob_size(&tv, &out_sz) == FTQ_OK, name);
     CHECK(out_sz == blob_bytes, name);

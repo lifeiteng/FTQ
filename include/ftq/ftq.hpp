@@ -114,17 +114,7 @@ struct OwnedTensor {
 
     std::vector<float> get_rows_f32(const int32_t *row_ids, uint32_t n_rows, ThreadPool *pool = nullptr) const {
         std::vector<float> out(static_cast<size_t>(n_rows) * static_cast<size_t>(fmt.cols));
-        ftq_ctx *ctx = nullptr;
-        check(ftq_ctx_create_cpu(nullptr, &ctx));
-        struct CtxGuard { ftq_ctx *c; ~CtxGuard() { ftq_ctx_destroy(c); } } cg{ctx};
         ftq_tensor tv = view();
-        ftq_weight_bind_desc bdesc{};
-        ftq_weight_bind_desc_init(&bdesc);
-        bdesc.flags = FTQ_BIND_FROM_HOST_TENSOR;
-        bdesc.host_tensor = &tv;
-        ftq_weight *w = nullptr;
-        check(ftq_weight_bind(ctx, &bdesc, &w));
-        struct WGuard { ftq_weight *w; ~WGuard() { ftq_weight_destroy(w); } } wg{w};
         ftq_get_rows_op op{};
         ftq_get_rows_op_init(&op);
         op.n_rows = n_rows;
@@ -137,7 +127,7 @@ struct OwnedTensor {
                                   pool ? pool->raw() : nullptr,
                                   pool ? pool->threads() : 1u,
                                   ftq_buf_null());
-        check(ftq_get_rows(ctx, &cmd, w, &op));
+        check(ftq_cpu_get_rows_view(&tv, &op, &cmd));
         return out;
     }
 };

@@ -1793,7 +1793,7 @@ static ftq_status get_rows_impl(const ftq_tensor *t, const ftq_internal::PairLut
                                 const int32_t *row_ids, uint32_t n_rows,
                                 float *dst_f32, uint16_t *dst_u16, ptrdiff_t dst_row_stride_bytes,
                                 uint32_t flags, const ftq_exec *exec, bool validate_tensor) {
-    ftq_status st = validate_tensor ? ftq_tensor_validate(t) : (t ? FTQ_OK : FTQ_ERROR_INVALID_ARG);
+    ftq_status st = validate_tensor ? ftq_internal::validate_gather_tensor(t, row_ids, n_rows) : (t ? FTQ_OK : FTQ_ERROR_INVALID_ARG);
     if (st != FTQ_OK) return st;
     if ((flags & ~FTQ_GET_ROWS_STRICT_OOB) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
@@ -2510,12 +2510,14 @@ ftq_status cpu_get_rows_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
     const size_t elem_sz = (op->dst_dtype == FTQ_DTYPE_F16) ? sizeof(uint16_t) : sizeof(float);
     uint64_t min_row_b = (uint64_t)w->fmt.cols * elem_sz;
     uint64_t eff_stride = op->dst_row_stride_bytes ? op->dst_row_stride_bytes : min_row_b;
-    uint64_t dst_need = (uint64_t)(op->n_rows - 1u) * eff_stride + min_row_b;
+    uint64_t dst_need = 0;
+    if (eff_stride > PTRDIFF_MAX || !safe_mul_u64(op->n_rows - 1u, eff_stride, &dst_need) ||
+        !safe_add_u64(dst_need, min_row_b, &dst_need)) return FTQ_ERROR_BAD_SHAPE;
     const void *ids_ptr = nullptr;
     void *dst_ptr = nullptr;
-    st = resolve_cpu_buf_const(op->row_ids, (uint64_t)op->n_rows * sizeof(int32_t), &ids_ptr);
+    st = resolve_cpu_buf_const_aligned(op->row_ids, (uint64_t)op->n_rows * sizeof(int32_t), alignof(int32_t), &ids_ptr);
     if (st != FTQ_OK) return st;
-    st = resolve_cpu_buf(op->dst, dst_need, &dst_ptr);
+    st = resolve_cpu_buf_aligned(op->dst, dst_need, elem_sz, &dst_ptr);
     if (st != FTQ_OK) return st;
     if (!ids_ptr || !dst_ptr) return FTQ_ERROR_INVALID_ARG;
 

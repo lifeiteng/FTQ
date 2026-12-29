@@ -1724,6 +1724,8 @@ extern "C" {
         cmd: *const ftq_cmd,
         op: *const ftq_quantize_act_op,
     ) -> ftq_status;
+    pub fn ftq_cpu_get_rows_view(w: *const ftq_tensor, op: *const ftq_get_rows_op, cmd: *const ftq_cmd) -> ftq_status;
+    pub fn ftq_cpu_decode_view(w: *const ftq_tensor, op: *const ftq_decode_op, cmd: *const ftq_cmd) -> ftq_status;
     pub fn ftq_cpu_linear_view(
         w: *const ftq_tensor,
         w_gate: *const ftq_tensor,

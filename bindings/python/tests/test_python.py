@@ -44,6 +44,19 @@ class BindingSafetyTests(unittest.TestCase):
         cls.tensor = ftq.encode(cls.w, rate_q3=32, row_rates_q3=[8, 16] * 4,
                                 hadamard=True, fit_custom_lut=True, quality=ftq.FTQ_QUALITY_FAST)
 
+    def test_no_transient_bind(self):
+        t = ftq.encode(np.ones((7, 128), dtype=np.float32), bpw=2, row_tile=True, hadamard=False)
+        lib = ftq._lib()
+        with patch.object(lib, "ftq_weight_bind", wraps=lib.ftq_weight_bind) as bind:
+            for _ in range(2):
+                np.testing.assert_array_equal(t.get_rows([1]), t.decode()[[1]])
+                self.tensor.dequant_i8()
+            self.assertEqual(bind.call_count, 0)
+        t.scales.view(np.uint8).reshape(-1)[:2] = 255
+        t.get_rows([1])
+        with self.assertRaises(ftq.FtqError):
+            t.get_rows([0])
+
     def test_refinement_default(self):
         default = ftq.encode(self.w, bpw=2).to_bytes()
         for passes in (0, 32):
@@ -144,7 +157,7 @@ class BindingSafetyTests(unittest.TestCase):
         x = np.ones(17, dtype=np.float32)
         for name, invoke in (
             ("ftq_encode_f32", lambda pool: ftq.encode(self.w, pool=pool)),
-            ("ftq_decode", lambda pool: self.tensor.decode(pool=pool)),
+            ("ftq_cpu_decode_view", lambda pool: self.tensor.decode(pool=pool)),
             ("ftq_cpu_linear_view", lambda pool: self.tensor.gemv(x, pool=pool)),
         ):
             pool = ftq.ThreadPool(2)

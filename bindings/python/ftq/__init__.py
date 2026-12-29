@@ -1127,6 +1127,12 @@ def _lib() -> ctypes.CDLL:
             ctypes.c_void_p, ctypes.POINTER(FtqCmd), ctypes.POINTER(FtqQuantizeActOp),
         ]
         lib.ftq_quantize_act.restype = ctypes.c_int32
+        for name, op_type in (("ftq_cpu_get_rows_view", FtqGetRowsOp), ("ftq_cpu_decode_view", FtqDecodeOp)):
+            fn = getattr(lib, name, None)
+            if fn is not None:
+                fn.argtypes = [ctypes.POINTER(FtqTensorC), ctypes.POINTER(op_type), ctypes.POINTER(FtqCmd)]
+                fn.restype = ctypes.c_int32
+
         lib.ftq_cpu_linear_view.argtypes = [
             ctypes.POINTER(FtqTensorC), ctypes.POINTER(FtqTensorC),
             ctypes.POINTER(FtqLinearOp), ctypes.POINTER(FtqCmd),
@@ -1200,6 +1206,25 @@ def _default_cpu_ctx() -> ctypes.c_void_p:
                 _check(_lib().ftq_ctx_create_cpu(None, ctypes.byref(ptr)))
                 _DEFAULT_CPU_CTX = ptr
     return _DEFAULT_CPU_CTX
+
+
+def _cpu_codec_view(tv: FtqTensorC, op, cmd: FtqCmd) -> None:
+    lib = _lib()
+    name = "get_rows" if isinstance(op, FtqGetRowsOp) else "decode"
+    fn = getattr(lib, f"ftq_cpu_{name}_view", None)
+    if fn is not None:
+        _check(fn(ctypes.byref(tv), ctypes.byref(op), ctypes.byref(cmd)))
+        return
+    # Older ABI v1 libraries expose only the bound codec entry points.
+    ctx = _default_cpu_ctx()
+    desc = FtqWeightBindDesc(struct_size=ctypes.sizeof(FtqWeightBindDesc),
+                             flags=FTQ_BIND_FROM_HOST_TENSOR, host_tensor=ctypes.pointer(tv))
+    weight = ctypes.c_void_p()
+    _check(lib.ftq_weight_bind(ctx, ctypes.byref(desc), ctypes.byref(weight)))
+    try:
+        _check(getattr(lib, f"ftq_{name}")(ctx, ctypes.byref(cmd), weight, ctypes.byref(op)))
+    finally:
+        lib.ftq_weight_destroy(weight)
 
 
 def _check(code: int) -> None:
@@ -1380,7 +1405,7 @@ class Tensor:
         self._owner_blob = _owner_blob
         self._validate_buffers()
 
-    def _snapshot_and_validate(self):
+    def _snapshot_and_validate(self, *, native_validation=False):
         fmt = FtqFormat.from_buffer_copy(self.fmt)
         payload = self.payload
         scales = self.scales
@@ -1445,7 +1470,7 @@ class Tensor:
             signs_out=signs_out.ctypes.data if signs_out is not None else None,
             row_meta=row_meta.ctypes.data if row_meta is not None else None,
         )
-        if is_pt:
+        if is_pt and not native_validation:
             # Validate pass-through scale values (O(scales)) on wrap, add_tensor, and write.
             _check(_lib().ftq_tensor_validate(ctypes.byref(tv)))
         pinned = tuple(a for a in (payload, scales, lut, signs_in, signs_out, row_meta, owner) if a is not None)
@@ -1519,7 +1544,7 @@ class Tensor:
         *,
         padded: bool = False,
     ) -> np.ndarray:
-        tv, pinned = self._snapshot_and_validate()
+        tv, pinned = self._snapshot_and_validate(native_validation=True)
         if padded and not keep_rotated:
             raise ValueError("padded=True requires keep_rotated=True")
         if padded:
@@ -1538,31 +1563,20 @@ class Tensor:
         flags = (FTQ_DECODE_KEEP_ROTATED if keep_rotated else FTQ_DECODE_DEFAULT) | (
             FTQ_DECODE_PADDED if padded else 0
         )
-        ctx_ptr = _default_cpu_ctx()
-        bdesc = FtqWeightBindDesc(
-            struct_size=ctypes.sizeof(FtqWeightBindDesc),
-            flags=FTQ_BIND_FROM_HOST_TENSOR,
-            host_tensor=ctypes.pointer(tv),
+        dop = FtqDecodeOp(
+            struct_size=ctypes.sizeof(FtqDecodeOp),
+            tile_row_begin=0,
+            tile_row_end=0,
+            dst_dtype=FTQ_DTYPE_F32,
+            domain=FTQ_DOMAIN_STORED if keep_rotated else FTQ_DOMAIN_LOGICAL,
+            flags=flags,
+            dst=FtqBuf.from_array(out),
+            dst_scales=FtqBuf.null(),
+            dst_row_stride_bytes=out.strides[0],
         )
-        w_ptr = ctypes.c_void_p()
-        _check(_lib().ftq_weight_bind(ctx_ptr, ctypes.byref(bdesc), ctypes.byref(w_ptr)))
-        try:
-            dop = FtqDecodeOp(
-                struct_size=ctypes.sizeof(FtqDecodeOp),
-                tile_row_begin=0,
-                tile_row_end=0,
-                dst_dtype=FTQ_DTYPE_F32,
-                domain=FTQ_DOMAIN_STORED if keep_rotated else FTQ_DOMAIN_LOGICAL,
-                flags=flags,
-                dst=FtqBuf.from_array(out),
-                dst_scales=FtqBuf.null(),
-                dst_row_stride_bytes=out.strides[0],
-            )
-            with pool._use() if pool is not None else nullcontext() as ex:
-                cmd = FtqCmd.cpu(ex)
-                _check(_lib().ftq_decode(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(dop)))
-        finally:
-            _lib().ftq_weight_destroy(w_ptr)
+        with pool._use() if pool is not None else nullcontext() as ex:
+            cmd = FtqCmd.cpu(ex)
+            _cpu_codec_view(tv, dop, cmd)
         return out
 
     def get_rows(
@@ -1575,7 +1589,7 @@ class Tensor:
         strict_oob: bool = True,
     ) -> np.ndarray:
         """Gather-decode requested logical `row_ids` into dense FP32 or FP16 rows."""
-        tv, pinned = self._snapshot_and_validate()
+        tv, pinned = self._snapshot_and_validate(native_validation=True)
         ids_in = np.asarray(row_ids)
         if ids_in.ndim != 1:
             raise ValueError(f"row_ids must be 1D, got shape {ids_in.shape}")
@@ -1608,30 +1622,19 @@ class Tensor:
             raise ValueError(f"out must be C-contiguous {np_dtype.__name__} of shape {(n_rows, cols)}")
         self._reject_overlap(out, pinned)
         self._reject_overlap(out, (ids,))
-        ctx_ptr = _default_cpu_ctx()
-        bdesc = FtqWeightBindDesc(
-            struct_size=ctypes.sizeof(FtqWeightBindDesc),
-            flags=FTQ_BIND_FROM_HOST_TENSOR,
-            host_tensor=ctypes.pointer(tv),
+        op = FtqGetRowsOp(
+            struct_size=ctypes.sizeof(FtqGetRowsOp),
+            n_rows=n_rows,
+            dst_dtype=c_dtype,
+            flags=FTQ_GET_ROWS_STRICT_OOB if strict_oob else FTQ_GET_ROWS_DEFAULT,
+            row_ids=FtqBuf.from_array(ids) if n_rows > 0 else FtqBuf.null(),
+            dst=FtqBuf.from_array(out) if n_rows > 0 else FtqBuf.null(),
+            status=FtqBuf.null(),
+            dst_row_stride_bytes=out.strides[0],
         )
-        w_ptr = ctypes.c_void_p()
-        _check(_lib().ftq_weight_bind(ctx_ptr, ctypes.byref(bdesc), ctypes.byref(w_ptr)))
-        try:
-            op = FtqGetRowsOp(
-                struct_size=ctypes.sizeof(FtqGetRowsOp),
-                n_rows=n_rows,
-                dst_dtype=c_dtype,
-                flags=FTQ_GET_ROWS_STRICT_OOB if strict_oob else FTQ_GET_ROWS_DEFAULT,
-                row_ids=FtqBuf.from_array(ids) if n_rows > 0 else FtqBuf.null(),
-                dst=FtqBuf.from_array(out) if n_rows > 0 else FtqBuf.null(),
-                status=FtqBuf.null(),
-                dst_row_stride_bytes=out.strides[0],
-            )
-            with pool._use() if pool is not None else nullcontext() as ex:
-                cmd = FtqCmd.cpu(ex)
-                _check(_lib().ftq_get_rows(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(op)))
-        finally:
-            _lib().ftq_weight_destroy(w_ptr)
+        with pool._use() if pool is not None else nullcontext() as ex:
+            cmd = FtqCmd.cpu(ex)
+            _cpu_codec_view(tv, op, cmd)
         return out
 
     def dequant_i8(
@@ -1649,7 +1652,7 @@ class Tensor:
         By default returns logical [rows, cols] + dst_row_scales [rows].
         Pass `padded=True` for rotated prefill GEMM to get full stored [padded_rows, padded_cols].
         """
-        tv, pinned = self._snapshot_and_validate()
+        tv, pinned = self._snapshot_and_validate(native_validation=True)
         if _is_passthrough(tv.fmt):
             if padded:
                 raise ValueError("padded=True is not supported on pass-through tensors")
@@ -1665,31 +1668,20 @@ class Tensor:
             dq_flags = FTQ_DECODE_KEEP_ROTATED
         q8 = np.empty((rows, cols), dtype=np.int8)
         scales = np.empty((rows,), dtype=np.float32)
-        ctx_ptr = _default_cpu_ctx()
-        bdesc = FtqWeightBindDesc(
-            struct_size=ctypes.sizeof(FtqWeightBindDesc),
-            flags=FTQ_BIND_FROM_HOST_TENSOR,
-            host_tensor=ctypes.pointer(tv),
+        dop = FtqDecodeOp(
+            struct_size=ctypes.sizeof(FtqDecodeOp),
+            tile_row_begin=0,
+            tile_row_end=0,
+            dst_dtype=FTQ_DTYPE_I8,
+            domain=FTQ_DOMAIN_STORED,
+            flags=dq_flags,
+            dst=FtqBuf.from_array(q8),
+            dst_scales=FtqBuf.from_array(scales),
+            dst_row_stride_bytes=q8.strides[0],
         )
-        w_ptr = ctypes.c_void_p()
-        _check(_lib().ftq_weight_bind(ctx_ptr, ctypes.byref(bdesc), ctypes.byref(w_ptr)))
-        try:
-            dop = FtqDecodeOp(
-                struct_size=ctypes.sizeof(FtqDecodeOp),
-                tile_row_begin=0,
-                tile_row_end=0,
-                dst_dtype=FTQ_DTYPE_I8,
-                domain=FTQ_DOMAIN_STORED,
-                flags=dq_flags,
-                dst=FtqBuf.from_array(q8),
-                dst_scales=FtqBuf.from_array(scales),
-                dst_row_stride_bytes=q8.strides[0],
-            )
-            with pool._use() if pool is not None else nullcontext() as ex:
-                cmd = FtqCmd.cpu(ex)
-                _check(_lib().ftq_decode(ctx_ptr, ctypes.byref(cmd), w_ptr, ctypes.byref(dop)))
-        finally:
-            _lib().ftq_weight_destroy(w_ptr)
+        with pool._use() if pool is not None else nullcontext() as ex:
+            cmd = FtqCmd.cpu(ex)
+            _cpu_codec_view(tv, dop, cmd)
         _ = pinned
         return q8, scales
 
@@ -1699,7 +1691,7 @@ class Tensor:
         out: Optional[np.ndarray] = None,
         pool: Optional[ThreadPool] = None,
     ) -> np.ndarray:
-        tv, pinned = self._snapshot_and_validate()
+        tv, pinned = self._snapshot_and_validate(native_validation=True)
         rows, cols = int(tv.fmt.rows), int(tv.fmt.cols)
         x = np.ascontiguousarray(x, dtype=np.float32)
         if x.ndim != 1 or x.shape[0] != cols:
@@ -1737,7 +1729,7 @@ class Tensor:
         beta: float = 0.0,
     ) -> np.ndarray:
         """Compute `Y = W * X + beta * Y_old` for 1D `[cols]` or 2D `[batch, cols]` FP32/FP16 inputs."""
-        tv, pinned = self._snapshot_and_validate()
+        tv, pinned = self._snapshot_and_validate(native_validation=True)
         rows, cols = int(tv.fmt.rows), int(tv.fmt.cols)
         x_arr = np.ascontiguousarray(x)
         if x_arr.dtype == np.float32:
@@ -1900,7 +1892,7 @@ class Context:
         _check(_lib().ftq_ctx_warmup(self.raw))
 
     def bind_tensor(self, tensor: Tensor, *, copy: bool = False, generation: int = 0) -> Weight:
-        tv, pinned = tensor._snapshot_and_validate()
+        tv, pinned = tensor._snapshot_and_validate(native_validation=True)
         flags = FTQ_BIND_FROM_HOST_TENSOR | (FTQ_BIND_COPY if copy else 0)
         bdesc = FtqWeightBindDesc(
             struct_size=ctypes.sizeof(FtqWeightBindDesc),

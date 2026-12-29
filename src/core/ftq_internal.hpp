@@ -943,6 +943,8 @@ struct CpuWeightData {
     uint64_t        owned_blob_bytes;
 };
 
+ftq_status validate_gather_tensor(const ftq_tensor *t, const int32_t *ids, uint32_t count);
+
 /* Pre-validated internal CPU execution entrypoints (skip O(rows) scale rescan). */
 ftq_status cpu_linear_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
                            const ftq_tensor *w_gate, const PairLutF32 *w_gate_lut,

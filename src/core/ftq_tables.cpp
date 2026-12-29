@@ -373,7 +373,9 @@ FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_r
     return ftq_internal::compute_section_sizes(*fmt, row_rates_q3, out_sizes);
 }
 
-FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *t) {
+} // extern "C"
+
+ftq_status ftq_internal::validate_gather_tensor(const ftq_tensor *t, const int32_t *ids, uint32_t count) {
     if (!t) return FTQ_ERROR_INVALID_ARG;
     ftq_status st = ftq_format_validate(&t->fmt);
     if (st != FTQ_OK) return st;
@@ -413,7 +415,11 @@ FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *t) {
     if (!ftq_internal::safe_mul_u64((uint64_t)pr, se, &min_scales) || t->scales_bytes < min_scales) {
         return FTQ_ERROR_CORRUPT;
     }
-    for (uint32_t r = 0; r < pr; r++) {
+    // Other layouts may consume neighbouring scales during inverse rotation.
+    const bool selected = row_tile && ids;
+    for (uint32_t i = 0; i < (selected ? count : pr); ++i) {
+        const uint32_t r = selected ? static_cast<uint32_t>(ids[i]) : i;
+        if (r >= pr) continue; // The gather applies the requested OOB policy.
         float sc = ftq_internal::load_row_scale(t, r);
         if (!std::isfinite(sc) || sc < 0.0f) return FTQ_ERROR_CORRUPT;
     }
@@ -468,6 +474,12 @@ FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *t) {
         if (t->payload_bytes < need) return FTQ_ERROR_CORRUPT;
     }
     return FTQ_OK;
+}
+
+extern "C" {
+
+FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *t) {
+    return ftq_internal::validate_gather_tensor(t, nullptr, 0);
 }
 
 static inline bool add_align16_u64(uint64_t &off, uint64_t len) {

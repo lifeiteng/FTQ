@@ -896,7 +896,13 @@ FTQ_API ftq_status ftq_fwht128(ftq_ctx *ctx, const ftq_cmd *cmd,
 FTQ_API ftq_status ftq_quantize_act(ftq_ctx *ctx, const ftq_cmd *cmd,
                                     const ftq_quantize_act_op *op);
 
-/* Zero-heap CPU fast path over a pre-validated borrowed ftq_tensor view (e.g. CPU MoE misses). */
+/* Synchronous CPU operations over borrowed, mutable tensor views. No binding
+ * survives the call. ROW_TILE gather checks the layout and requested scales;
+ * use ftq_tensor_validate for a full scan of untrusted storage. */
+#define FTQ_HAS_CPU_CODEC_VIEW 1u
+FTQ_API ftq_status ftq_cpu_get_rows_view(const ftq_tensor *w, const ftq_get_rows_op *op, const ftq_cmd *cmd);
+FTQ_API ftq_status ftq_cpu_decode_view(const ftq_tensor *w, const ftq_decode_op *op, const ftq_cmd *cmd);
+
 FTQ_API ftq_status ftq_cpu_linear_view(const ftq_tensor *w, const ftq_tensor *w_gate,
                                        const ftq_linear_op *op, const ftq_cmd *cmd);
 
