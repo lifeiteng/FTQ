@@ -19,7 +19,7 @@ static ftq::OwnedTensor fixture(uint32_t rows) {
     return t;
 }
 
-static void gather(ftq_ctx *ctx, uint32_t rows) {
+static void gather(ftq_ctx *ctx, uint32_t rows, bool inject_validation) {
     auto t = fixture(rows);
     // Give the low IDs a different trellis pattern from the high IDs.
     std::fill_n(t.payload.begin(), 16 * 16, 0x5a);
@@ -56,6 +56,7 @@ static void gather(ftq_ctx *ctx, uint32_t rows) {
     const ftq_test_snapshot warm;
     for (int i = 0; i < repeats; ++i) {
         select(i % 2);
+        if (inject_validation) REQUIRE(ftq_tensor_validate(&view) == FTQ_OK);
         REQUIRE(ftq_get_rows(ctx, nullptr, w, &op) == FTQ_OK);
         REQUIRE(dst == (i % 2 ? low : high));
     }
@@ -144,7 +145,8 @@ int main() {
     const ftq_test_snapshot start;
     REQUIRE(ftq_ctx_create_cpu(nullptr, &ctx) == FTQ_OK);
     REQUIRE(start.delta(FTQ_TEST_CONTEXT) == 1);
-    for (auto n : {1024u, 65536u, 1048576u}) gather(ctx, n);
+    const bool inject = std::getenv("FTQ_TEST_INJECT_REVALIDATION") != nullptr;
+    for (auto n : {1024u, 65536u, 1048576u}) gather(ctx, n, inject);
     REQUIRE(start.delta(FTQ_TEST_LUT) > 0);
     for (auto n : {2u, 128u}) projections(ctx, n);
     ftq_ctx_destroy(ctx);

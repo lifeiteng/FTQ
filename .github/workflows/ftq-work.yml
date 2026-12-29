@@ -1,0 +1,79 @@
+name: FTQ inference work
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-bindings:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python tests/check_hot_paths.py
+      - run: |
+          cmake -S . -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_STATIC=OFF \
+            -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_TESTS=ON
+          cmake --build build/work --target test_ftq_work test_ftq_cpu_wire -j 4
+          ctest --test-dir build/work -R '^test_ftq_(work|cpu_wire)$' --no-tests=error --output-on-failure
+      - name: Prove the guard rejects repeated validation
+        run: |
+          if FTQ_TEST_INJECT_REVALIDATION=1 build/work/test_ftq_work >negative.log 2>&1; then
+            exit 1
+          fi
+          grep -F '100 unexpected full validations' negative.log
+      - name: Exercise the instrumented library through both bindings
+        shell: bash
+        run: |
+          python -m pip install numpy safetensors
+          export FTQ_TEST_COUNTERS=1 FTQ_LIB_DIR="$PWD/build/work"
+          export FTQ_LIB_PATH="$FTQ_LIB_DIR/libftq.so" LD_LIBRARY_PATH="$FTQ_LIB_DIR"
+          export PYTHONPATH="$PWD/bindings/python:$PWD/bindings/python/tests"
+          python -m unittest -v test_python.BindingSafetyTests.test_native_row_work \
+            test_python.BindingSafetyTests.test_no_transient_bind 2>&1 | tee python.log
+          grep -E 'test_native_row_work .* ok$' python.log
+          cargo test -j 4 --manifest-path bindings/rust/Cargo.toml -p ftq --lib -- \
+            --ignored --exact tests::native_cpu_work | tee rust.log
+          grep -F '1 passed' rust.log
+
+  vulkan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers glslang-tools glslc spirv-tools
+          cmake -S . -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_STATIC=OFF \
+            -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_TESTS=ON -DFTQ_ENABLE_VULKAN=ON
+          cmake --build build/work --target test_ftq_vulkan_core -j 4
+          unset FTQ_ALLOW_NO_GPU
+          build/work/test_ftq_vulkan_core
+
+  hardware:
+    if: >-
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' && vars.FTQ_GPU_RUNNER != ''
+    runs-on: [self-hosted, "${{ vars.FTQ_GPU_RUNNER }}"]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          unset FTQ_ALLOW_NO_GPU
+          case "$RUNNER_OS" in
+            macOS) backend=METAL; target=test_ftq_metal ;;
+            Linux) backend=CUDA; target=test_ftq_cuda_core ;;
+            *) exit 1 ;;
+          esac
+          cmake -S . -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_TESTS=ON \
+            -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_STATIC=OFF "-DFTQ_ENABLE_$backend=ON"
+          cmake --build build/work --target "$target" -j 16
+          FTQ_METAL_SECTION=work "build/work/$target"
