@@ -604,6 +604,9 @@ ftq_status cuda_tensor_create(::ftq_cuda_ctx *ctx, const ftq_tensor *t, ::ftq_cu
         w->payload_storage_bytes = size_t(nr) * w->tile_row_pitch_bytes;
         w->readable_payload_bytes = w->payload_storage_bytes;
         FTQ_RETURN_IF_ERROR(w->payload.alloc(w->payload_storage_bytes));
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_UPLOAD, width * nr);
+#endif
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy2D(w->payload.p, w->tile_row_pitch_bytes, t->payload, width,
                                               width, nr, cudaMemcpyHostToDevice));
     } else {
@@ -722,6 +725,9 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
         h_var_rows.reset(new(std::nothrow) TileRowRate[nr]);
         std::unique_ptr<uint8_t[]> host_tile_row_i8_grid_eligible(new(std::nothrow) uint8_t[nr]);
         if (!h_rm || !h_var_rows || !host_tile_row_i8_grid_eligible) return FTQ_ERROR_OUT_OF_MEMORY;
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_DOWNLOAD, need_rm);
+#endif
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_rm.get(), sp->row_meta, size_t(need_rm), cudaMemcpyDeviceToHost));
         uint64_t expect_off = 0;
         unsigned num_eligible_tile_rows = 0;
@@ -804,6 +810,9 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
         std::unique_ptr<uint16_t[]> h_sc16(new(std::nothrow) uint16_t[w->pr]);
         std::unique_ptr<float[]> h_sc32(new(std::nothrow) float[w->pr]);
         if (!h_sc16 || !h_sc32) return FTQ_ERROR_OUT_OF_MEMORY;
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_DOWNLOAD, need_scales);
+#endif
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_sc16.get(), sp->scales, size_t(need_scales), cudaMemcpyDeviceToHost));
         for (unsigned r = 0; r < w->pr; ++r) {
             float sc = ftq_internal::fp16_to_fp32(h_sc16[r]);
@@ -824,6 +833,9 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
             return FTQ_ERROR_CORRUPT;
         h_lut_buf.reset(new(std::nothrow) uint8_t[lb]);
         if (!h_lut_buf) return FTQ_ERROR_OUT_OF_MEMORY;
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_DOWNLOAD, lb);
+#endif
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_lut_buf.get(), sp->custom_lut, lb, cudaMemcpyDeviceToHost));
         if (ftq_internal::is_lut_int8(fmt->lut_kind)) {
             const int8_t *p = reinterpret_cast<const int8_t *>(h_lut_buf.get());
@@ -873,6 +885,9 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
             (sp->signs_in_bytes != size_t(FTQ_BUF_UNSIZED) && sp->signs_in_bytes != need_si))
             return FTQ_ERROR_CORRUPT;
         w->h_signs_in.resize(size_t(need_si));
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_DOWNLOAD, need_si);
+#endif
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(w->h_signs_in.data(), sp->signs_in, size_t(need_si),
                                             cudaMemcpyDeviceToHost));
         if (copy_to_owned) {
@@ -925,6 +940,9 @@ ftq_status cuda_tensor_from_device_blob(::ftq_cuda_ctx *ctx, const void *d_blob,
     uint8_t local_hdr[FTQ1_WIRE_HEADER_SIZE];
     const uint8_t *hdr = static_cast<const uint8_t *>(host_hdr64);
     if (!hdr) {
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_DOWNLOAD, FTQ1_WIRE_HEADER_SIZE);
+#endif
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(local_hdr, blob_u8, FTQ1_WIRE_HEADER_SIZE, cudaMemcpyDeviceToHost));
         hdr = local_hdr;
     }
@@ -944,6 +962,9 @@ ftq_status cuda_tensor_from_device_blob(::ftq_cuda_ctx *ctx, const void *d_blob,
         if (body_bytes > 0u) {
             std::unique_ptr<uint8_t[]> h_body(new(std::nothrow) uint8_t[body_bytes]);
             if (!h_body) return FTQ_ERROR_OUT_OF_MEMORY;
+#ifdef FTQ_TEST_COUNTERS
+            ftq_test_add(FTQ_TEST_DOWNLOAD, body_bytes);
+#endif
             FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_body.get(), blob_u8 + FTQ1_WIRE_HEADER_SIZE,
                                                 body_bytes, cudaMemcpyDeviceToHost));
             actual = ftq_internal::crc32_update(actual, h_body.get(), body_bytes);

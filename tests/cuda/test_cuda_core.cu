@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
+#ifdef FTQ_TEST_COUNTERS
+#include "ftq_test_budget.hpp"
+#endif
 #include "test_cuda_common.cuh"
 
 #include <limits>
@@ -656,7 +659,13 @@ int ftq_test_cuda_core(void) {
             auto enc = ftq::encode_f32(W.data(), cR, cC, q3, flg, FTQ_QUALITY_FAST, &pool, &fast_eo, lk);
             auto tv = enc.view();
             ftq_weight *ct = nullptr;
+#ifdef FTQ_TEST_COUNTERS
+            const ftq_test_snapshot cold;
+#endif
             CHECK(bind_host_tensor(cctx, &tv, &ct) == FTQ_OK, "bind_host_tensor");
+#ifdef FTQ_TEST_COUNTERS
+            CHECK(cold.delta(FTQ_TEST_UPLOAD) > 0 && cold.delta(FTQ_TEST_BIND) == 1, "CUDA cold weight");
+#endif
 
             std::vector<float> cpu_rot((size_t)cR * cC), gpu_rot((size_t)cR * cC);
             CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_rot.data(), (ptrdiff_t)cC * sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu dec");
@@ -667,6 +676,13 @@ int ftq_test_cuda_core(void) {
             std::vector<float> cpu_y(cR), gpu_y(cR);
             CHECK(ftq_test::cpu_gemv_f32(&tv, x.data(), cpu_y.data(), nullptr) == FTQ_OK, "cpu gemv");
             CHECK(cuda_gemv_f32_host(cctx, ct, cR, cC, x.data(), gpu_y.data()) == FTQ_OK, "cuda gemv");
+#ifdef FTQ_TEST_COUNTERS
+            const ftq_test_snapshot warm;
+            for (int rep = 0; rep < 100; ++rep) {
+                CHECK(cuda_gemv_f32_host(cctx, ct, cR, cC, x.data(), gpu_y.data()) == FTQ_OK, "cuda gemv");
+            }
+            CHECK(warm.steady("CUDA"), "CUDA repeated work");
+#endif
             double gerr = 0, gnorm = 0;
             for (uint32_t r = 0; r < cR; r++) {
                 double d = cpu_y[r] - gpu_y[r];

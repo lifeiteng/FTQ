@@ -67,6 +67,9 @@ template<class T> struct Buffer {
     }
     ftq_status upload(const T *src, size_t n) {
         FTQ_RETURN_IF_ERROR(alloc(n));
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_UPLOAD, n * sizeof(T));
+#endif
         return status(cudaMemcpy(p, src, n * sizeof(T), cudaMemcpyHostToDevice));
     }
     ftq_status release() {
