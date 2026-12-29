@@ -54,6 +54,7 @@ class BindingSafetyTests(unittest.TestCase):
             self.assertEqual(bind.call_count, 0)
         t.scales.view(np.uint8).reshape(-1)[:2] = 255
         t.get_rows([1])
+        self.assertEqual(t.get_rows(np.empty(0, dtype=np.int32)).shape, (0, 128))
         with self.assertRaises(ftq.FtqError):
             t.get_rows([0])
 

@@ -2504,7 +2504,7 @@ ftq_status cpu_get_rows_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
         return pt_get_rows_cpu(w, op, &exec, validate_tensor);
     }
     if (op->n_rows == 0u) {
-        return validate_tensor ? ftq_tensor_validate(w) : FTQ_OK;
+        return validate_tensor ? validate_gather_tensor(w, nullptr, 0) : FTQ_OK;
     }
 
     const size_t elem_sz = (op->dst_dtype == FTQ_DTYPE_F16) ? sizeof(uint16_t) : sizeof(float);
@@ -2576,9 +2576,11 @@ ftq_status cpu_decode_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
     const size_t elem_sz = (op->dst_dtype == FTQ_DTYPE_F32) ? 4u : ((op->dst_dtype == FTQ_DTYPE_F16) ? 2u : 1u);
     const uint64_t min_row_b = (uint64_t)out_cols * elem_sz;
     const uint64_t eff_stride = op->dst_row_stride_bytes ? op->dst_row_stride_bytes : min_row_b;
-    const uint64_t dst_need = (out_rows > 0u) ? ((uint64_t)(out_rows - 1u) * eff_stride + min_row_b) : min_row_b;
+    uint64_t dst_need = 0;
+    if (eff_stride > PTRDIFF_MAX || !safe_mul_u64(out_rows ? out_rows - 1u : 0u, eff_stride, &dst_need) ||
+        !safe_add_u64(dst_need, min_row_b, &dst_need)) return FTQ_ERROR_BAD_SHAPE;
     void *dst_ptr = nullptr;
-    st = resolve_cpu_buf(op->dst, dst_need, &dst_ptr);
+    st = resolve_cpu_buf_aligned(op->dst, dst_need, elem_sz, &dst_ptr);
     if (st != FTQ_OK) return st;
     if (!dst_ptr) return FTQ_ERROR_INVALID_ARG;
 
@@ -2593,7 +2595,7 @@ ftq_status cpu_decode_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
     }
     void *scales_ptr = nullptr;
     uint64_t sc_need = (uint64_t)out_rows * sizeof(float);
-    st = resolve_cpu_buf(op->dst_scales, sc_need, &scales_ptr);
+    st = resolve_cpu_buf_aligned(op->dst_scales, sc_need, alignof(float), &scales_ptr);
     if (st != FTQ_OK) return st;
     if (!scales_ptr) return FTQ_ERROR_INVALID_ARG;
     return dequant_i8_impl(w, w_lut, op->tile_row_begin, op->tile_row_end,

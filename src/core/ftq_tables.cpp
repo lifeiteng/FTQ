@@ -375,7 +375,7 @@ FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_r
 
 } // extern "C"
 
-ftq_status ftq_internal::validate_gather_tensor(const ftq_tensor *t, const int32_t *ids, uint32_t count) {
+static ftq_status validate_tensor_impl(const ftq_tensor *t, const int32_t *ids, uint32_t count, bool gather) {
     if (!t) return FTQ_ERROR_INVALID_ARG;
     ftq_status st = ftq_format_validate(&t->fmt);
     if (st != FTQ_OK) return st;
@@ -416,7 +416,7 @@ ftq_status ftq_internal::validate_gather_tensor(const ftq_tensor *t, const int32
         return FTQ_ERROR_CORRUPT;
     }
     // Other layouts may consume neighbouring scales during inverse rotation.
-    const bool selected = row_tile && ids;
+    const bool selected = row_tile && gather;
     for (uint32_t i = 0; i < (selected ? count : pr); ++i) {
         const uint32_t r = selected ? static_cast<uint32_t>(ids[i]) : i;
         if (r >= pr) continue; // The gather applies the requested OOB policy.
@@ -476,10 +476,15 @@ ftq_status ftq_internal::validate_gather_tensor(const ftq_tensor *t, const int32
     return FTQ_OK;
 }
 
+ftq_status ftq_internal::validate_gather_tensor(const ftq_tensor *t, const int32_t *ids, uint32_t count) {
+    if (count && !ids) return FTQ_ERROR_INVALID_ARG;
+    return validate_tensor_impl(t, ids, count, true);
+}
+
 extern "C" {
 
 FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *t) {
-    return ftq_internal::validate_gather_tensor(t, nullptr, 0);
+    return validate_tensor_impl(t, nullptr, 0, false);
 }
 
 static inline bool add_align16_u64(uint64_t &off, uint64_t len) {

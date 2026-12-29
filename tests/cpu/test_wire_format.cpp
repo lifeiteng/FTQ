@@ -101,6 +101,9 @@ static int verify_golden_fixture(ftq_ctx *ctx, const char *name,
     ftq_tensor tv{};
     CHECK(ftq_blob_read(blob, blob_bytes, &tv) == FTQ_OK, name);
     std::vector<float> decoded(expected_count);
+    std::vector<uint8_t> unaligned(expected_count * sizeof(float) + 1);
+    dop.dst = ftq_buf_ptr(unaligned.data() + 1, expected_count * sizeof(float));
+    CHECK(ftq_cpu_decode_view(&tv, &dop, nullptr) == FTQ_ERROR_BAD_ALIGNMENT, "misaligned decode");
     dop.dst = ftq_buf_ptr(decoded.data(), expected_count * sizeof(float));
     CHECK(ftq_cpu_decode_view(&tv, &dop, nullptr) == FTQ_OK, name);
     CHECK(std::memcmp(decoded.data(), dec.data(), expected_count * sizeof(float)) == 0, "decode view");
