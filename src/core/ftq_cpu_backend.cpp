@@ -61,6 +61,9 @@ struct CpuMoeTableImpl {
 };
 
 static inline const CpuMoeSlot &get_slot(const CpuMoeTableImpl *tbl, uint32_t part, uint32_t slot) {
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_SLOT, 1);
+#endif
     return tbl->slots[(size_t)part * tbl->n_slots + slot];
 }
 

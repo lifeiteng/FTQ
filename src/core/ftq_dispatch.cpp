@@ -3,6 +3,20 @@
 
 #include "ftq_internal.hpp"
 #include "../internal/ftq_backend_vtable.h"
+#ifdef FTQ_TEST_COUNTERS
+#include "../internal/ftq_test_counters.hpp"
+#include <atomic>
+
+static std::atomic<uint64_t> counts[FTQ_TEST_EVENTS]{};
+
+extern "C" FTQ_API void ftq_test_add(ftq_test_event event, uint64_t amount) {
+    counts[event].fetch_add(amount, std::memory_order_relaxed);
+}
+
+extern "C" FTQ_API uint64_t ftq_test_read(ftq_test_event event) {
+    return counts[event].load(std::memory_order_relaxed);
+}
+#endif
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -139,6 +153,9 @@ FTQ_API ftq_status ftq_internal_wrap_ctx(uint32_t internal_abi,
     ctx->vtbl = vtbl;
     ctx->impl = impl;
     *out_ctx = ctx;
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_CONTEXT, 1);
+#endif
     return FTQ_OK;
 }
 
@@ -214,6 +231,9 @@ FTQ_API ftq_status ftq_weight_bind(ftq_ctx *ctx, const ftq_weight_bind_desc *des
     if (!w) return FTQ_ERROR_OUT_OF_MEMORY;
     ftq_weight_info_init(&w->info);
     void *w_impl = nullptr;
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_BIND, 1);
+#endif
     st = ctx->vtbl->weight_bind(ctx->impl, desc, &w_impl, &w->info);
     if (st != FTQ_OK || !w_impl) {
         delete w;
@@ -254,6 +274,9 @@ FTQ_API void ftq_weight_destroy(ftq_weight *w) {
 }
 
 FTQ_API ftq_status ftq_moe_table_create(ftq_ctx *ctx, const ftq_moe_table_desc *desc, ftq_moe_table **out_tbl) {
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_TABLE, 1);
+#endif
     if (!valid_ctx(ctx) || !desc || !out_tbl) return FTQ_ERROR_INVALID_ARG;
     *out_tbl = nullptr;
     if (!ctx->vtbl->moe_table_create || !ctx->vtbl->moe_table_destroy) return FTQ_ERROR_UNSUPPORTED;

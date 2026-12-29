@@ -5,6 +5,9 @@
 #define FTQ_INTERNAL_HPP
 
 #include "ftq/ftq.h"
+#ifdef FTQ_TEST_COUNTERS
+#include "../internal/ftq_test_counters.hpp"
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -554,6 +557,9 @@ static inline void populate_lut_ab(PairLutF32 &lut) {
 /* Resolve PairLutF32 (CPU/SIMD/GPU), exact INT8 LUT (single-pass dequant_i8), or packed half2 (Metal/CUDA).
  * Implemented inline using public ftq_builtin_lut_resolve() so GPU backends link cleanly against libftq shared. */
 static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_ptr, PairLutF32 &out) {
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_LUT, 1);
+#endif
     std::memset(&out, 0, sizeof(out));
     const uint32_t M = lut_entry_count(lut_kind);
     out.entries = M;
@@ -618,6 +624,9 @@ static inline void resolve_lut_half2_u32(uint8_t lut_kind, const void *lut_ptr,
 
 /* Load per-row scale as float32 (alignment-safe via memcpy; trellis FP16/FP32 only) */
 static inline float load_row_scale(const ftq_tensor *t, uint32_t row) {
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_ROW_LOAD, 1);
+#endif
     const uint8_t *base = static_cast<const uint8_t *>(t->scales);
     if (t->fmt.scale_kind == FTQ_SCALE_FP32) {
         float v;

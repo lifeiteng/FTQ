@@ -680,11 +680,17 @@ alignas(64) const float kPtE4M3ToF32[256] = {
 /* ---------- Tiered Validation & Safety Predicates ---------- */
 
 ftq_status pt_validate_scales(const ftq_format &fmt, const void *scales, uint64_t scales_bytes) {
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_VALIDATE, 1);
+#endif
     if (!scales) return FTQ_ERROR_INVALID_ARG;
     const uint32_t s_rows = pt_scale_rows(fmt);
     const uint32_t s_cols = pt_scale_cols(fmt);
     uint64_t n_elems = 0u;
     if (!safe_mul_u64((uint64_t)s_rows, (uint64_t)s_cols, &n_elems)) return FTQ_ERROR_BAD_SHAPE;
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_SCALES, n_elems);
+#endif
     const uint8_t *base = static_cast<const uint8_t *>(scales);
     const uint8_t sk = fmt.scale_kind;
 

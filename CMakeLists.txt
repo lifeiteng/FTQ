@@ -16,6 +16,10 @@ endif()
 
 option(FTQ_BUILD_SHARED "Build libftq as a shared library" ON)
 option(FTQ_BUILD_STATIC "Build libftq_static as a static library" ON)
+option(FTQ_TEST_COUNTERS "Instrument inference work in test builds" OFF)
+if(FTQ_TEST_COUNTERS)
+    add_compile_definitions(FTQ_TEST_COUNTERS)
+endif()
 option(FTQ_BUILD_TESTS  "Build unit tests" ON)
 option(FTQ_BUILD_TOOLS  "Build ftq-cli tool" ON)
 option(FTQ_ENABLE_METAL "Build Metal backend (macOS Apple Silicon)" ${FTQ_DEFAULT_METAL})
@@ -202,6 +206,13 @@ else()
     message(FATAL_ERROR "At least one of FTQ_BUILD_SHARED or FTQ_BUILD_STATIC must be ON")
 endif()
 
+if(FTQ_TEST_COUNTERS)
+    target_compile_definitions(${FTQ_LINK_TARGET} INTERFACE $<BUILD_INTERFACE:FTQ_TEST_COUNTERS>)
+    target_include_directories(${FTQ_LINK_TARGET} INTERFACE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/internal>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/tests/common>)
+endif()
+
 # Backend modular builds
 include(cmake/backends/metal.cmake)
 include(cmake/backends/cuda.cmake)
@@ -281,6 +292,12 @@ endif()
 
 if(FTQ_BUILD_TESTS)
     enable_testing()
+    if(FTQ_TEST_COUNTERS)
+        add_executable(test_ftq_work tests/cpu/test_work.cpp)
+        target_link_libraries(test_ftq_work PRIVATE ${FTQ_LINK_TARGET})
+        add_test(NAME test_ftq_work COMMAND test_ftq_work)
+        set_tests_properties(test_ftq_work PROPERTIES LABELS "cpu;work;full")
+    endif()
 
     function(ftq_add_test_suite_obj obj_target)
         add_library(${obj_target} OBJECT ${ARGN})

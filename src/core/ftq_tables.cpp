@@ -417,9 +417,15 @@ static ftq_status validate_tensor_impl(const ftq_tensor *t, const int32_t *ids, 
     }
     // Other layouts may consume neighbouring scales during inverse rotation.
     const bool selected = row_tile && gather;
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_VALIDATE, selected ? 0 : 1);
+#endif
     for (uint32_t i = 0; i < (selected ? count : pr); ++i) {
         const uint32_t r = selected ? static_cast<uint32_t>(ids[i]) : i;
         if (r >= pr) continue; // The gather applies the requested OOB policy.
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_SCALES, 1);
+#endif
         float sc = ftq_internal::load_row_scale(t, r);
         if (!std::isfinite(sc) || sc < 0.0f) return FTQ_ERROR_CORRUPT;
     }
