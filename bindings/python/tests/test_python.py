@@ -64,9 +64,9 @@ class BindingSafetyTests(unittest.TestCase):
         read = ftq._lib().ftq_test_read
         read.argtypes = [ctypes.c_int]
         read.restype = ctypes.c_uint64
-        # First six entries of ftq_test_event, checked against actual scale work.
+        # Preparation events and FTQ_TEST_ROW_LOAD from ftq_test_event.
         def snapshot():
-            return [read(i) for i in range(6)]
+            return [read(i) for i in (*range(6), 9)]
 
         t = ftq.encode(self.w, bpw=2, row_tile=True, hadamard=False, quality=ftq.FTQ_QUALITY_FAST)
         ref = t.decode()
@@ -74,7 +74,7 @@ class BindingSafetyTests(unittest.TestCase):
         for i in range(100):
             row = 16 if i % 2 else 0
             np.testing.assert_array_equal(t.get_rows([row]), ref[[row]])
-        self.assertEqual([a - b for a, b in zip(snapshot(), before)], [0, 0, 0, 0, 100, 0])
+        self.assertEqual([a - b for a, b in zip(snapshot(), before)], [0, 0, 0, 0, 100, 0, 200])
         t.lut = t.lut.copy()
         t.lut[0] ^= 1
         with self.assertRaises(ftq.FtqError):

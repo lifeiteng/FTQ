@@ -959,33 +959,37 @@ mod tests {
         out
     }
 
+    fn row_tile_blob(rot_in: bool) -> Vec<u64> {
+        // An all-zero row tile is a valid trellis ring. Use unit FP16 scales.
+        let payload = [0u32; 24];
+        let scales = [0x3c00u16; 3];
+        let signs = [0x55u8; 16];
+        let mut fmt = sys::ftq_format::default();
+        unsafe { sys::ftq_format_init(&mut fmt, 3, 19, 16) };
+        fmt.flags = sys::FTQ_FLAG_ROW_TILE | if rot_in { sys::FTQ_FLAG_ROT_IN_128 } else { 0 };
+        let view = TensorView {
+            cpu: ViewCache::Local(CpuCache::default()),
+            raw: sys::ftq_tensor {
+                fmt,
+                payload: payload.as_ptr().cast(),
+                payload_bytes: core::mem::size_of_val(&payload) as u64,
+                scales: scales.as_ptr().cast(),
+                scales_bytes: core::mem::size_of_val(&scales) as u64,
+                lut: unsafe { sys::ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version) },
+                signs_in: if rot_in { signs.as_ptr() } else { ptr::null() },
+                signs_out: ptr::null(),
+                row_meta: ptr::null(),
+            },
+            _marker: PhantomData,
+        };
+        view.to_blob().unwrap()
+    }
+
     #[test]
     fn row_tile_blob_padded_decode_uses_format_dimensions() {
         let flags = sys::FTQ_DECODE_KEEP_ROTATED | sys::FTQ_DECODE_PADDED;
         for rot_in in [false, true] {
-            // An all-zero row tile is a valid trellis ring. Use unit FP16 scales.
-            let payload = [0u32; 24];
-            let scales = [0x3c00u16; 3];
-            let signs = [0x55u8; 16];
-            let mut fmt = sys::ftq_format::default();
-            unsafe { sys::ftq_format_init(&mut fmt, 3, 19, 16) };
-            fmt.flags = sys::FTQ_FLAG_ROW_TILE | if rot_in { sys::FTQ_FLAG_ROT_IN_128 } else { 0 };
-            let view = TensorView {
-                cpu: ViewCache::Local(CpuCache::default()),
-                raw: sys::ftq_tensor {
-                    fmt,
-                    payload: payload.as_ptr().cast(),
-                    payload_bytes: core::mem::size_of_val(&payload) as u64,
-                    scales: scales.as_ptr().cast(),
-                    scales_bytes: core::mem::size_of_val(&scales) as u64,
-                    lut: unsafe { sys::ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version) },
-                    signs_in: if rot_in { signs.as_ptr() } else { ptr::null() },
-                    signs_out: ptr::null(),
-                    row_meta: ptr::null(),
-                },
-                _marker: PhantomData,
-            };
-            let blob = view.to_blob().unwrap();
+            let blob = row_tile_blob(rot_in);
             let imported = TensorView::from_blob_u64(&blob).unwrap();
             BINDS.with(|n| n.set(0));
             assert_eq!(imported.get_rows_f32(&[1], true).unwrap().len(), 19);
@@ -1137,6 +1141,21 @@ mod tests {
         let snapshot = || -> [u64; 6] {
             std::array::from_fn(|i| unsafe { ftq_test_read(i as i32) })
         };
+        let loads = || unsafe { ftq_test_read(9) }; // FTQ_TEST_ROW_LOAD
+        let blob = row_tile_blob(false);
+        let view = TensorView::from_blob_u64(&blob).unwrap();
+        let reference = TensorView::from_blob_u64(&blob).unwrap().decode_f32(0).unwrap();
+        let mut borrowed = snapshot();
+        let start = loads();
+        for i in 0..100 {
+            let row = i % 3;
+            let out = view.get_rows_f32(&[row as i32], true).unwrap();
+            assert_eq!(out, &reference[row * 19..(row + 1) * 19]);
+        }
+        borrowed[4] += 100;
+        assert_eq!(snapshot(), borrowed);
+        assert_eq!(loads() - start, 200); // Selected scale validation plus decode.
+
         let t = OwnedTensor::encode_f32(&[1.0; 256], 16, 16, &Default::default(), None).unwrap();
         let before = snapshot();
         let expected = t.decode_f32().unwrap();
@@ -1144,7 +1163,10 @@ mod tests {
         assert_eq!(warm[1] - before[1], 1);
         for i in 0..100 {
             let row = i % 16;
+            let start = loads();
             let out = t.as_view().get_rows_f32(&[row as i32], true).unwrap();
+            // A dense 16-row tile decodes through the requested row.
+            assert!((1..=row as u64 + 1).contains(&(loads() - start)));
             assert_eq!(out, &expected[row * 16..(row + 1) * 16]);
             t.gemv_f32(&[1.0; 16]).unwrap();
         }
