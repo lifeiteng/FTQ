@@ -10,6 +10,7 @@ use core::mem::MaybeUninit;
 use core::ptr;
 pub use ftq_sys as sys;
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -124,6 +125,9 @@ impl Drop for Context {
     }
 }
 
+#[cfg(test)]
+thread_local! { static BINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl Context {
     pub fn create_cpu(n_threads: u32) -> Result<Self, Error> {
         ensure_abi()?;
@@ -152,13 +156,20 @@ impl Context {
 
     /// Bind a host `TensorView` without copying (`FTQ_BIND_FROM_HOST_TENSOR`).
     pub fn bind_view<'a>(&'a self, view: &'a TensorView<'a>, generation: u64) -> Result<Weight<'a>, Error> {
+        let raw = self.bind_view_raw(view, generation)?;
+        Ok(Weight { raw, _marker: PhantomData })
+    }
+
+    fn bind_view_raw(&self, view: &TensorView<'_>, generation: u64) -> Result<*mut sys::ftq_weight, Error> {
         let mut desc = sys::ftq_weight_bind_desc::default();
+        #[cfg(test)]
+        BINDS.with(|n| n.set(n.get() + 1));
         desc.flags = sys::FTQ_BIND_FROM_HOST_TENSOR;
         desc.host_tensor = &view.raw;
         desc.generation = generation;
         let mut w = ptr::null_mut();
         check(unsafe { sys::ftq_weight_bind(self.raw, &desc, &mut w) })?;
-        Ok(Weight { raw: w, _marker: PhantomData })
+        Ok(w)
     }
 
     /// Bind an 8-byte aligned `.ftq` blob slice (`FTQ_BIND_VERIFY_CRC` optional; `copy=true` owns copy).
@@ -282,9 +293,12 @@ impl Context {
         row_ids: &[i32],
         strict_oob: bool,
     ) -> Result<Vec<f32>, Error> {
-        let wi = weight.info()?;
+        self.gather(weight.raw, weight.info()?.fmt.cols, row_ids, strict_oob)
+    }
+
+    fn gather(&self, weight: *const sys::ftq_weight, cols: u32, row_ids: &[i32], strict_oob: bool) -> Result<Vec<f32>, Error> {
         let n_rows = u32::try_from(row_ids.len()).map_err(|_| Error::InvalidArg)?;
-        let cols = wi.fmt.cols as usize;
+        let cols = cols as usize;
         let elems = (n_rows as usize).checked_mul(cols).ok_or(Error::BadShape)?;
         let mut dst = vec![0.0f32; elems];
         let op = sys::ftq_get_rows_op {
@@ -304,7 +318,7 @@ impl Context {
             dst_row_stride_bytes: (cols * 4) as u64,
             ..Default::default()
         };
-        check(unsafe { sys::ftq_get_rows(self.raw, ptr::null(), weight.raw, &op) })?;
+        check(unsafe { sys::ftq_get_rows(self.raw, ptr::null(), weight, &op) })?;
         Ok(dst)
     }
 }
@@ -390,6 +404,32 @@ pub fn inspect_span(
     Ok((info, offsets, hdrs))
 }
 
+// The private binding never escapes its cache. Drop the weight before its
+// context and the cache before the backing vectors. Moving a Vec preserves
+// its allocation; borrowed blobs remain pinned by TensorView's lifetime.
+struct CpuBinding {
+    raw: *mut sys::ftq_weight,
+    ctx: Context,
+}
+
+impl Drop for CpuBinding {
+    fn drop(&mut self) {
+        unsafe { sys::ftq_weight_destroy(self.raw) };
+    }
+}
+
+// SAFETY: only immutable CPU operations use this private serial context.
+// Each call has independent scratch and output. No mutable handle escapes.
+unsafe impl Send for CpuBinding {}
+unsafe impl Sync for CpuBinding {}
+
+type CpuCache = OnceLock<Result<CpuBinding, Error>>;
+
+enum ViewCache<'a> {
+    Borrowed(&'a CpuCache),
+    Local(CpuCache),
+}
+
 /// Owned FTQ quantized tensor backed by aligned Rust vectors.
 ///
 /// ```compile_fail
@@ -398,6 +438,7 @@ pub fn inspect_span(
 /// }
 /// ```
 pub struct OwnedTensor {
+    cpu: CpuCache,
     fmt: sys::ftq_format,
     payload: Vec<u32>, // 4-byte aligned backing storage
     payload_bytes: u64,
@@ -411,6 +452,7 @@ pub struct OwnedTensor {
 
 /// Borrowed zero-copy view of an FTQ tensor (e.g., parsed directly from a `.ftq` mmap/slice).
 pub struct TensorView<'a> {
+    cpu: ViewCache<'a>,
     raw: sys::ftq_tensor,
     _marker: PhantomData<&'a [u8]>,
 }
@@ -471,6 +513,7 @@ impl OwnedTensor {
             else { unsafe { core::slice::from_raw_parts(src, len as usize) }.to_vec() }
         };
         Ok(Self {
+            cpu: CpuCache::new(),
             fmt: raw.fmt,
             payload: words(raw.payload, raw.payload_bytes),
             payload_bytes: raw.payload_bytes,
@@ -526,6 +569,7 @@ impl OwnedTensor {
             },
         };
         TensorView {
+            cpu: ViewCache::Borrowed(&self.cpu),
             raw,
             _marker: PhantomData,
         }
@@ -645,6 +689,7 @@ impl OwnedTensor {
         fmt.fine_delta = out.fitted_fine_delta;
 
         Ok(Self {
+            cpu: CpuCache::new(),
             fmt,
             payload,
             payload_bytes: out.payload_bytes,
@@ -699,6 +744,7 @@ impl<'a> TensorView<'a> {
         let mut raw = MaybeUninit::<sys::ftq_tensor>::uninit();
         check(unsafe { sys::ftq_blob_read(blob.as_ptr(), blob.len() as u64, raw.as_mut_ptr()) })?;
         Ok(Self {
+            cpu: ViewCache::Local(CpuCache::new()),
             raw: unsafe { raw.assume_init() },
             _marker: PhantomData,
         })
@@ -710,6 +756,18 @@ impl<'a> TensorView<'a> {
 
     pub fn cols(&self) -> u32 {
         self.raw.fmt.cols
+    }
+
+    fn cpu(&self) -> Result<&CpuBinding, Error> {
+        let slot = match &self.cpu {
+            ViewCache::Borrowed(cache) => *cache,
+            ViewCache::Local(cache) => cache,
+        };
+        slot.get_or_init(|| {
+            let ctx = Context::create_cpu(0)?;
+            let raw = ctx.bind_view_raw(self, 0)?;
+            Ok(CpuBinding { raw, ctx })
+        }).as_ref().map_err(Clone::clone)
     }
 
     fn float_decode_dims(&self, decode_flags: u32) -> Result<(usize, usize), Error> {
@@ -741,8 +799,7 @@ impl<'a> TensorView<'a> {
         let (rows, cols) = self.float_decode_dims(decode_flags)?;
         let elems = rows.checked_mul(cols).ok_or(Error::BadShape)?;
         let mut dst = vec![0.0f32; elems];
-        let ctx = Context::create_cpu(0)?;
-        let w = ctx.bind_view(self, 0)?;
+        let cpu = self.cpu()?;
         let op = sys::ftq_decode_op {
             dst_dtype: sys::FTQ_DTYPE_F32,
             domain: if (decode_flags & sys::FTQ_DECODE_KEEP_ROTATED) != 0 {
@@ -755,7 +812,7 @@ impl<'a> TensorView<'a> {
             dst_row_stride_bytes: (cols * 4) as u64,
             ..Default::default()
         };
-        check(unsafe { sys::ftq_decode(ctx.raw(), ptr::null(), w.raw(), &op) })?;
+        check(unsafe { sys::ftq_decode(cpu.ctx.raw(), ptr::null(), cpu.raw, &op) })?;
         Ok(dst)
     }
 
@@ -763,8 +820,7 @@ impl<'a> TensorView<'a> {
         let (rows, cols) = self.float_decode_dims(decode_flags)?;
         let elems = rows.checked_mul(cols).ok_or(Error::BadShape)?;
         let mut dst = vec![0u16; elems];
-        let ctx = Context::create_cpu(0)?;
-        let w = ctx.bind_view(self, 0)?;
+        let cpu = self.cpu()?;
         let op = sys::ftq_decode_op {
             dst_dtype: sys::FTQ_DTYPE_F16,
             domain: if (decode_flags & sys::FTQ_DECODE_KEEP_ROTATED) != 0 {
@@ -777,7 +833,7 @@ impl<'a> TensorView<'a> {
             dst_row_stride_bytes: (cols * 2) as u64,
             ..Default::default()
         };
-        check(unsafe { sys::ftq_decode(ctx.raw(), ptr::null(), w.raw(), &op) })?;
+        check(unsafe { sys::ftq_decode(cpu.ctx.raw(), ptr::null(), cpu.raw, &op) })?;
         Ok(dst)
     }
 
@@ -791,8 +847,7 @@ impl<'a> TensorView<'a> {
         let elems = rows.checked_mul(cols).ok_or(Error::BadShape)?;
         let mut q8 = vec![0i8; elems];
         let mut scales = vec![0.0f32; rows];
-        let ctx = Context::create_cpu(0)?;
-        let w = ctx.bind_view(self, 0)?;
+        let cpu = self.cpu()?;
         let effective_flags = if sys::ftq_format_is_passthrough(&self.raw.fmt) {
             decode_flags
         } else {
@@ -807,14 +862,13 @@ impl<'a> TensorView<'a> {
             dst_row_stride_bytes: cols as u64,
             ..Default::default()
         };
-        check(unsafe { sys::ftq_decode(ctx.raw(), ptr::null(), w.raw(), &op) })?;
+        check(unsafe { sys::ftq_decode(cpu.ctx.raw(), ptr::null(), cpu.raw, &op) })?;
         Ok((q8, scales))
     }
 
     pub fn get_rows_f32(&self, row_ids: &[i32], strict_oob: bool) -> Result<Vec<f32>, Error> {
-        let ctx = Context::create_cpu(0)?;
-        let w = ctx.bind_view(self, 0)?;
-        ctx.get_rows_f32(&w, row_ids, strict_oob)
+        let cpu = self.cpu()?;
+        cpu.ctx.gather(cpu.raw, self.cols(), row_ids, strict_oob)
     }
 
     pub fn gemv_f32(&self, x: &[f32]) -> Result<Vec<f32>, Error> {
@@ -835,7 +889,8 @@ impl<'a> TensorView<'a> {
             ..Default::default()
         };
         let cmd = sys::ftq_cmd_cpu(None, ptr::null_mut(), 1, sys::ftq_buf_null());
-        check(unsafe { sys::ftq_cpu_linear_view(&self.raw, ptr::null(), &op, &cmd) })?;
+        let cpu = self.cpu()?;
+        check(unsafe { sys::ftq_linear(cpu.ctx.raw(), &cmd, cpu.raw, &op) })?;
         Ok(y)
     }
 
@@ -886,6 +941,7 @@ mod tests {
             unsafe { sys::ftq_format_init(&mut fmt, 3, 19, 16) };
             fmt.flags = sys::FTQ_FLAG_ROW_TILE | if rot_in { sys::FTQ_FLAG_ROT_IN_128 } else { 0 };
             let view = TensorView {
+                cpu: ViewCache::Local(CpuCache::new()),
                 raw: sys::ftq_tensor {
                     fmt,
                     payload: payload.as_ptr().cast(),
@@ -1007,6 +1063,23 @@ mod tests {
             assert_eq!(imported.to_blob().unwrap(), blob);
             assert_eq!(imported.decode_f32().unwrap(), t.decode_f32().unwrap());
         }
+    }
+
+    #[test]
+    fn repeated_cpu_binding() {
+        let t = OwnedTensor::encode_f32(&[1.0; 256], 16, 16, &Default::default(), None).unwrap();
+        let blob = t.to_blob().unwrap();
+        let view = TensorView::from_blob_u64(&blob).unwrap();
+        BINDS.with(|n| n.set(0));
+        for _ in 0..3 {
+            t.decode_f32().unwrap();
+            t.gemv_f32(&[1.0; 16]).unwrap();
+            t.as_view().get_rows_f32(&[0], true).unwrap();
+            view.decode_f16(0).unwrap();
+            view.get_rows_f32(&[1], true).unwrap();
+            view.gemv_f32(&[1.0; 16]).unwrap();
+        }
+        assert_eq!(BINDS.with(|n| n.get()), 2);
     }
 
     #[test]
@@ -1367,6 +1440,7 @@ mod tests {
             check(unsafe { sys::ftq_tensor_from_sections(&c.fmt, &spans, raw.as_mut_ptr()) })
                 .unwrap();
             let view = TensorView {
+                cpu: ViewCache::Local(CpuCache::new()),
                 raw: unsafe { raw.assume_init() },
                 _marker: PhantomData,
             };
