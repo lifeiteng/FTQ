@@ -105,6 +105,14 @@ static int verify_golden_fixture(ftq_ctx *ctx, const char *name,
     dop.dst = ftq_buf_ptr(unaligned.data() + 1, expected_count * sizeof(float));
     CHECK(ftq_cpu_decode_view(&tv, &dop, nullptr) == FTQ_ERROR_BAD_ALIGNMENT, "misaligned decode");
     dop.dst = ftq_buf_ptr(decoded.data(), expected_count * sizeof(float));
+    auto oversized = dop;
+    oversized.dst_row_stride_bytes = UINT64_MAX;
+    CHECK(ftq_cpu_decode_view(&tv, &oversized, nullptr) == FTQ_ERROR_BAD_SHAPE, "decode stride overflow");
+    auto i8 = dop;
+    i8.dst_dtype = FTQ_DTYPE_I8;
+    i8.domain = FTQ_DOMAIN_STORED;
+    i8.dst_scales = ftq_buf_ptr(unaligned.data() + 1, tv.fmt.rows * sizeof(float));
+    CHECK(ftq_cpu_decode_view(&tv, &i8, nullptr) == FTQ_ERROR_BAD_ALIGNMENT, "misaligned I8 scales");
     CHECK(ftq_cpu_decode_view(&tv, &dop, nullptr) == FTQ_OK, name);
     CHECK(std::memcmp(decoded.data(), dec.data(), expected_count * sizeof(float)) == 0, "decode view");
     int32_t ids[] = {static_cast<int32_t>(tv.fmt.rows - 1), 0};
