@@ -706,6 +706,9 @@ ftq_status build_static_moe_part(
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
         true, part->slot_meta_buf));
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_UPLOAD, size_t(n_slots) * sizeof(GpuMoeSlotMeta));
+#endif
     std::memcpy(part->slot_meta_buf.mapped, metas.get(), size_t(n_slots) * sizeof(GpuMoeSlotMeta));
 
     if (n_slots == 1u) {

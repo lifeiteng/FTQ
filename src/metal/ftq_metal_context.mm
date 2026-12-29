@@ -165,6 +165,9 @@ bool resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
     const uint32_t M = ftq_internal::lut_entry_count(lut_kind);
     const void *src = custom_lut ? custom_lut : ftq_builtin_lut_resolve(lut_kind, lut_id, lut_version);
     if (!src || M == 0u || M > FTQ_LUT_MAX_ENTRIES) return false;
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_LUT, 1);
+#endif
     const int8_t *p = static_cast<const int8_t *>(src);
     for (uint32_t m = 0u; m < M; ++m) {
         int qa = p[2u * m + 0u]; if (qa < 0) qa = -qa; if (qa > 127) qa = 127;
@@ -308,6 +311,9 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
     w->i8_params[1] = std::make_shared<I8RowParamsCache>();
     if (!w->scales || !w->i8_params[0] || !w->i8_params[1])
         return FTQ_ERROR_OUT_OF_MEMORY;
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_UPLOAD, size_t(pr) * sizeof(float));
+#endif
     const bool var = (tv.fmt.flags & FTQ_FLAG_VAR_RATE) != 0u;
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
     const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
@@ -332,6 +338,9 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
         if (!w->tile_row_rates || !w->tile_row_i8_grid_eligible)
             return FTQ_ERROR_OUT_OF_MEMORY;
         nr = pr / 16u;
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_UPLOAD, size_t(nr) * (sizeof(TileRowRate) + 1u));
+#endif
         uint32_t num_eligible_tile_rows = 0u;
         tile_row_rates = static_cast<TileRowRate *>(w->tile_row_rates.contents);
         auto *host_tile_row_i8_grid_eligible = static_cast<uint8_t *>(w->tile_row_i8_grid_eligible.contents);
@@ -366,6 +375,9 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
     w->lut32 = allocate(c, lut.entries * 2u * sizeof(float));
     if (!w->lut32 || !w->lutHalf2)
         return FTQ_ERROR_OUT_OF_MEMORY;
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_UPLOAD, lut.entries * 2u * sizeof(float));
+#endif
     auto *pairs = static_cast<float *>(w->lut32.contents);
     for (uint32_t i = 0u; i < lut.entries; ++i) {
         pairs[2u * i] = lut.a[i];

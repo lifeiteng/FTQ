@@ -621,6 +621,9 @@ static inline void resolve_lut_half2_u32(uint8_t lut_kind, const void *lut_ptr,
         if (out_entries) *out_entries = 0u;
         return;
     }
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_LUT, 1);
+#endif
     if (is_lut_int8(lut_kind)) {
         const int8_t *p = static_cast<const int8_t *>(src);
         for (uint32_t m = 0; m < M; m++) {

@@ -75,6 +75,9 @@ ftq_status resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_ve
     const uint32_t M = ftq_internal::lut_entry_count(lut_kind);
     const void *src = custom_lut ? custom_lut : ftq_builtin_lut_resolve(lut_kind, lut_id, lut_version);
     if (!src || M == 0u || M > FTQ_LUT_MAX_ENTRIES) return FTQ_ERROR_UNSUPPORTED;
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_LUT, 1);
+#endif
     const int8_t *p = static_cast<const int8_t *>(src);
     for (uint32_t m = 0u; m < M; ++m) {
         int qa = p[2u * m + 0u]; if (qa < 0) qa = -qa; if (qa > 127) qa = 127;

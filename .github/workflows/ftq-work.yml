@@ -76,4 +76,4 @@ jobs:
           cmake -S . -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_TESTS=ON \
             -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_STATIC=OFF "-DFTQ_ENABLE_$backend=ON"
           cmake --build build/work --target "$target" -j 16
-          FTQ_METAL_SECTION=work "build/work/$target"
+          "build/work/$target"
