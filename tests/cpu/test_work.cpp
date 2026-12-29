@@ -20,7 +20,9 @@ static ftq::OwnedTensor fixture(uint32_t rows) {
 }
 
 static void gather(ftq_ctx *ctx, uint32_t rows) {
-    const auto t = fixture(rows);
+    auto t = fixture(rows);
+    // Give the low IDs a different trellis pattern from the high IDs.
+    std::fill_n(t.payload.begin(), 16 * 16, 0x5a);
     auto view = t.view();
     int32_t ids[16];
     for (int i = 0; i < 16; ++i) ids[i] = int32_t(rows - 1) - i;
@@ -44,17 +46,27 @@ static void gather(ftq_ctx *ctx, uint32_t rows) {
     op.row_ids = ftq_buf_ptr(ids, sizeof(ids));
     op.dst = ftq_buf_ptr(dst.data(), dst.size() * sizeof(float));
     REQUIRE(ftq_get_rows(ctx, nullptr, w, &op) == FTQ_OK);
-    const auto expected = dst;
+    const auto high = dst;
+    const auto select = [&](bool low) {
+        for (int i = 0; i < 16; ++i) ids[i] = low ? i : int32_t(rows - 1) - i;
+    };
+    select(true);
+    const auto low = t.get_rows_f32(ids, 16);
+    REQUIRE(high != low);
     const ftq_test_snapshot warm;
     for (int i = 0; i < repeats; ++i) {
+        select(i % 2);
         REQUIRE(ftq_get_rows(ctx, nullptr, w, &op) == FTQ_OK);
-        REQUIRE(dst == expected);
+        REQUIRE(dst == (i % 2 ? low : high));
     }
     REQUIRE(warm.steady("GET_ROWS"));
     REQUIRE(warm.delta(FTQ_TEST_ROW_LOAD) == 16 * repeats);
     const auto loads = warm.delta(FTQ_TEST_ROW_LOAD);
     const ftq_test_snapshot borrowed;
-    for (int i = 0; i < repeats; ++i) REQUIRE(t.get_rows_f32(ids, 16) == expected);
+    for (int i = 0; i < repeats; ++i) {
+        select(i % 2);
+        REQUIRE(t.get_rows_f32(ids, 16) == (i % 2 ? low : high));
+    }
     REQUIRE(borrowed.delta(FTQ_TEST_VALIDATE) == 0);
     REQUIRE(borrowed.delta(FTQ_TEST_LUT) == 0);
     REQUIRE(borrowed.delta(FTQ_TEST_SCALES) == 16 * repeats);
