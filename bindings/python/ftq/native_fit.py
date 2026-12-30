@@ -226,6 +226,89 @@ def _search(x, base, cuts, rounds, factors, tune_lut, batch, use_triton, trace=N
     return _pack(best, base, fb)
 
 
+def _shape_seed(x, lut, fb):
+    # Normalize before taking moments so the statistics are independent of
+    # the weight units. Keep zero rows exactly zero on the wire.
+    peak = x.abs().amax(1)
+    unit = x / torch.where(peak > 0, peak, 1.0)[:, None]
+    rms = unit.square().mean(1).sqrt()
+    z = unit / torch.where(rms > 0, rms, 1.0)[:, None]
+    row_rms = peak * rms
+    kurt = z.pow(4).mean(1)
+    # The third moment of the energy of 16 normal samples is 1.125 * 1.25
+    # when normalized by the mean energy. Bursts raise this scale estimate.
+    energy = z.reshape(len(x), -1, 16).square().mean(2)
+    burst = (energy.pow(3).mean(1) / (1.125 * 1.25)).pow(1 / 6)
+    joint = z.reshape(-1, 2).square().prod(1).mean()
+    if joint > 1.1:
+        # Large magnitudes co-occur within a pair. Stretch radii while
+        # preserving pair angles, including the small companion values.
+        power = 1.40 if fb == 2 else 1.28
+        table = lut * lut.norm(dim=1, keepdim=True).pow(power - 1)
+        levels = (6.75, 10.0)
+        delta = 0.545 if fb == 2 else 1.02
+        scales = row_rms * (0.25 + 0.75 * burst).clamp(0.96, 1.8) * 0.953
+    else:
+        table = lut.pow(1.17 if fb == 2 else 1.06)
+        levels = (5.7, 9.5, 15.5, 25.0)
+        delta = 0.555 if fb == 2 else 1.04
+        blend = ((kurt - 3.2) / 1.5).clamp(0, 1)
+        ratio = (0.9 * burst + 0.1).clamp(1, 1.7)
+        nominal = 0.931 if fb == 2 else 0.929
+        gain = 1 + blend * (ratio - 1)
+        # For an isolated peak, prefer the smallest change that puts it
+        # inside the fine grid of one of the reserved coarse entries.
+        high = z.abs().amax(1)
+        isolated = (high > 6) & (high.pow(4) / x.shape[1] > 0.65 * (kurt - 3))
+        centers = x.new_tensor(levels)
+        target = high[:, None] / nominal
+        radius = delta * ((1 << fb) - 1) * 0.5
+        ratios = target / (centers + (target - centers).clamp(-radius, radius))
+        closest = (ratios - 1).abs().argmin(1, keepdim=True)
+        gain = torch.where(isolated, ratios.gather(1, closest).flatten(), gain)
+        scales = row_rms * nominal * gain
+
+    table = table / table.square().mean().sqrt()
+    # Spread the tail entries across the existing table. Either member of
+    # the pair can carry the peak. The wire still contains 1024 half2s.
+    for axis in (0, 1):
+        for i, level in enumerate(levels):
+            index = 170 + 490 * axis + 34 * i
+            table[index, axis] = level
+            table[index, 1 - axis] = 0.62
+    return table.half().float(), scales.clamp(0, 65504).half().float(), float(np.float32(delta))
+
+
+def _polish(x, base, rounds, batch, use_triton, fit_step):
+    fb = base.fmt.rate_q3 // 8 - 2
+    builtin = np.stack(te._get_builtin_lut(base.fmt.lut_kind)[:2], axis=1)
+    lut, scales, delta = _shape_seed(x, torch.as_tensor(builtin, device=x.device), fb)
+    table = _table(lut)
+    states = _initial_states(base, x.device)
+    best = None
+    for iteration in range(rounds):
+        # Spend most of the path search on the new table. Later iterations
+        # compete against the incumbent tile by tile, with identical costs.
+        cuts = 16 if iteration == 0 else 2
+        if best is not None:
+            scales, lut, delta, states = best.scales, best.lut, best.delta, best.states
+        states = _paths(x, scales, lut, table, delta, fb, cuts, batch, use_triton, states)
+        trial = _quantize(x, scales, states, table, delta, fb, lut, True)
+        if best is None or trial.error < best.error:
+            best = trial
+        for _ in range(3):
+            fitted = refine_lut(
+                x, best.scales, best.states, best.codes, best.delta, best.lut, fine_bits=fb
+            ).float()
+            updated = _table(fitted)
+            step = _step(x, best, updated, fb) if fit_step else best.delta
+            trial = _quantize(x, best.scales, best.states, updated, step, fb, fitted, True)
+            if not trial.error < best.error:
+                break
+            best, table = trial, updated
+    return _pack(best, base, fb)
+
+
 @torch.no_grad()
 def encode_native_fit(
     weights,
@@ -235,6 +318,7 @@ def encode_native_fit(
     rounds=2,
     delta_factors=(0.995, 1.005),
     tune_lut=False,
+    polish_rounds=0,
     device=None,
     tile_batch_size=256,
     use_triton=None,
@@ -245,7 +329,9 @@ def encode_native_fit(
     Increase cuts for more cyclic starts and rounds for path/scale alternation.
     Fit a least-squares step and scan factors relative to the default.
     An empty tuple disables step fitting. Optional per-matrix FP16
-    table fitting costs 4096 bytes if selected. The normal decoder is unchanged.
+    table fitting costs 4096 bytes if selected. With tune_lut=True, set
+    polish_rounds to 1..32 for a second, tail-aware search with alternating
+    codebook, scale and path updates. The normal decoder is unchanged.
     """
     if not isinstance(weights, torch.Tensor) or not weights.is_floating_point():
         raise TypeError("expected a floating point torch.Tensor")
@@ -261,6 +347,10 @@ def encode_native_fit(
         raise ValueError("tile_batch_size must be positive")
     if not isinstance(tune_lut, bool):
         raise TypeError("tune_lut must be a bool")
+    if type(polish_rounds) is not int or not 0 <= polish_rounds <= 32:
+        raise ValueError("polish_rounds must be an integer from 0 to 32")
+    if polish_rounds and not tune_lut:
+        raise ValueError("polish_rounds requires tune_lut=True")
     factors = tuple(delta_factors)
     if any(isinstance(f, bool) or not 0 < f <= 2 or not math.isfinite(f) for f in factors):
         raise ValueError("delta_factors must be in (0, 2]")
@@ -289,4 +379,7 @@ def encode_native_fit(
     def error(tensor):
         return np.square(np.subtract(source, tensor.decode(), dtype=np.float64)).sum()
 
-    return trial if error(trial) < error(base) else base
+    candidates = [base, trial]
+    if polish_rounds:
+        candidates.append(_polish(x, base, polish_rounds, tile_batch_size, use_triton, bool(factors)))
+    return min(candidates, key=error)

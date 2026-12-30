@@ -93,6 +93,51 @@ class NativeFitTest(unittest.TestCase):
                 sse = self.assert_native_wire(candidate.to_bytes(), w, bits, custom_allowed=True)
                 self.assertLessEqual(sse, base_sse * (1 + 1e-6))
 
+    def test_polish_scores_the_stored_lut_and_preserves_the_incumbent(self):
+        w = self.weights()[:16].clone()
+        w[1, 8:12] *= 12
+        for bits in (3, 4):
+            opts = dict(device="cpu", tune_lut=True, cuts=1, rounds=1)
+            previous = ftq.encode_native_fit(w, bits, **opts)
+            polished = ftq.encode_native_fit(w, bits, polish_rounds=2, **opts)
+            old = self.assert_native_wire(previous.to_bytes(), w, bits, custom_allowed=True)
+            new = self.assert_native_wire(polished.to_bytes(), w, bits, custom_allowed=True)
+            self.assertLessEqual(new, old)
+            np.testing.assert_array_equal(polished.decode()[0], 0)
+
+    def test_seed_handles_correlated_pairs_and_isolated_peaks(self):
+        from ftq.native_fit import _shape_seed
+
+        torch = self.torch
+        lut = torch.linspace(0.01, 3.5, 2048).reshape(1024, 2)
+        separate = torch.zeros((16, 256))
+        separate[1:, 0::2] = 1
+        separate[1, 0] = 32
+        paired = separate.clone()
+        paired[:, 1::2] = paired[:, 0::2]
+        for fb in (1, 2):
+            seeds = []
+            for x in (separate, paired):
+                t, scales, step = _shape_seed(x, lut, fb)
+                self.assertEqual(t.shape, (1024, 2))
+                self.assertTrue(torch.equal(t, t.half().float()))
+                self.assertTrue(torch.equal(scales, scales.half().float()))
+                self.assertTrue(torch.isfinite(t).all() and (t >= 0).all())
+                self.assertTrue(torch.isfinite(scales).all() and (scales[1:] > 0).all())
+                self.assertEqual(scales[0], 0)
+                t2, scales2, step2 = _shape_seed(x * 2, lut, fb)
+                self.assertTrue(torch.equal(t, t2))
+                self.assertTrue(torch.equal(scales * 2, scales2))
+                self.assertEqual(step, step2)
+                seeds.append(t)
+            self.assertFalse(torch.equal(*seeds))
+
+    def test_polish_options(self):
+        for options in (dict(polish_rounds=1), dict(polish_rounds=True, tune_lut=True),
+                        dict(polish_rounds=-1, tune_lut=True), dict(polish_rounds=33, tune_lut=True)):
+            with self.assertRaisesRegex(ValueError, "polish_rounds"):
+                ftq.encode_native_fit(self.weights(), 3, device="cpu", **options)
+
     def test_zero_matrix_preserves_zero_and_native_format(self):
         w = self.torch.zeros((16, 16))
         candidate = ftq.encode_native_fit(w, 3, cuts=2, rounds=2, device="cpu")

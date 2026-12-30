@@ -77,6 +77,21 @@ backend selection or table sharing across projections. The encoder runs on
 the input device unless `device` is specified. Final verification uses the
 native CPU decoder. Extra search and verification increase offline cost.
 
+For a more expensive offline search, use
+`ftq.encode_native_fit(w, 4, tune_lut=True, polish_rounds=5)`. This retains
+the original candidates and tries a second FP16 pair table. It estimates
+row scales from the distribution of energy in groups of 16, then adjusts
+the table for isolated peaks or for large values that occur in pairs.
+The first pass tries 16 cyclic starts. Subsequent passes try two each.
+Each pass also refits the table and rounded scales up to three times.
+The second search uses its own initial fine step. An empty
+`delta_factors` disables subsequent step updates in both searches.
+
+`polish_rounds` accepts 0 (off, the default) through 32 and requires
+`tune_lut=True` when enabled. Selection compares native CPU decodes.
+The output still uses a single table, one scale per row and fixed-rate
+16 × 16 tiles. No extra table, rotation or inference operation is needed.
+
 ## Licensing
 
 Dual-licensed under **GNU AGPL-3.0-only** (with the additional attribution requirement in `NOTICE`) or a **Commercial License**. See `LICENSE` and `NOTICE` included in this distribution.
