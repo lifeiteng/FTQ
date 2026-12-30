@@ -1,0 +1,32 @@
+trace 4 64 base gemm_f16_mma<32, 2, true, 4, float>
+trace 4 64 p0 gemm_f16_mma<32, 2, true, 4, float>
+trace 4 64 p1 gemm_f16_mma<32, 2, true, 4, float>
+trace 4 64 both gemm_f16_mma<32, 2, true, 4, float>
+trace 4 65 base gemm_f16_mma_bn128_bm64<32, 2, false, float>
+trace 4 65 p0 gemm_f16_mma_bn128_bm64<32, 2, false, float>
+trace 4 65 p1 gemm_f16_mma<32, 2, true, 4, float>
+trace 4 65 both gemm_f16_mma<32, 2, true, 4, float>
+trace 4 128 base gemm_f16_mma_bn128_bm64<32, 2, false, float>
+trace 4 128 p0 gemm_f16_mma_bn128_bm64<32, 2, false, float>
+trace 4 128 p1 gemm_f16_mma<32, 2, true, 4, float>
+trace 4 128 both gemm_f16_mma<32, 2, true, 4, float>
+trace 4 129 base gemm_f16_mma_bn128_bm64<32, 2, false, float>
+trace 4 129 p0 gemm_f16_mma_bn128_bm64<32, 2, false, float>
+trace 4 129 p1 gemm_f16_mma_bn128_bm64<32, 2, false, float>
+trace 4 129 both gemm_f16_mma_bn128_bm64<32, 2, false, float>
+trace 3 64 base gemm_f16_mma<32, 1, true, 4, float>
+trace 3 64 p0 gemm_f16_mma<32, 1, true, 4, float>
+trace 3 64 p1 gemm_f16_mma<32, 1, true, 4, float>
+trace 3 64 both gemm_f16_mma<32, 1, true, 4, float>
+trace 3 65 base gemm_f16_mma_bn128_bm64<32, 1, false, float>
+trace 3 65 p0 gemm_f16_mma_bn128_bm64<32, 1, false, float>
+trace 3 65 p1 gemm_f16_mma<32, 1, true, 4, float>
+trace 3 65 both gemm_f16_mma<32, 1, true, 4, float>
+trace 3 128 base gemm_f16_mma_bn128_bm64<32, 1, false, float>
+trace 3 128 p0 gemm_f16_mma_bn128_bm64<32, 1, false, float>
+trace 3 128 p1 gemm_f16_mma<32, 1, true, 4, float>
+trace 3 128 both gemm_f16_mma<32, 1, true, 4, float>
+trace 3 129 base gemm_f16_mma_bn128_bm64<32, 1, false, float>
+trace 3 129 p0 gemm_f16_mma_bn128_bm64<32, 1, false, float>
+trace 3 129 p1 gemm_f16_mma_bn128_bm64<32, 1, false, float>
+trace 3 129 both gemm_f16_mma_bn128_bm64<32, 1, false, float>
