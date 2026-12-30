@@ -18,3 +18,8 @@ class ReplayControl(unittest.TestCase):
         self.assertEqual(normal, list(ARMS))
         self.assertEqual(capture_order(True), normal[::-1])
         self.assertEqual(capture_order(False), normal)
+
+    def test_p1_visits_every_capture_position(self):
+        from infer import capture_order
+        positions = {capture_order(False, offset).index("p1") for offset in range(5)}
+        self.assertEqual(positions, set(range(5)))

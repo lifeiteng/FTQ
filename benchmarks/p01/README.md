@@ -101,3 +101,38 @@ python "$B/report.py" inference times
 For offline reporting extract [inference.tar.gz](results/inference.tar.gz) into an empty directory, copy [q.csv](results/q.csv) into the same directory and pass its path to `report.py inference`.
 
 P1 alone reduces hot median latency by 18.12–34.59% and rotating median latency by 34.07–44.59% over the tested in-range M values (65, 96, 97, 127, 128). All 40 baseline duplicate checks differ by at most 0.21%. The largest change outside this range is at M=1 on hot weights. P1 alone there takes 5.88% longer at 3 bits and 4.97% longer at 4 bits, while P0+P1 changes by 0.00% and +0.47%. M=1 does not take the new route. Treat this as an observed difference in the five-arm replay, without assigning causality to a kernel change.
+
+## M=1 follow-up
+
+With both libraries loaded, the P1-only difference persists across capture
+positions, load order and 20 vs 200 calls per graph. Over the controls
+passing the 2% duplicate check, P1 alone takes 5.88–6.21% longer at 3 bits
+and 4.75–5.62% longer at 4 bits. One 4-bit cyclic permutation has 2.74%
+duplicate spread. The combined arm stays within 0.6% across these trials.
+
+We then loaded just one backend per process and preserved the five graph
+slots. Slots base, repeat and p1 use the original weights, p0 and both use
+the new weights. Four process pairs alternate the order in which the two
+builds run. Output and input blob hashes must match across builds for each
+seed and recipe. On original weights, the median of the four base-slot
+medians is 7.82 versus 7.78 µs at 3 bits and 9.05 versus 9.17 µs at 4 bits.
+The second 4-bit baseline pair has a 2.48% duplicate spread. The isolated
+runs do not reproduce a 5% regression. The source of the difference in
+the co-loaded benchmark remains unresolved. No single-row performance
+claim is made.
+
+[Capture checks](results/decode.txt) · [Isolated processes](results/single.txt) · [Raw records](results/decode.tar.gz)
+
+```bash
+cd "$WORK"
+bash "$B/decode.sh" decode
+bash "$B/single.sh" single
+python "$B/check_decode.py" decode
+python "$B/check_single.py" single
+```
+
+Validation used the full macOS CPU/Metal suite (6/6) on M5 Ultra and the
+full Release Linux CPU/CUDA suite (11/11) targeting 89-real on the 4090.
+The CUDA Triton versus PyTorch byte-parity checks include the two new
+search budgets. The baseline code is bcd9a13, P0 is 0bc0f7d and P1 is
+853adca. The public C ABI and on-disk format are unchanged.
