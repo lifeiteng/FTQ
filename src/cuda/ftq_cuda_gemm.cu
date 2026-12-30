@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
+#include "ftq_cuda_f16_dispatch.h"
 #include "ftq_cuda_internal.cuh"
 
 using namespace ftq_cuda_internal;
@@ -1207,7 +1208,8 @@ ftq_status launch_gemm_f16(Weights v, unsigned pr, uint32_t batch,
                            size_t x_scale_stride_elems = 1u,
                            bool ieee_f64_epilogue = false,
                            bool f16_acc_safe = false,
-                           bool force_m1_tile = false) {
+                           bool force_m1_tile = false,
+                           bool prefer_generic = false) {
     constexpr int y_kind = std::is_same<Y, double>::value ? 2 : (std::is_same<Y, uint16_t>::value ? 1 : 0);
     if (!allow_mma) {
         return launch_gemm_f16_bm2_strided(v, pr, batch, x, ld_x, nx, y, ld_y, ny, y_kind, stream, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
@@ -1224,7 +1226,7 @@ ftq_status launch_gemm_f16(Weights v, unsigned pr, uint32_t batch,
     if (batch <= 8u)  return launch_gemm_f16_mma<1>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
     if (batch <= 16u) return launch_gemm_f16_mma<2>(v, pr, batch, x, ld_x, nx, y, ld_y, ny, stream, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
     if constexpr (std::is_same<Y, float>::value) {
-        if (!ieee_f64_epilogue && !v.rates && nx == v.pc && (v.pc % 32u) == 0u &&
+        if (!prefer_generic && !ieee_f64_epilogue && !v.rates && nx == v.pc && (v.pc % 32u) == 0u &&
             ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) && ((ld_x & 1) == 0)) {
             const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) && ((ld_x & 7) == 0);
             if (aligned16 && batch >= 64u && (v.pc % 64u) == 0u &&
@@ -1672,8 +1674,13 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
         return launch_gemm_f16(w->view(), w->pr, batch, input, in_ld, nx,
                                d_y, ld_y, w->fmt.rows, allow_mma, stream, scales);
     }
+    const bool prefer_generic = allow_mma && !overlap &&
+        ld_x == ptrdiff_t(w->fmt.cols) && ld_y == ptrdiff_t(w->fmt.rows) &&
+        prefer_generic_dual_fwht_f16(ctx->prop.major, ctx->prop.minor, ctx->sm_count,
+                                     ctx->prop.l2CacheSize, w->fmt, batch);
     FTQ_RETURN_IF_ERROR(launch_gemm_f16(w->view(), w->pr, batch, input, in_ld, nx,
-                                        out, ptrdiff_t(w->pr), w->pr, allow_mma, stream, scales));
+                                        out, ptrdiff_t(w->pr), w->pr, allow_mma, stream, scales,
+                                        1u, false, false, false, prefer_generic));
     if (w->signs_out_ptr) {
         const size_t out_bpr = size_t(w->pr / 128u);
         return launch_fwht_f32_to_f16_post_batch(

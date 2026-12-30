@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "test_cuda_common.cuh"
+#include "test_cuda_f16_dispatch.h"
 
 using namespace ftq_cuda_test;
 
