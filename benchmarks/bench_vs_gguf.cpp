@@ -273,11 +273,18 @@ FtqEncoded prepare_ftq_matrix(const ShapeKey &s, uint16_t rate_q3, uint32_t flag
     std::vector<float> decoded(size_t(s.rows) * s.cols);
     ftq::Workspace ws;
     size_t ws_b = 0, ws_a = 64;
-    ftq_workspace_size(FTQ_OP_DECODE, &tv.fmt, nullptr, threads, &ws_b, &ws_a);
+    if (ftq_workspace_size(FTQ_OP_DECODE, &tv.fmt, nullptr, threads, &ws_b, &ws_a) != FTQ_OK) {
+        std::fprintf(stderr, "FTQ decode workspace query failed\n");
+        std::exit(1);
+    }
     ws.reserve(ws_b, ws_a);
-    ftq_exec ex{ws.data(), ws.size(), ftq_pool_parallel_for, pool.raw(), threads};
-    if (ftq_decode_f32(&tv, 0, 0, decoded.data(), ptrdiff_t(s.cols) * sizeof(float), FTQ_DECODE_DEFAULT, &ex) != FTQ_OK) {
-        std::fprintf(stderr, "ftq_decode_f32 failed\n");
+    const auto cmd = ftq_cmd_cpu(ftq_pool_parallel_for, pool.raw(), threads, ftq_buf_ptr(ws.data(), ws.size()));
+    ftq_decode_op op;
+    ftq_decode_op_init(&op);
+    op.dst = ftq_buf_ptr(decoded.data(), decoded.size() * sizeof(float));
+    op.dst_row_stride_bytes = size_t(s.cols) * sizeof(float);
+    if (ftq_cpu_decode_view(&tv, &op, &cmd) != FTQ_OK) {
+        std::fprintf(stderr, "ftq_cpu_decode_view failed\n");
         std::exit(1);
     }
 
