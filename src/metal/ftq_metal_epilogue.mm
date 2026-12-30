@@ -2098,7 +2098,8 @@ kernel void ep_gemm_tensor(device const uint *pay_a [[buffer(0)]], device const 
     uint half_base = lane & 16u;
     uint prev_lane = half_base | ((r - 1u) & 15u);
     TileRowRate row{};
-    uint nc = 0u, fb = 0u, stride_words = 0u;
+    // Keep static rates constant across the tail-row guard so the compiler can specialize the unpack loop.
+    uint nc = ep_nc(0u), fb = ep_fb(0u), stride_words = 0u;
     RingRowPlan rp{};
     if (valid_tr) {
         row = rr[tr];
@@ -2261,7 +2262,8 @@ kernel void ep_moe_grouped_tensor(device const uint *blob_a [[buffer(0)]], devic
     uint half_base = lane & 16u;
     uint prev_lane = half_base | ((r - 1u) & 15u);
     TileRowRate row{};
-    uint nc = 0u, fb = 0u, stride_words = 0u;
+    // Keep static rates constant across the tail-row guard so the compiler can specialize the unpack loop.
+    uint nc = ep_nc(0u), fb = ep_fb(0u), stride_words = 0u;
     RingRowPlan rp{};
     if (valid_tr) {
         row = rr[sl.row_rates_off_elems + tr];

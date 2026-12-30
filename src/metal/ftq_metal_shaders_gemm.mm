@@ -2469,7 +2469,8 @@ kernel void gemm_f16_tensor(device const uint *payload [[buffer(0)]],
     uint prev_lane = half_base | ((r - 1u) & 15u);
 
     TileRowRate row{};
-    uint nc = 0u, fb = 0u, stride_words = 0u;
+    // Keep static rates constant across the tail-row guard so the compiler can specialize the unpack loop.
+    uint nc = variable_rate ? 0u : static_nc, fb = variable_rate ? 0u : static_fine_bits, stride_words = 0u;
     RingRowPlan rp{};
     if (valid_tr) {
         row = tile_row_rates[tr];
@@ -2661,7 +2662,8 @@ inline void moe_grouped_f16_tensor_impl(device const uint *payload_words,
     uint prev_lane = half_base | ((r - 1u) & 15u);
 
     TileRowRate row{};
-    uint nc = 0u, fb = 0u, stride_words = 0u;
+    // Keep static rates constant across the tail-row guard so the compiler can specialize the unpack loop.
+    uint nc = uniform ? u_nc : 0u, fb = uniform ? u_fb : 0u, stride_words = 0u;
     RingRowPlan rp{};
     if (valid_tr) {
         row = row_rates_pool[sl.row_rates_off_elems + tr];
