@@ -41,12 +41,14 @@ __device__ __forceinline__ float4 rotate_input(const uint16_t *x, const uint8_t 
 // Other shapes keep two tiles per CTA.
 // The K stride follows the original GEMV warp order, so the second kernel
 // can reduce the FP32 planes in that same order without global atomics.
-template<int FB, unsigned PlanesK, unsigned Iterations, unsigned Tiles, bool PlainGate = false>
+template<int FB, unsigned PlanesK, unsigned Iterations, unsigned Tiles, bool Plain = false>
 __global__ void __launch_bounds__(128 * Tiles) gemv_partials(
     Weights w, const uint16_t *x, const uint8_t *signs, float *out, unsigned rows) {
     static_assert(Tiles == 2 || (Tiles == 5 && FB == 2));
     constexpr unsigned warps = 4;
     constexpr bool wide = Tiles == 5;
+    constexpr bool plain_down = Plain && PlanesK == 16;
+    constexpr bool packed = wide && !plain_down;
     const unsigned tid = threadIdx.x, lane = tid % 32, r = lane % 16;
     const unsigned tr = blockIdx.x * Tiles + tid / 128;
     // All warps participate in staging. Inactive warps may only prefetch
@@ -67,21 +69,21 @@ __global__ void __launch_bounds__(128 * Tiles) gemv_partials(
     unsigned current, codes;
     load(0, current, codes);
     __shared__ uint4 lut[256];
-    using FinePair = std::conditional_t<wide, __half2, float2>;
+    using FinePair = std::conditional_t<packed, __half2, float2>;
     __shared__ FinePair fine[16];
     __shared__ float4 input[Iterations][32];
     if (!wide || tid < 256) lut[tid] = reinterpret_cast<const uint4 *>(w.lut_h2)[tid];
     if constexpr (FB == 2) {
         if (tid < 16) {
             const float a = 4.f + float(tid % 4), b = 4.f + float(tid / 4);
-            if constexpr (wide) fine[tid] = __floats2half2_rn(a, b);
+            if constexpr (packed) fine[tid] = __floats2half2_rn(a, b);
             else fine[tid] = make_float2(a, b);
         }
     }
     #pragma unroll
     for (unsigned i = tid / 32; i < Iterations; i += Tiles * warps) {
         const unsigned offset = blockIdx.y * 128 + i * PlanesK * 32;
-        if (!PlainGate && signs) {
+        if (!Plain && signs) {
             input[i][lane] = rotate_input<wide>(x + offset, signs + offset / 8, lane);
         } else {
             const uint2 v = reinterpret_cast<const uint2 *>(x + offset)[lane];
@@ -95,13 +97,14 @@ __global__ void __launch_bounds__(128 * Tiles) gemv_partials(
     float coarse = 0, low = 0, high = 0;
     w.lut_shift = 21;
     w.lut_mask = 1023;
-    // Two iterations hide LUT latency on the ten-iteration plain Gate dot.
-    constexpr int loop_unroll = PlainGate ? 2 : 1;
+    // Overlap LUT reads on the longer Down dot and avoid repeatedly
+    // expanding its fine pairs from half. Gate keeps the smaller table.
+    constexpr int loop_unroll = plain_down ? 4 : (Plain ? 2 : 1);
     #pragma unroll loop_unroll
     for (unsigned i = 0; i < Iterations; i++) {
         const unsigned curr = current, word = codes;
         if (i + 1 < Iterations) load(i + 1, current, codes);
-        const unsigned prev = wide ? __shfl_sync(full, curr, (lane - 1) & 15, 16)
+        const unsigned prev = packed ? __shfl_sync(full, curr, (lane - 1) & 15, 16)
                                    : __shfl_sync(full, curr, (lane & 16) | ((r - 1) & 15));
         unsigned states[8];
         #pragma unroll
@@ -130,7 +133,7 @@ __global__ void __launch_bounds__(128 * Tiles) gemv_partials(
                 // The biased integers 4..7 are exact in half. Expand before
                 // the FP32 multiply-adds to preserve the original dot order.
                 float2 f;
-                if constexpr (wide) f = __half22float2(pair);
+                if constexpr (packed) f = __half22float2(pair);
                 else f = pair;
                 a = fmaf(f.x, pairs[j].x, a);
                 b = fmaf(f.y, pairs[j].y, b);
@@ -181,7 +184,7 @@ ftq_status run_gemv(const ftq_cuda_tensor *w, const uint16_t *x, uint16_t *y,
         constexpr unsigned tiles = bits == 2 && (K == 9728 || (K == 2560 && PlanesK == 8)) ? 5 : 2;
         constexpr unsigned height = 16 * tiles;
         const dim3 grid((w->pr + height - 1) / height, PlanesK / 4);
-        if constexpr (bits == 2 && K == 2560 && PlanesK == 8) {
+        if constexpr (tiles == 5) {
             if (!w->signs_in_ptr) {
                 gemv_partials<bits, PlanesK, K / (32 * PlanesK), tiles, true><<<grid, 128 * tiles, 0, stream>>>(
                     w->view(), x, nullptr, partials, w->pr);
