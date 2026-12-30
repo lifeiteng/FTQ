@@ -1767,8 +1767,8 @@ static ftq_status validate_linear_op(
             out->eff_y_stride_bytes == ptrdiff_t(w->fmt.rows * sizeof(uint16_t))) {
             const auto splits = dual_fwht_splits(ctx->prop.major, ctx->prop.minor, ctx->sm_count,
                                                   ctx->prop.l2CacheSize, w->fmt, op->batch);
-            if (splits > 1u) {
-                const size_t split_ws = splitk_partial_bytes(op->batch, splits) +
+            if (splits > 0u) {
+                const size_t split_ws = splitk_partial_bytes(op->batch, splits, w->fmt.rows) +
                     align256_up(size_t(op->batch) * w->pc * sizeof(uint16_t)) +
                     align256_up(size_t(op->batch) * 2u * sizeof(float));
                 est_ws = std::max(est_ws, split_ws);

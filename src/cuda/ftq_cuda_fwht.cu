@@ -740,11 +740,11 @@ ftq_status launch_fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, un
     return status(cudaGetLastError());
 }
 
-ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch,
+ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch, unsigned cols,
                             const uint8_t *signs, const float *inv_scales, cudaStream_t stream) {
-    constexpr unsigned blocks = splitk_k / 128;
+    const unsigned blocks = cols / 128;
     fwht_f16_pad_copy_pre_batch<true><<<batch * blocks / 4, threads, 0, stream>>>(
-        x, splitk_k, splitk_k, dst, batch, blocks, signs, inv_scales);
+        x, cols, cols, dst, batch, blocks, signs, inv_scales);
     return status(cudaGetLastError());
 }
 

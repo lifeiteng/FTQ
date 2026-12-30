@@ -392,16 +392,22 @@ int ftq_test_cuda_gemm_matrix(void) {
         // Hit the Ada Split-K dispatch at the production shape, including a partial panel.
         cudaDeviceProp prop{};
         CCHECK(cudaGetDeviceProperties(&prop, 0) == cudaSuccess, "gemm_f16 device properties");
-        for (unsigned q3 : {24u, 32u}) {
-            auto st = make_synth_tensor(4096u, 2560u, q3,
+        struct SplitCase { unsigned rows, cols, q3, batch; };
+        for (auto shape : {SplitCase{4096, 2560, 24, 65}, SplitCase{4096, 2560, 32, 128},
+                           SplitCase{1024, 2560, 24, 257}, SplitCase{2560, 4096, 32, 33},
+                           SplitCase{9728, 2560, 24, 17}, SplitCase{2560, 9728, 32, 16},
+                           // Four-warp 96/128-row tiles and a single slice with a partial panel.
+                           SplitCase{2560, 9728, 24, 96}, SplitCase{2560, 4096, 32, 128},
+                           SplitCase{4096, 2560, 24, 385}}) {
+            const auto [rows, cols, q3, batch] = shape;
+            auto st = make_synth_tensor(rows, cols, q3,
                 q3 == 24 ? FTQ_LUT_FP16_1024 : FTQ_LUT_INT8_1024, 0.0f, -1, 1900u + q3);
             auto &tv = st.view;
             tv.fmt.flags = FTQ_FLAG_ROT_BOTH_128;
-            const uint32_t batch = q3 == 24 ? 65u : 128u;
             const unsigned splits = ftq_cuda_internal::dual_fwht_splits(
                 prop.major, prop.minor, prop.multiProcessorCount, prop.l2CacheSize, tv.fmt, batch);
-            if (splits == 1) continue;
-            std::vector<uint8_t> in(2560 / 8, 0x5a), out(4096 / 8, 0xc3);
+            if (!splits) continue;
+            std::vector<uint8_t> in(cols / 8, 0x5a), out(rows / 8, 0xc3);
             tv.signs_in = in.data();
             tv.signs_out = out.data();
             if (verify_gemm_f16(tv, batch, 0, 0, false) != 0) return 1;
@@ -419,9 +425,68 @@ int ftq_test_cuda_gemm_matrix(void) {
             ftq_op_requirements req{};
             ftq_op_requirements_init(&req);
             CCHECK(ftq_op_check(ctx, &arg, &req) == FTQ_OK && req.supported, "split_k query");
-            const size_t needed = ftq_cuda_internal::splitk_partial_bytes(batch, splits) +
-                size_t(batch) * 2560 * sizeof(uint16_t) + ((batch * 8u + 255u) & ~255u);
+            const size_t needed = ftq_cuda_internal::splitk_partial_bytes(batch, splits, rows) +
+                size_t(batch) * cols * sizeof(uint16_t) + ((batch * 8u + 255u) & ~255u);
             CCHECK(req.scratch_bytes >= needed, "split_k scratch covers partials, input and scales");
+            // The old scratch size must still work, including when capacity is unknown.
+            const size_t old_bytes = size_t(batch) * (4 * rows + 2 * cols) + ((batch * 8u + 255u) & ~255u);
+            if (needed > old_bytes) {
+                uint16_t *dx = nullptr, *dy = nullptr;
+                uint8_t *scratch = nullptr;
+                const size_t x_bytes = size_t(batch) * cols * sizeof(uint16_t);
+                const size_t y_bytes = size_t(batch) * rows * sizeof(uint16_t);
+                CCHECK(cudaMalloc(&dx, x_bytes) == cudaSuccess, "split_k input");
+                CCHECK(cudaMalloc(&dy, y_bytes) == cudaSuccess, "split_k output");
+                CCHECK(cudaMalloc(&scratch, needed + 256) == cudaSuccess, "split_k scratch");
+                CCHECK(cudaMemsetAsync(dx, 0x34, x_bytes, stream) == cudaSuccess, "split_k fill input");
+                std::vector<uint16_t> fallback(y_bytes / 2), actual(y_bytes / 2);
+                std::vector<uint8_t> guard(256), probe(256);
+                // The old boundary lies in a written partial or packed input, never
+                // the scale padding. Even the one-slice case pads M=385 to 392.
+                const size_t written = ftq_cuda_internal::splitk_partial_bytes(batch, splits, rows) + x_bytes;
+                CCHECK(old_bytes % 256 == 0 && old_bytes + probe.size() <= written, "split_k probe range");
+                for (uint64_t capacity : {uint64_t(old_bytes), uint64_t(FTQ_BUF_UNSIZED), uint64_t(needed)}) {
+                    const size_t limit = capacity == needed ? needed : old_bytes;
+                    CCHECK(cudaMemsetAsync(dy, 0xff, y_bytes, stream) == cudaSuccess, "split_k poison output");
+                    if (capacity == needed) {
+                        CCHECK(cudaMemsetAsync(scratch + old_bytes, 0xa5, probe.size(), stream) == cudaSuccess,
+                               "split_k mark old boundary");
+                    }
+                    CCHECK(cudaMemsetAsync(scratch + limit, 0xa5, guard.size(), stream) == cudaSuccess, "split_k guard");
+                    CCHECK(cuda_linear_device(ctx, stream, ct, batch, dx, FTQ_DTYPE_F16, 0, dy, FTQ_DTYPE_F16, 0,
+                                              FTQ_PREC_ALLOW_FP16, nullptr, FTQ_CMD_DEFAULT,
+                                              ftq_buf_ptr(scratch, capacity)) == FTQ_OK, "split_k sized launch");
+                    CCHECK(cudaMemcpyAsync(guard.data(), scratch + limit, guard.size(), cudaMemcpyDeviceToHost,
+                                            stream) == cudaSuccess, "split_k guard read");
+                    if (capacity == needed) {
+                        CCHECK(cudaMemcpyAsync(probe.data(), scratch + old_bytes, probe.size(), cudaMemcpyDeviceToHost,
+                                                stream) == cudaSuccess, "split_k probe read");
+                    }
+                    CCHECK(cudaMemcpyAsync(actual.data(), dy, y_bytes, cudaMemcpyDeviceToHost,
+                                            stream) == cudaSuccess, "split_k output read");
+                    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "split_k sized sync");
+                    for (auto byte : guard) CCHECK(byte == 0xa5, "split_k scratch overrun");
+                    if (capacity == old_bytes) fallback = actual;
+                    if (capacity == FTQ_BUF_UNSIZED) CCHECK(actual == fallback, "split_k unsized fallback");
+                    if (capacity == needed) {
+                        CCHECK(probe != guard, "split_k full workspace unused");
+                        for (unsigned m = 0; m < batch; ++m) {
+                            double err2 = 0.0, norm2 = 0.0;
+                            for (unsigned r = 0; r < rows; ++r) {
+                                const size_t i = size_t(m) * rows + r;
+                                const double ref = f16_to_f32(fallback[i]);
+                                const double d = f16_to_f32(actual[i]) - ref;
+                                err2 += d * d;
+                                norm2 += ref * ref;
+                            }
+                            CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 3e-3, "split_k fallback per-row L2 parity");
+                        }
+                    }
+                }
+                cudaFree(scratch);
+                cudaFree(dy);
+                cudaFree(dx);
+            }
             ftq_weight_destroy(ct);
         }
 
