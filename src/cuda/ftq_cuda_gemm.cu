@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
+#include "ftq_cuda_gemv_splitk.cuh"
 #include "ftq_cuda_splitk.cuh"
 
 using namespace ftq_cuda_internal;
@@ -1424,6 +1425,25 @@ ftq_status cuda_gemv_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
 
     CudaScratchArena local_arena(ctx, nullptr, stream);
     CudaScratchArena *eff_arena = arena ? arena : &local_arena;
+
+    // A short or unsized legacy workspace must keep using the original path.
+    if (allow_h2 && w->signs_in_ptr && w->signs_out_ptr && !overlap && !eff_arena->caller_unsized &&
+        (reinterpret_cast<uintptr_t>(x) & 7u) == 0u) {
+        size_t bytes = gemv_splitk_bytes(ctx, w->fmt);
+        // At these row counts eager GEMV may use a persistent slot and
+        // a different reduction tree. Preserve it outside graph capture.
+        if (bytes && ctx->splitk_pool && (w->pr == 1024 || w->pr == 2560)) {
+            cudaStreamCaptureStatus capture{};
+            FTQ_RETURN_IF_ERROR(status(cudaStreamIsCapturing(stream, &capture)));
+            if (capture != cudaStreamCaptureStatusActive) bytes = 0;
+        }
+        if (bytes) {
+            void *scratch = nullptr;
+            const auto st = eff_arena->alloc(bytes, &scratch);
+            if (st == FTQ_OK) return launch_gemv_splitk(w, x, y, static_cast<float *>(scratch), stream);
+            if (st != FTQ_ERROR_SCRATCH_TOO_SMALL) return st;
+        }
+    }
 
     // Keep the rotated input in FP32. Finite half inputs can exceed 65504 after the FWHT.
     if (w->signs_in_ptr && !w->signs_out_ptr && !overlap) {

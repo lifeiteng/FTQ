@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_internal.cuh"
-#include "ftq_cuda_f16_dispatch.h"
+#include "ftq_cuda_gemv_splitk.cuh"
 #include "ftq_cuda_moe_prefill_fast.cuh"
 
 using namespace ftq_cuda_internal;
@@ -1761,6 +1761,9 @@ static ftq_status validate_linear_op(
             ftq_internal::ranges_overlap(cuda_buf_ptr<const void>(op->x), out->span_x_bytes,
                                          cuda_buf_ptr<const void>(op->y), out->span_y_bytes)) {
             est_ws += align256_up(size_t(op->batch) * size_t(w->pr) * sizeof(float));
+        }
+        if (direct_f16 && want_fp16 && exec_mode == FTQ_EXEC_AUTO && op->batch == 1u) {
+            est_ws = std::max(est_ws, gemv_splitk_bytes(ctx, w->fmt));
         }
         if (direct_f16 && want_fp16 && exec_mode != FTQ_EXEC_DECODE &&
             out->eff_x_stride_bytes == ptrdiff_t(w->fmt.cols * sizeof(uint16_t)) &&

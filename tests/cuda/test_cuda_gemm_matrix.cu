@@ -6,11 +6,117 @@
 
 using namespace ftq_cuda_test;
 
+// Compare the new per-warp planes with the original GEMV under capture.
+// Capture disables the eager-only split pool, fixing the summation order.
+static int verify_ada_gemv(ftq_ctx *ctx, cudaStream_t stream) {
+    cudaDeviceProp prop{};
+    CCHECK(cudaGetDeviceProperties(&prop, 0) == cudaSuccess, "gemv properties");
+    struct Shape { unsigned rows, cols; };
+    for (auto shape : {Shape{1024, 2560}, Shape{4096, 2560}, Shape{9728, 2560},
+                       Shape{2560, 4096}, Shape{2560, 9728}}) {
+        const auto [n, k] = shape;
+        for (unsigned rate : {24u, 32u}) {
+            ftq_format fmt{};
+            ftq_format_init(&fmt, n, k, rate);
+            fmt.flags = FTQ_FLAG_ROT_BOTH_128;
+            fmt.lut_kind = rate == 24 ? FTQ_LUT_INT8_1024 : FTQ_LUT_FP16_1024;
+            if (!ftq_cuda_internal::is_ada_dual_fwht(prop.major, prop.minor, prop.multiProcessorCount,
+                                                       prop.l2CacheSize, fmt)) continue;
+            auto st = make_synth_tensor(n, k, rate, fmt.lut_kind, 0.f, -1, 341u + rate);
+            std::vector<uint8_t> in(k / 8), out(n / 8);
+            for (unsigned i = 0; i < in.size(); i++) in[i] = uint8_t(i * 51 + 27);
+            for (unsigned i = 0; i < out.size(); i++) out[i] = uint8_t(i * 103 + 9);
+            st.view.fmt.flags = fmt.flags;
+            st.view.signs_in = in.data();
+            st.view.signs_out = out.data();
+            ftq_weight *weight = nullptr;
+            CCHECK(bind_host_tensor(ctx, &st.view, &weight) == FTQ_OK, "gemv bind");
+            ftq_linear_op op{};
+            ftq_linear_op_init(&op);
+            op.batch = 1;
+            op.x_dtype = op.y_dtype = FTQ_DTYPE_F16;
+            op.prec_flags = FTQ_PREC_ALLOW_FP16;
+            ftq_op_check_arg arg{};
+            ftq_op_check_arg_init(&arg, FTQ_OP_LINEAR);
+            arg.weight = weight;
+            arg.op_desc = &op;
+            ftq_op_requirements req{};
+            ftq_op_requirements_init(&req);
+            CCHECK(ftq_op_check(ctx, &arg, &req) == FTQ_OK && req.supported, "gemv query");
+            const uint64_t old = (k + n) * sizeof(float), bytes = n * (n == 9728 ? 8 : 16) * sizeof(float);
+            CCHECK(req.scratch_bytes >= bytes && bytes > old + 256, "gemv query covers all planes");
+            uint16_t *dx = nullptr, *dy = nullptr;
+            uint8_t *scratch = nullptr;
+            CCHECK(cudaMalloc(&dx, 2 * (k + 1)) == cudaSuccess, "gemv dx");
+            CCHECK(cudaMalloc(&dy, 2 * n) == cudaSuccess, "gemv dy");
+            CCHECK(cudaMalloc(&scratch, bytes + 256) == cudaSuccess, "gemv scratch");
+            std::vector<uint16_t> input(k), actual(n), reference(n);
+            for (unsigned i = 0; i < k; i++) input[i] = f32_to_f16(float(int(i * 31 % 499) - 249) / 1024);
+            for (unsigned pass = 0; pass < 4; pass++) {
+                const bool fast = pass == 1;
+                const auto capacity = pass == 0 ? old : pass == 2 ? FTQ_BUF_UNSIZED : bytes;
+                auto *x = dx + (pass == 3);
+                CCHECK(cudaMemcpyAsync(x, input.data(), 2 * k, cudaMemcpyHostToDevice, stream) == cudaSuccess, "gemv x");
+                CCHECK(cudaMemsetAsync(scratch, 0xa5, bytes + 256, stream) == cudaSuccess, "gemv guard");
+                CCHECK(cudaMemsetAsync(dy, 0xff, 2 * n, stream) == cudaSuccess, "gemv poison");
+                cudaGraph_t graph{};
+                cudaGraphExec_t exec{};
+                CCHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "gemv capture");
+                CCHECK(cuda_linear_device(ctx, stream, weight, 1, x, FTQ_DTYPE_F16, 0, dy, FTQ_DTYPE_F16, 0,
+                                          FTQ_PREC_ALLOW_FP16, nullptr, FTQ_CMD_DEFAULT,
+                                          ftq_buf_ptr(scratch, capacity)) == FTQ_OK, "gemv encode");
+                CCHECK(cudaStreamEndCapture(stream, &graph) == cudaSuccess, "gemv graph");
+                CCHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess, "gemv instantiate");
+                CCHECK(cudaGraphLaunch(exec, stream) == cudaSuccess, "gemv replay");
+                std::vector<uint8_t> guard(256), probe(256);
+                CCHECK(cudaMemcpyAsync(actual.data(), dy, 2 * n, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "gemv y");
+                CCHECK(cudaMemcpyAsync(guard.data(), scratch + bytes, 256, cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                       "gemv guard read");
+                CCHECK(cudaMemcpyAsync(probe.data(), scratch + old, 256, cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                       "gemv probe read");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "gemv synchronize");
+                for (auto v : guard) CCHECK(v == 0xa5, "gemv workspace overrun");
+                CCHECK((probe != guard) == fast, "gemv workspace path");
+                for (auto v : actual) CCHECK(std::isfinite(f16_to_f32(v)), "gemv finite");
+                if (!pass) reference = actual;
+                else CCHECK(reference == actual, "gemv bitwise graph parity");
+                cudaGraphExecDestroy(exec);
+                cudaGraphDestroy(graph);
+            }
+            // Eager execution can acquire a persistent Split-K slot and use
+            // a different reduction tree. Compare within that mode as well.
+            for (uint64_t capacity : {old, bytes}) {
+                CCHECK(cudaMemcpyAsync(dx + 1, input.data(), 2 * k, cudaMemcpyHostToDevice, stream) == cudaSuccess,
+                       "gemv unaligned x");
+                CCHECK(cuda_linear_device(ctx, stream, weight, 1, dx + 1, FTQ_DTYPE_F16, 0, dy, FTQ_DTYPE_F16, 0,
+                                          FTQ_PREC_ALLOW_FP16, nullptr, FTQ_CMD_DEFAULT,
+                                          ftq_buf_ptr(scratch, capacity)) == FTQ_OK, "gemv eager fallback");
+                CCHECK(cudaMemcpyAsync(reference.data(), dy, 2 * n, cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                       "gemv eager reference");
+                CCHECK(cudaMemcpyAsync(dx, input.data(), 2 * k, cudaMemcpyHostToDevice, stream) == cudaSuccess, "eager x");
+                CCHECK(cuda_linear_device(ctx, stream, weight, 1, dx, FTQ_DTYPE_F16, 0, dy, FTQ_DTYPE_F16, 0,
+                                          FTQ_PREC_ALLOW_FP16, nullptr, FTQ_CMD_DEFAULT,
+                                          ftq_buf_ptr(scratch, capacity)) == FTQ_OK, "gemv eager");
+                CCHECK(cudaMemcpyAsync(actual.data(), dy, 2 * n, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "eager y");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "gemv eager sync");
+                CCHECK(reference == actual, "gemv bitwise eager parity");
+            }
+            cudaFree(dx);
+            cudaFree(dy);
+            cudaFree(scratch);
+            ftq_weight_destroy(weight);
+        }
+    }
+    return 0;
+}
+
 int ftq_test_cuda_gemm_matrix(void) {
     ftq_ctx *ctx = nullptr;
     CCHECK(ftq_ctx_create_cuda(0, &ctx) == FTQ_OK && ctx != nullptr, "reg cuda_create");
     cudaStream_t stream = nullptr;
     CCHECK(cudaStreamCreate(&stream) == cudaSuccess, "reg stream");
+
+    if (verify_ada_gemv(ctx, stream) != 0) return 1;
 
     auto run_dq_i8_dev = [&](const ftq_weight *w, int8_t *d_q8, ptrdiff_t stride_b,
                              float *d_sc, uint32_t dflags, cudaStream_t s) {
