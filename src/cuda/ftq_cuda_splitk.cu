@@ -23,8 +23,9 @@ __global__ void splitk_mma(Weights w, unsigned batch, const uint16_t *x, float4 
     const unsigned m0 = blockIdx.y * BM;
     const auto *row = reinterpret_cast<const uint32_t *>(w.payload + tr * w.tile_row_pitch_bytes);
     float c[chunks][4] = {};
-    // Limit live B fragments for the large accumulator tiles on SM89.
-    constexpr int loop_unroll = Step == 2 ? (FB == 1 || BM == 128 ? 1 : 2) :
+    // A second pair pays off only on mid-sized 4-bit tiles on SM89.
+    constexpr bool unroll_pairs = FB == 2 && (BM == 32 || BM == 48 || (BM == 64 && Warps == 4));
+    constexpr int loop_unroll = Step == 2 ? (unroll_pairs ? 2 : 1) :
                                 BM >= 96 ? 4 : (BM == 64 && StaticCount % 5 == 0 ? 5 : 8);
     #pragma unroll loop_unroll
     for (unsigned i = 0; i < count; i += Step) {

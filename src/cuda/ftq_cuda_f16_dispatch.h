@@ -72,7 +72,7 @@ constexpr auto visit_fwht_tile(unsigned rows, unsigned cols, unsigned m, Visitor
         return visit(FwhtTile<4096, 4, 128, 4>{});
     }
     if (rows == 2560 && cols == 9728) {
-        if (m <= 16) return visit(FwhtTile<9728, 16, 16, 4>{});
+        if (m <= 16) return visit(FwhtTile<9728, 19, 16, 8>{});
         if (m <= 32) return visit(FwhtTile<9728, 19, 32, 8>{});
         if (m <= 48) return visit(FwhtTile<9728, 19, 48, 8>{});
         if (m <= 64) return visit(FwhtTile<9728, 19, 64, 8>{});
