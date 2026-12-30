@@ -60,20 +60,27 @@ constexpr auto visit_fwht_tile(unsigned rows, unsigned cols, unsigned m, Visitor
         return visit(FwhtTile<2560, 2, 128, 4>{});
     }
     if (rows == 2560 && cols == 4096) {
+        if (m <= 16) return visit(FwhtTile<4096, 16, 16, 4>{});
         if (m <= 32) return visit(FwhtTile<4096, 16, 32, 4>{});
+        if (m <= 48) return visit(FwhtTile<4096, 16, 48, 4>{});
         if (m <= 64) return visit(FwhtTile<4096, 8, 32, 4>{});
-        if (m <= 96 || (m > 128 && m <= 192)) return visit(FwhtTile<4096, 8, 96, 4>{});
+        if (m <= 96) return visit(FwhtTile<4096, 8, 48, 4>{});
+        if (m <= 128) return visit(FwhtTile<4096, 8, 64, 4>{});
+        if (m <= 192) return visit(FwhtTile<4096, 4, 48, 4>{});
         if (m <= 256) return visit(FwhtTile<4096, 8, 128, 4>{});
+        if (m <= 384) return visit(FwhtTile<4096, 4, 48, 8>{});
         return visit(FwhtTile<4096, 4, 128, 4>{});
     }
     if (rows == 2560 && cols == 9728) {
-        if (m <= 16) return visit(FwhtTile<9728, 19, 16, 8>{});
+        if (m <= 16) return visit(FwhtTile<9728, 16, 16, 4>{});
         if (m <= 32) return visit(FwhtTile<9728, 19, 32, 8>{});
         if (m <= 48) return visit(FwhtTile<9728, 19, 48, 8>{});
         if (m <= 64) return visit(FwhtTile<9728, 19, 64, 8>{});
-        if (m <= 96 || (m > 128 && m <= 192)) return visit(FwhtTile<9728, 8, 96, 4>{});
+        if (m <= 96) return visit(FwhtTile<9728, 8, 48, 4>{});
         if (m <= 128) return visit(FwhtTile<9728, 16, 128, 4>{});
-        if (m <= 384) return visit(FwhtTile<9728, 8, 128, 4>{});
+        if (m <= 192) return visit(FwhtTile<9728, 8, 48, 8>{});
+        if (m <= 256) return visit(FwhtTile<9728, 8, 128, 4>{});
+        if (m <= 384) return visit(FwhtTile<9728, 4, 48, 8>{});
         return visit(FwhtTile<9728, 4, 128, 4>{});
     }
     return visit(nullptr);

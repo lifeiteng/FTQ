@@ -8,7 +8,7 @@ namespace {
 
 // A warp owns 16 output columns and BM token rows in one independent K slice.
 // Store MMA fragments intact so every warp writes consecutive float4s.
-template<int FB, int StaticCount, int BM, int Warps>
+template<int FB, int StaticCount, int BM, int Warps, int Step>
 __global__ void splitk_mma(Weights w, unsigned batch, const uint16_t *x, float4 *partials, unsigned slice_tiles) {
     const unsigned count = StaticCount ? StaticCount : slice_tiles;
     const unsigned N = gridDim.x * (16 * Warps);
@@ -24,28 +24,43 @@ __global__ void splitk_mma(Weights w, unsigned batch, const uint16_t *x, float4 
     const auto *row = reinterpret_cast<const uint32_t *>(w.payload + tr * w.tile_row_pitch_bytes);
     float c[chunks][4] = {};
     // Limit live B fragments for the large accumulator tiles on SM89.
-    #pragma unroll (BM >= 96 ? 4 : (BM == 64 && StaticCount % 5 == 0 ? 5 : 8))
-    for (unsigned i = 0; i < count; ++i) {
-        const unsigned tc = blockIdx.z * count + i;
-        const auto *p = row + tc * tile_words;
-        const uint32_t coarse = load_coarse_word_warp_t<32>(p, 0, lane);
-        const auto fine = load_fine_warp_t<FB>(p + 16, FB, lane);
-        uint32_t a[4];
+    constexpr int loop_unroll = Step == 2 ? (FB == 1 || BM == 128 ? 1 : 2) :
+                                BM >= 96 ? 4 : (BM == 64 && StaticCount % 5 == 0 ? 5 : 8);
+    #pragma unroll loop_unroll
+    for (unsigned i = 0; i < count; i += Step) {
+        const unsigned base = blockIdx.z * count + i;
+        uint32_t a[Step][4];
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const unsigned r = g + (j & 1) * 8, col = t + (j / 2) * 4;
-            const unsigned state = extract_state_warp_t<32>(coarse, 0, 0, 8 * r + col);
-            const auto fr = load_fine_row_warp_t<FB, true>(fine, FB, r);
-            a[j] = decode_mma_a_pair_h2_lut<FB>(lut, fs, state, fr, FB, col, 21, 1023,
-                                                __float2half2_rn(0), __float2half2_rn(0));
+        for (unsigned k = 0; k < Step; ++k) {
+            const unsigned tc = base + k;
+            const auto *p = row + tc * tile_words;
+            const uint32_t coarse = load_coarse_word_warp_t<32>(p, 0, lane);
+            const auto fine = load_fine_warp_t<FB>(p + 16, FB, lane);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned r = g + (j & 1) * 8, col = t + (j / 2) * 4;
+                const unsigned state = extract_state_warp_t<32>(coarse, 0, 0, 8 * r + col);
+                const auto fr = load_fine_row_warp_t<FB, true>(fine, FB, r);
+                a[k][j] = decode_mma_a_pair_h2_lut<FB>(lut, fs, state, fr, FB, col, 21, 1023,
+                                                       __float2half2_rn(0), __float2half2_rn(0));
+            }
         }
         #pragma unroll
         for (unsigned ch = 0; ch < chunks; ++ch) {
             // Replicate the last input for unused lanes. Stores and reduction mask the tail.
             const unsigned m = min(m0 + ch * 8 + g, batch - 1u);
-            const auto b = reinterpret_cast<const uint2 *>(x)[(tc * batch + m) * 4 + t];
-            mma_m16n8k16_f16_f32(c[ch][0], c[ch][1], c[ch][2], c[ch][3],
-                                 a[0], a[1], a[2], a[3], b.x, b.y);
+            const unsigned slot = (base / Step * batch + m) * 4 + t;
+            if constexpr (Step == 2) {
+                const auto b = reinterpret_cast<const uint4 *>(x)[slot];
+                mma_m16n8k16_f16_f32(c[ch][0], c[ch][1], c[ch][2], c[ch][3],
+                                     a[0][0], a[0][1], a[0][2], a[0][3], b.x, b.y);
+                mma_m16n8k16_f16_f32(c[ch][0], c[ch][1], c[ch][2], c[ch][3],
+                                     a[1][0], a[1][1], a[1][2], a[1][3], b.z, b.w);
+            } else {
+                const auto b = reinterpret_cast<const uint2 *>(x)[slot];
+                mma_m16n8k16_f16_f32(c[ch][0], c[ch][1], c[ch][2], c[ch][3],
+                                     a[0][0], a[0][1], a[0][2], a[0][3], b.x, b.y);
+            }
         }
     }
     const unsigned groups = (batch + 7) / 8;
@@ -123,12 +138,14 @@ ftq_status launch_dual_fwht_splitk(Weights w, unsigned batch, unsigned rows,
             constexpr int S = layout.splits, BM = layout.tile, W = layout.warps;
             // Reuse the large-tile kernel across K lengths. A runtime trip count
             // also keeps the compiler from expanding the entire inner loop.
-            constexpr int C = BM >= 96 ? 0 : layout.count;
+            constexpr int step = splitk_pairs_k(16 * S * layout.count) ? 2 : 1;
+            static_assert(layout.count % step == 0);
+            constexpr int C = step == 2 || BM >= 96 ? 0 : layout.count;
             const dim3 grid(rows / (16 * W), (batch + BM - 1) / BM, S);
             if (w.fixed.fine_bits == 1)
-                splitk_mma<1, C, BM, W><<<grid, W * 32, 0, stream>>>(w, batch, x, p, layout.count);
+                splitk_mma<1, C, BM, W, step><<<grid, W * 32, 0, stream>>>(w, batch, x, p, layout.count);
             else
-                splitk_mma<2, C, BM, W><<<grid, W * 32, 0, stream>>>(w, batch, x, p, layout.count);
+                splitk_mma<2, C, BM, W, step><<<grid, W * 32, 0, stream>>>(w, batch, x, p, layout.count);
             FTQ_RETURN_IF_ERROR(status(cudaGetLastError()));
             splitk_reduce<S><<<dim3(rows / 128, (batch + 7) / 8), 256, 0, stream>>>(
                 p, batch, w.scales, scales, signs, y);

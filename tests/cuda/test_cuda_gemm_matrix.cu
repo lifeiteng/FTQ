@@ -396,8 +396,9 @@ int ftq_test_cuda_gemm_matrix(void) {
         for (auto shape : {SplitCase{4096, 2560, 24, 65}, SplitCase{4096, 2560, 32, 128},
                            SplitCase{1024, 2560, 24, 257}, SplitCase{2560, 4096, 32, 33},
                            SplitCase{9728, 2560, 24, 17}, SplitCase{2560, 9728, 32, 16},
-                           // Four-warp 96/128-row tiles and a single slice with a partial panel.
+                           // Paired K tiles, partial M tiles and a single slice with a partial panel.
                            SplitCase{2560, 9728, 24, 96}, SplitCase{2560, 4096, 32, 128},
+                           SplitCase{2560, 9728, 32, 49}, SplitCase{2560, 4096, 24, 193},
                            SplitCase{4096, 2560, 24, 385}}) {
             const auto [rows, cols, q3, batch] = shape;
             auto st = make_synth_tensor(rows, cols, q3,
@@ -411,6 +412,15 @@ int ftq_test_cuda_gemm_matrix(void) {
             tv.signs_in = in.data();
             tv.signs_out = out.data();
             if (verify_gemm_f16(tv, batch, 0, 0, false) != 0) return 1;
+            // Keep the final output representable when a row of large inputs
+            // needs power-of-two scaling before the input FWHT.
+            const bool large_input = batch == 49 || batch == 193;
+            if (large_input) {
+                const uint16_t tiny = f32_to_f16(1.0f / 4096);
+                for (size_t i = 0; i < st.scales.size(); i += sizeof(tiny)) {
+                    std::memcpy(st.scales.data() + i, &tiny, sizeof(tiny));
+                }
+            }
             ftq_weight *ct = nullptr;
             CCHECK(bind_host_tensor(ctx, &tv, &ct) == FTQ_OK, "split_k bind");
             ftq_linear_op op{};
@@ -431,14 +441,30 @@ int ftq_test_cuda_gemm_matrix(void) {
             // The old scratch size must still work, including when capacity is unknown.
             const size_t old_bytes = size_t(batch) * (4 * rows + 2 * cols) + ((batch * 8u + 255u) & ~255u);
             if (needed > old_bytes) {
-                uint16_t *dx = nullptr, *dy = nullptr;
+                uint16_t *x_storage = nullptr, *dy = nullptr;
                 uint8_t *scratch = nullptr;
                 const size_t x_bytes = size_t(batch) * cols * sizeof(uint16_t);
                 const size_t y_bytes = size_t(batch) * rows * sizeof(uint16_t);
-                CCHECK(cudaMalloc(&dx, x_bytes) == cudaSuccess, "split_k input");
+                // Exercise the scalar loads for a valid half-aligned subview as
+                // well as the aligned vector loads in verify_gemm_f16 above.
+                const unsigned offset = cols != 2560 && !large_input ? 1u : 0u;
+                CCHECK(cudaMalloc(&x_storage, x_bytes + offset * sizeof(uint16_t)) == cudaSuccess, "split_k input");
+                uint16_t *dx = x_storage + offset;
                 CCHECK(cudaMalloc(&dy, y_bytes) == cudaSuccess, "split_k output");
                 CCHECK(cudaMalloc(&scratch, needed + 256) == cudaSuccess, "split_k scratch");
-                CCHECK(cudaMemsetAsync(dx, 0x34, x_bytes, stream) == cudaSuccess, "split_k fill input");
+                std::vector<uint16_t> input(x_bytes / sizeof(uint16_t));
+                for (size_t i = 0; i < input.size(); ++i) {
+                    input[i] = f32_to_f16(float(int((i * 37u) % 251u) - 125) / 512.0f);
+                }
+                if (large_input) {
+                    for (unsigned m = 0; m < batch; ++m) {
+                        auto row = input.begin() + size_t(m) * cols;
+                        if (m % 3 == 0) std::fill_n(row, cols, f32_to_f16(32768.f));
+                        if (m % 3 == 1) row[cols - 1] = f32_to_f16(-65504.f);
+                    }
+                }
+                CCHECK(cudaMemcpyAsync(dx, input.data(), x_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess,
+                       "split_k fill input");
                 std::vector<uint16_t> fallback(y_bytes / 2), actual(y_bytes / 2);
                 std::vector<uint8_t> guard(256), probe(256);
                 // The old boundary lies in a written partial or packed input, never
@@ -485,7 +511,7 @@ int ftq_test_cuda_gemm_matrix(void) {
                 }
                 cudaFree(scratch);
                 cudaFree(dy);
-                cudaFree(dx);
+                cudaFree(x_storage);
             }
             ftq_weight_destroy(ct);
         }

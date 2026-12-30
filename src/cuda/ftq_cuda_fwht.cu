@@ -275,6 +275,48 @@ __global__ void fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, unsi
     }
 }
 
+// Four adjacent input elements per lane. After the first two butterflies,
+// exchange half2 pairs across eight columns for the MMA B registers.
+__global__ void pack_two_k_tiles(const uint16_t *x, uint16_t *dst, unsigned batch,
+                                 const uint8_t *signs, const float *inv_scales) {
+    const unsigned m = blockIdx.y, sb = blockIdx.x * 4 + threadIdx.x / 32;
+    const unsigned lane = threadIdx.x % 32;
+    const auto *src = x + (m * gridDim.x * 4 + sb) * 128 + lane * 4;
+    const float inv = inv_scales[m];
+    const unsigned mask = signs[sb * 16 + lane / 2] >> (4 * (lane & 1));
+    float a[4];
+    if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0) {
+        const auto v = *reinterpret_cast<const uint2 *>(src);
+        const auto lo = __half22float2(as_half2(v.x)), hi = __half22float2(as_half2(v.y));
+        a[0] = lo.x; a[1] = lo.y; a[2] = hi.x; a[3] = hi.y;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) a[i] = read_value(src[i]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) a[i] *= (mask >> i) & 1u ? -inv : inv;
+    butterfly(a[0], a[1]);
+    butterfly(a[2], a[3]);
+    butterfly(a[0], a[2]);
+    butterfly(a[1], a[3]);
+    #pragma unroll
+    for (int d = 1; d <= 16; d *= 2) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float v = __shfl_xor_sync(full, a[i], d);
+            a[i] = lane & d ? v - a[i] : a[i] + v;
+        }
+    }
+    constexpr float scale = 0.08838834764831844f;
+    const auto lo = pack_pair(a[0] * scale, a[1] * scale);
+    const auto hi = pack_pair(a[2] * scale, a[3] * scale);
+    const auto other = __shfl_xor_sync(full, lane & 2 ? lo : hi, 2);
+    const unsigned pair = sb * 4 + lane / 8;
+    const unsigned t = (lane & 1) * 2 + ((lane >> 1) & 1);
+    reinterpret_cast<uint2 *>(dst)[(pair * batch + m) * 8 + t * 2 + ((lane >> 2) & 1)] =
+        lane & 2 ? make_uint2(other, hi) : make_uint2(lo, other);
+}
+
 // Batched rotated GEMM forward/backward helpers supporting arbitrary ld_x / ld_y strides without extra padding/slice launches.
 template<bool PackMMA = false>
 __global__ void fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
@@ -743,8 +785,12 @@ ftq_status launch_fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, un
 ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch, unsigned cols,
                             const uint8_t *signs, const float *inv_scales, cudaStream_t stream) {
     const unsigned blocks = cols / 128;
-    fwht_f16_pad_copy_pre_batch<true><<<batch * blocks / 4, threads, 0, stream>>>(
-        x, cols, cols, dst, batch, blocks, signs, inv_scales);
+    if (splitk_pairs_k(cols)) {
+        pack_two_k_tiles<<<dim3(blocks / 4, batch), 128, 0, stream>>>(x, dst, batch, signs, inv_scales);
+    } else {
+        fwht_f16_pad_copy_pre_batch<true><<<batch * blocks / 4, threads, 0, stream>>>(
+            x, cols, cols, dst, batch, blocks, signs, inv_scales);
+    }
     return status(cudaGetLastError());
 }
 

@@ -8,6 +8,11 @@
 
 namespace ftq_cuda_internal {
 
+// Down and O consume two adjacent K tiles in each vector load.
+constexpr bool splitk_pairs_k(unsigned cols) {
+    return cols == 4096 || cols == 9728;
+}
+
 ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch, unsigned cols,
                             const uint8_t *signs, const float *inv_scales, cudaStream_t stream);
 
