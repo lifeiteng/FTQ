@@ -16,7 +16,7 @@ Concise benchmark suite comparing FTQ against GGUF quantization formats at their
 
 **Quality and compression.** The README plots real BF16 weights from **Qwen4-35B-A3B** ([snapshot](results/quality32_real_qwen4.txt)), comparing 13 FTQ rates across **4 FWHT-128 rotation modes** (`no rot`, `rot_out`, `rot_in`, `rot_in+out`) against all 17 native GGUF types at their measured effective bpw (including quantization metadata and rotation sign bits). The stratified 21-tensor sample (`74,448,896` actual weights) covers the L19 Full-Attention and L20 DeltaNet/Shared dense projections (`at19_o` shares shape `(2048, 4096)` with `dn20_out`, which carries multiplier `40`) plus 6 routed MoE expert pairs across layers `0`, `20`, and `39` (experts `0` and `128`). Two panels share the same log-NMSE scale: **Full model** (`33,617,346,560` schedule-weighted elements, `95.8%` MoE experts) and **Dense projections** (`1,405,091,840` elements). Both FTQ (32 refinement passes) and GGUF (uniform imatrix for types requiring one) are evaluated in FP64 against the original BF16-cast-to-F32 weights via [bench_real_qwen4_quality.py](bench_real_qwen4_quality.py). The earlier synthetic Gaussian snapshots ([Qwen4 on RTX 4090](results/quality32_4090_qwen4.txt) and [Inkling on RTX 4090](results/quality32_4090_inkling2.txt)) are retained for historical reference.
 
-**Inference performance (2 refinement passes).** The charts report milliseconds for each format at its effective bpw. The links below point to historical logs before filtering.
+**Inference performance (2 refinement passes).** The charts report milliseconds for each format at its effective bpw. Each link opens the raw measurements used for that column.
 
 | Run | Qwen4 | Inkling |
 | --- | --- | --- |
@@ -25,7 +25,9 @@ Concise benchmark suite comparing FTQ against GGUF quantization formats at their
 | M5 Ultra run 2 | [Log](results/metal_m5ultra_repeat_qwen4.txt) | [Log](results/metal_m5ultra_repeat_inkling2.txt) |
 | Historical PRO 6000 | [Log](results/cuda_pro6000_qwen4.txt) | [Log](results/cuda_pro6000_inkling2.txt) |
 
-**2026-12-16 measurements.** FTQ `a0729ae` and llama.cpp `e5832c6df`, one benchmark process, four host threads, Gaussian GPU-EXACT blobs, seed 42, Hadamard off. CUDA used `GGML_CUDA_FTQ_W8A8=1`. Both NVIDIA GPUs were idle before each 4090 run. Both Metal runs are shown because per-format timings varied. The PRO 6000 reference uses llama.cpp `227485738` and 10 iterations.
+**Timing setup.** FTQ `f9c118e`, llama.cpp `4e8364014` on RTX 4090 and `e37a0d101` on M5 Ultra. Each run uses one process, four host threads and the original two-pass GPU-EXACT Gaussian blobs with Hadamard disabled. The tables show minimum latency over 20 iterations with a 256 MiB cache flush. CUDA uses `GGML_CUDA_FTQ_W8A8=1`. Both Metal runs are shown to expose timing variation. The historical PRO 6000 column retains llama.cpp `227485738` and 10 iterations.
+
+These synthetic workloads use M=1 and M=512. The earlier logs used different builds of both libraries. Timing differences across snapshots cannot isolate a kernel change.
 
 **Accuracy scope.** The reported M=1 error is measured against the F32 reference for the DeltaNet block on Qwen4 and the loop block on Inkling. Qwen4 latency also includes attention blocks. No matching M=512 error was recorded, so prefill timings alone cannot establish a quality-matched speedup.
 

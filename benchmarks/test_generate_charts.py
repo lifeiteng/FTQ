@@ -2,6 +2,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import generate_charts as charts
@@ -9,6 +10,32 @@ import generate_charts as charts
 
 class NativeComparisonTests(unittest.TestCase):
     results = Path(__file__).parent / "results"
+
+    def test_readme_latency(self):
+        root = self.results.parents[1]
+        readme = (root / "README.md").read_text()
+        latency = readme.split("## Inference Performance", 1)[1].split("\n---", 1)[0]
+        paths = set()
+        devices = ("cuda_4090", "metal_m5ultra", "metal_m5ultra_repeat", "cuda_pro6000")
+        for key, suffix in (("qwen4", ""), ("inkling2", "-inkling2")):
+            for mode in charts.THEMES:
+                path = f"docs/assets/speedup-vs-gguf{suffix}-{mode}.svg"
+                paths.add(path)
+                self.assertIn(path, latency)
+                labels = [el.text for el in ET.parse(root / path).findall(".//{*}text")]
+                self.assertTrue(any("Historical PRO 6000" in label for label in labels))
+                for i, device in enumerate(devices):
+                    data = charts.parse_bench_file(self.results / f"{device}_{key}.txt")
+                    for row in data["ftq"] + data["gguf"]:
+                        start = labels.index(row["name"]) + 2 + i * 2
+                        self.assertEqual(labels[start:start+2], [f"{row['decode']:.2f}", f"{row['prefill']:.1f}"])
+        self.assertEqual(latency.count(".svg"), len(paths))
+        with TemporaryDirectory() as tmp, patch("sys.argv", [
+            "generate_charts.py", "--results-dir", str(self.results.resolve()), "--out-dir", tmp
+        ]):
+            charts.main()
+            for path in paths:
+                self.assertEqual((root / path).read_bytes(), (Path(tmp) / Path(path).name).read_bytes())
 
     def test_coverage(self):
         qwen = charts.parse_bench_file(self.results / "cuda_4090_qwen4.txt")
@@ -24,7 +51,7 @@ class NativeComparisonTests(unittest.TestCase):
                 charts.build_bitrates_svg(rates[:-1], qwen["gguf"], theme)
 
     def test_legacy_fallbacks_do_not_affect_metrics(self):
-        source = self.results / "cuda_4090_inkling2.txt"
+        source = self.results / "cuda_pro6000_inkling2.txt"
         expected = charts.parse_bench_file(source)
         self.assertEqual(len(expected["ftq"]), 13)
         self.assertEqual({r["name"] for r in expected["gguf"]}, {"Q4_0", "IQ4_NL", "Q5_0", "Q8_0"})

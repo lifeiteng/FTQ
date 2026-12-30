@@ -71,7 +71,7 @@ Each row shows the measured storage cost and latency of one native format. These
 
 </details>
 
-[Raw results and methodology](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) · FTQ `a0729ae` · llama.cpp `e5832c6df` · 256 MiB cold cache · minimum of 20 iterations. The PRO 6000 column uses an older build and 10 iterations.
+[Raw results, build versions and methodology](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) · RTX 4090 and M5 Ultra use a 256 MiB cold cache and the minimum of 20 iterations. The PRO 6000 column uses an older build and 10 iterations.
 
 ---
 

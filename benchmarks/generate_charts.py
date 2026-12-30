@@ -507,7 +507,7 @@ def build_latency_svg(model: str, panels: List[Tuple[str, Dict]], theme: Dict[st
         y += 24
     text(24, y, "Each format is timed independently. Effective bpw includes quantization metadata.", 13, color="muted")
     text(24, y+23, "GPU-EXACT · 2 passes · Gaussian weights · 256 MiB cold cache · minimum of 20 runs · Prefill accuracy was not measured.", 13)
-    text(24, y+46, "RTX 4090 and both M5 Ultra runs use llama.cpp e5832c6df.   * Historical PRO 6000 run uses 227485738 and 10 iterations.", 13, color="muted")
+    text(24, y+46, "* Historical PRO 6000 measurements use 10 iterations. See benchmarks/README.md for build versions and raw timings.", 13, color="muted")
     out.append("</svg>")
     return "\n".join(out)
 
