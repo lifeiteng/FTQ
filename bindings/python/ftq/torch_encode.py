@@ -516,13 +516,24 @@ def encode_torch(
     tensor_scale: Optional[Union[float, torch.Tensor]] = None,
     device: Optional[Union[str, torch.device]] = None,
     tile_batch_size: int = 256,
+    final_cuts: int = 1,
+    refit_fine_delta: bool = True,
     use_triton: Optional[bool] = None,
 ) -> Tensor:
     """Encode a PyTorch weight matrix (FP32/FP16/BF16/FP8/MXFP4/NVFP4) into a bit-exact `ftq.Tensor`.
 
     Automatically uses fused Triton CUDA kernels on NVIDIA GPUs when Triton is installed,
     and vectorized PyTorch GPU kernels on Apple Silicon MPS (or CPU fallback).
+
+    final_cuts searches 1, 2 or 4 phase-aligned starts only on the retained
+    pass, keeping scale fitting single-cut. The tile with the smallest
+    weighted reconstruction error wins. Set refit_fine_delta=False to keep
+    the initial step of the selected LUT throughout scale fitting.
     """
+    if type(final_cuts) is not int or final_cuts not in (1, 2, 4):
+        raise ValueError("final_cuts must be 1, 2 or 4")
+    if not isinstance(refit_fine_delta, bool):
+        raise ValueError("refit_fine_delta must be a bool")
     iters = _refine_passes(refine_iters)
     if device is None:
         if weights.device.type in ("cuda", "mps"):
@@ -700,8 +711,9 @@ def encode_torch(
     s1_all = ((h_all >> 31) & 1).bool()
     v0_all = torch.where(s0_all, -lut_a[m_all], lut_a[m_all])
     v1_all = torch.where(s1_all, -lut_b[m_all], lut_b[m_all])
-    q0_all = torch.where(s0_all, -lut_a_i8[m_all].to(torch.int32), lut_a_i8[m_all].to(torch.int32))
-    q1_all = torch.where(s1_all, -lut_b_i8[m_all].to(torch.int32), lut_b_i8[m_all].to(torch.int32))
+    if use_i8_lut and fb:
+        q0_all = torch.where(s0_all, -lut_a_i8[m_all].to(torch.int32), lut_a_i8[m_all].to(torch.int32))
+        q1_all = torch.where(s1_all, -lut_b_i8[m_all].to(torch.int32), lut_b_i8[m_all].to(torch.int32))
     lut_rms = float(torch.sqrt(0.5 * (v0_all.square().mean() + v1_all.square().mean())).item())
     lut_max = float(max(lut_a.max().item(), lut_b.max().item(), 1e-6))
 
@@ -727,26 +739,52 @@ def encode_torch(
     if tile_batch_size <= 0:
         raise ValueError(f"tile_batch_size must be >= 1, got {tile_batch_size}")
 
+    def reconstruct(states, y, step):
+        idx = states.to(torch.int64)
+        coarse = torch.stack((v0_all[idx], v1_all[idx]), dim=-1).reshape_as(y)
+        if not fb:
+            return coarse, coarse, None
+        # FP16 LUTs do not use integer bounds or require an integer gather.
+        qc = torch.stack((q0_all[idx], q1_all[idx]), dim=-1).reshape_as(y) if use_i8_lut else None
+        recon, codes = _quant_fine_torch(coarse, y, fb, step, use_i8_lut, qc)
+        return coarse, recon, codes
+
     def encode_tiles_chunked(y_tiles: torch.Tensor, w_tiles: torch.Tensor, cur_delta: float):
-        B_tot = y_tiles.shape[0]
-        all_states = torch.empty((B_tot, n_pairs), dtype=torch.int32, device=dev)
-        for s0 in range(0, B_tot, tile_batch_size):
-            s1 = min(B_tot, s0 + tile_batch_size)
-            all_states[s0:s1] = viterbi_exact_batch(
-                y_tiles[s0:s1], w_tiles[s0:s1],
-                lut_a, lut_b, lut_a_i8, lut_b_i8,
-                nc, fb, cur_delta, use_i8_lut, use_triton=use_triton, n_pairs=n_pairs,
-            )
-        st_l = all_states.to(torch.int64)
-        c0 = v0_all[st_l]
-        c1 = v1_all[st_l]
-        coarse = torch.stack((c0, c1), dim=-1).reshape(B_tot, tile_elems)
-        if fb > 0:
-            qc = torch.stack((q0_all[st_l], q1_all[st_l]), dim=-1).reshape(B_tot, tile_elems)
-            recon, u_codes = _quant_fine_torch(coarse, y_tiles, fb, cur_delta, use_i8_lut, qc)
-        else:
-            recon, u_codes = coarse, None
-        return all_states, coarse, recon, u_codes
+        total = y_tiles.shape[0]
+        all_states = torch.empty((total, n_pairs), dtype=torch.int32, device=dev)
+        cuts = final_cuts if it + 1 == iters else 1
+        for start in range(0, total, tile_batch_size):
+            stop = min(total, start + tile_batch_size)
+            y, w = y_tiles[start:stop], w_tiles[start:stop]
+            if cuts > 1:
+                # A strip contains one tile per row group. A dense batch
+                # contains tiles_per_row consecutive tiles per row group.
+                per_group = tiles_per_row if U_ldlq is None else 1
+                groups = torch.arange(start, stop, device=dev) // per_group
+                scales = row_scales.view(tile_rows, -1)[groups].unsqueeze(-1)
+            for cut in range(cuts):
+                # Fresh-bit widths repeat every eight pairs at all rates.
+                offset = cut * (n_pairs // cuts)
+                states = viterbi_exact_batch(
+                    y.roll(-2 * offset, 1) if offset else y,
+                    w.roll(-2 * offset, 1) if offset else w,
+                    lut_a, lut_b, lut_a_i8, lut_b_i8,
+                    nc, fb, cur_delta, use_i8_lut, use_triton=use_triton, n_pairs=n_pairs,
+                )
+                if offset:
+                    states = states.roll(offset, 1)
+                if cuts > 1:
+                    _, approx, _ = reconstruct(states, y, cur_delta)
+                    err = (y - approx).reshape(stop - start, -1, tile_col_dim) * scales
+                    score = (err.square().reshape_as(w) * w).sum(dim=1)
+                    if cut:
+                        take = score < best_score
+                        states = torch.where(take[:, None], states, best_states)
+                        score = torch.where(take, score, best_score)
+                    best_score = score
+                best_states = states
+            all_states[start:stop] = best_states
+        return (all_states, *reconstruct(all_states, y_tiles, cur_delta))
 
     final_states = None
     final_u = None
@@ -833,7 +871,7 @@ def encode_torch(
                 new_sc = new_sc.clamp(max=65504.0).to(torch.float16).to(torch.float32)
             row_scales = torch.where(torch.isfinite(new_sc) & (new_sc > 0), new_sc, row_scales) * row_valid_mask
 
-            if fb > 0 and final_u is not None:
+            if refit_fine_delta and fb > 0 and final_u is not None:
                 fhalf = 0.5 * ((1 << fb) - 1)
                 tf = (final_u.to(acc_dtype) - fhalf)
                 dnum = float((w_tiles.to(acc_dtype) * tf * (y_tiles.to(acc_dtype) - coarse_all.to(acc_dtype))).sum().item())

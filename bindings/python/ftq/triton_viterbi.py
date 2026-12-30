@@ -197,7 +197,7 @@ def _quant_fine_torch(
     fb: int,
     fine_delta: float,
     use_i8_lut: bool,
-    q_c: torch.Tensor,
+    q_c: torch.Tensor | None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if fb == 0 or fine_delta <= 0.0:
         return c, torch.zeros_like(c, dtype=torch.int32)
@@ -206,6 +206,8 @@ def _quant_fine_torch(
     fi = torch.round((yv - c) * (1.0 / fine_delta) + fhalf)
     u = torch.clamp(torch.nan_to_num(fi, nan=0.0), 0.0, float(lf_m1)).to(torch.int32)
     if use_i8_lut:
+        if q_c is None:
+            raise ValueError('integer reconstruction requires coarse codes')
         half_step = int(round(fine_delta * 32.0))
         step2 = 2 * half_step
         num_lo = -127 - q_c + lf_m1 * half_step
