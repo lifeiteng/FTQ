@@ -64,3 +64,18 @@ class FinalCuts(unittest.TestCase):
         regular = ftq.encode_torch(self.w, **kw)
         dense = ftq.encode_torch(self.w, importance=torch.eye(32), **kw)
         np.testing.assert_allclose(dense.decode(), regular.decode(), atol=1e-6)
+
+    def test_cuda_final_pass_triton_parity(self):
+        import torch
+        from ftq.triton_viterbi import triton_available
+        if not triton_available():
+            self.skipTest("CUDA + Triton not available")
+        weights = self.w.cuda()
+        for bits, cuts in ((3, 2), (4, 4)):
+            with self.subTest(bits=bits, cuts=cuts):
+                config = dict(bpw=bits, refine_iters=2, hadamard=True, device="cuda",
+                              refit_fine_delta=False, final_cuts=cuts,
+                              lut_kind=ftq.FTQ_LUT_FP16_1024)
+                triton = ftq.encode_torch(weights, use_triton=True, **config)
+                fallback = ftq.encode_torch(weights, use_triton=False, **config)
+                self.assertEqual(triton.to_bytes(), fallback.to_bytes())
