@@ -102,11 +102,11 @@ cmake --build ../llama-ftq/build --target llama-server -j 4
 
 ### Tuned `llama-server` Inference Configurations
 
-The launch presets below were tuned on **Apple M5 Ultra (80-core GPU, Metal)** with `Qwen4-35B-A3B-FTQ-10GiB-MTP.gguf` + `--ple ngram-Qwen4-35B-A3B-IQ4_NL.gguf` (text-only serving, omitting `--mmproj`). Replace the relative model paths with your local checkout directory.
+These text-only presets use **Apple M5 Ultra (80-core GPU, Metal)**, FTQ `66882c3` and llama.cpp `e37a0d101`. Run the commands from the model directory. Both load the n-gram file with `--ple` and omit `--mmproj`.
 
-**1. Interactive / Single-Stream Low Latency (`-np 1`)**
+**1. Single stream with low memory use**
 
-Uses `q8_0` KV cache for minimal memory footprint (`~11.2 GiB` RSS at `64K` context) and Flash Attention.
+At a 65,536-token context, `q8_0` KV used 10.5 GiB RSS after the batch. For repetitive JSON, adding `--spec-type draft-mtp --spec-draft-n-max 3` increased throughput from 82.0 to 107.2 tok/s and used 11.9 GiB RSS. The fastest single request used `f16` KV and three draft tokens (109.3 tok/s).
 
 ```bash
 llama-server \
@@ -118,9 +118,9 @@ llama-server \
   --host 127.0.0.1 --port 8080
 ```
 
-**2. High-Throughput Multi-Slot Serving (`-np 24`, Structured Generation / Batch)**
+**2. Concurrent structured generation**
 
-Sizing `-c` to match active slot demand (`~4K` tokens/slot × `24` = `98304`) and enabling `--spec-type draft-mtp --spec-draft-n-max 5` turns FTQ decoding into multi-token batched verification, lifting aggregate throughput by **`+71.4%`** over the non-MTP baseline while staying under **`19.1 GiB` RSS**.
+At 24 concurrent requests, five draft tokens gave the highest aggregate throughput in both sweeps. The first pass measured **459.6 tok/s** with MTP and 218.1 tok/s without it. The server accepted 95.6% of drafted tokens on this repetitive task. Acceptance and throughput can differ substantially on free-form generation.
 
 ```bash
 llama-server \
@@ -133,33 +133,41 @@ llama-server \
   --host 127.0.0.1 --port 8080
 ```
 
-**Measured Apple M5 Ultra (Metal) Scaling — `Qwen4-35B-A3B-FTQ-10GiB-MTP`**
+**Measured scaling on Qwen4-35B-A3B-FTQ-10GiB-MTP**
 
-Workload: shared-prefix JSON generation (`enable_thinking=false`, `cache_prompt=true`, `response_format={"type":"json_object"}`). Rows with `max_tokens=512` show lower `json_ok` counts due to output-length truncation; the `draft-mtp` peak sweep used `max_tokens=768` (`100%` valid JSON).
+Each request converts six inventory rows into a JSON object with a shared prompt prefix, greedy decoding, thinking disabled, prompt caching enabled and `max_tokens=768`. Slot speed is the median generation rate per request. Aggregate speed includes prompt evaluation and HTTP overhead. RSS is sampled after each batch. Valid JSON counts parseable objects. Each row represents one batch.
 
-| Configuration | `-np` | `-c` | KV | Speculative Decoding | Conc | `max_tok` | Slot tok/s | Aggregate tok/s | Valid JSON | RSS |
-| :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `np1_f16kv_nomtp` | 1 | 65,536 | `f16` | off | 1 | 512 | 87.6 | 85.6 | 0/1 | 12.0 GiB |
-| `np1_q8kv_nomtp` | 1 | 65,536 | `q8_0` | off | 1 | 512 | 86.7 | 84.6 | 1/1 | 11.2 GiB |
-| `np1_f16kv_mtp3` | 1 | 65,536 | `f16` | `draft-mtp (n=3)` | 1 | 512 | 85.8 | 83.7 | 1/1 | 13.0 GiB |
-| `np1_f16kv_mtp5` | 1 | 65,536 | `f16` | `draft-mtp (n=5)` | 1 | 512 | 68.6 | 67.3 | 0/1 | 13.0 GiB |
-| `np16_q8kv` | 16 | 65,536 | `q8_0` | off | 8 | 512 | 20.9 | 134.4 | 7/8 | 13.2 GiB |
-| `np16_q8kv` | 16 | 65,536 | `q8_0` | off | 16 | 512 | 14.6 | 206.5 | 9/16 | 14.7 GiB |
-| `np16_f16kv` | 16 | 65,536 | `f16` | off | 16 | 512 | 14.6 | 206.3 | 11/16 | 15.4 GiB |
-| `np16_q8kv_w8a8` (`GGML_METAL_FTQ_W8A8=1`) | 16 | 65,536 | `q8_0` | off | 16 | 512 | 14.0 | 190.9 | 13/16 | 14.4 GiB |
-| `np16_q8kv_mtp2` | 16 | 65,536 | `q8_0` | `draft-mtp (n=2)` | 16 | 768 | 18.0 | 212.7 | 16/16 | 15.8 GiB |
-| `np16_q8kv_mtp3` | 16 | 65,536 | `q8_0` | `draft-mtp (n=3)` | 16 | 512 | 22.7 | 286.1 | 13/16 | 16.1 GiB |
-| `np16_f16kv_mtp3` | 16 | 65,536 | `f16` | `draft-mtp (n=3)` | 16 | 768 | 22.1 | 258.0 | 16/16 | 16.8 GiB |
-| `np16_q8kv_mtp5` | 16 | 65,536 | `q8_0` | `draft-mtp (n=5)` | 16 | 768 | 20.3 | 260.2 | 16/16 | 16.4 GiB |
-| `np24_q8kv` | 24 | 98,304 | `q8_0` | off | 24 | 512 | 10.3 | 212.4 | 18/24 | 16.9 GiB |
-| `np24_q8kv_mtp3` | 24 | 98,304 | `q8_0` | `draft-mtp (n=3)` | 24 | 768 | 17.5 | 344.3 | 24/24 | 18.9 GiB |
-| **`np24_q8kv_mtp5`** | **24** | **98,304** | **`q8_0`** | **`draft-mtp (n=5)`** | **24** | **768** | **19.2** | **364.0** | **24/24** | **19.1 GiB** |
+[Benchmark and replay instructions](benchmarks/README.md#reproduce-the-metal-server-table) · [Request timings](benchmarks/results/server_m5ultra.jsonl)
 
-**Key tuning takeaways on Apple M5 Ultra (Metal):**
-- **MTP helps FTQ at high concurrency, not just `M=1`:** With `draft-mtp`, FTQ jumps from `206.5` to `286.1 tok/s` (`+38.5%`) at `conc=16` (`n=3`) and from `212.4` to **`364.0 tok/s` (`+71.4%`)** at `conc=24` (`n=5`). In contrast, at `conc=1` on this short JSON task, `nomtp` (`87.6 tok/s`) and `mtp3` (`85.8 tok/s`) are effectively tied while `mtp5` drops to `68.6 tok/s`.
-- **Prefer `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`) for multi-slot serving:** It saves ~`0.7 GiB` RSS at `-np 16` with identical non-MTP throughput (`206.5` vs `206.3 tok/s`) and outperforms `f16` KV under `draft-mtp (n=3)` (`286.1` vs `258.0 tok/s`).
-- **Keep `GGML_METAL_FTQ_W8A8` disabled by default for decode-bound serving:** On this workload `GGML_METAL_FTQ_W8A8=1` measured `190.9 tok/s` vs `206.5 tok/s` (`-7.6%`) at `conc=16`. Reserve W8A8 for prefill-heavy workloads after separate numerical verification.
-- **Avoid two competing 35B instances on one host and omit `--mmproj` for text-only serving:** Consolidating onto a single tuned FTQ-10GiB instance with compact `-c` keeps memory at `19.1 GiB` RSS (full-context dual-instance setups easily exceed `100 GiB` RSS while competing for Metal bandwidth).
+<!-- server-results -->
+| Slots | Concurrent | Context | KV | Draft | W8A8 | Slot tok/s | Aggregate tok/s | Valid JSON | RSS (GiB) |
+| ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 1 | 65,536 | `q8_0` | off | off | 87.2 | 82.0 | 1/1 | 10.5 |
+| 1 | 1 | 65,536 | `q8_0` | 3 | off | 117.2 | 107.2 | 1/1 | 11.9 |
+| 1 | 1 | 65,536 | `q8_0` | 5 | off | 109.8 | 101.3 | 1/1 | 12.0 |
+| 1 | 1 | 65,536 | `f16` | off | off | 92.3 | 86.7 | 1/1 | 11.7 |
+| 1 | 1 | 65,536 | `f16` | 3 | off | 119.1 | 109.3 | 1/1 | 12.7 |
+| 1 | 1 | 65,536 | `f16` | 5 | off | 109.9 | 101.5 | 1/1 | 12.7 |
+| 16 | 8 | 65,536 | `q8_0` | off | off | 21.9 | 144.9 | 8/8 | 12.8 |
+| 16 | 16 | 65,536 | `q8_0` | off | off | 15.6 | 198.1 | 16/16 | 13.9 |
+| 16 | 16 | 65,536 | `f16` | off | off | 15.3 | 196.1 | 16/16 | 14.6 |
+| 16 | 16 | 65,536 | `q8_0` | off | on | 15.0 | 195.2 | 16/16 | 13.9 |
+| 16 | 16 | 65,536 | `q8_0` | 2 | off | 25.9 | 281.4 | 16/16 | 15.2 |
+| 16 | 16 | 65,536 | `q8_0` | 3 | off | 31.0 | 341.6 | 16/16 | 15.3 |
+| 16 | 16 | 65,536 | `f16` | 3 | off | 30.8 | 309.3 | 16/16 | 16.0 |
+| 16 | 16 | 65,536 | `q8_0` | 5 | off | 39.5 | 382.1 | 16/16 | 15.4 |
+| 24 | 24 | 98,304 | `q8_0` | off | off | 10.7 | 218.1 | 24/24 | 15.8 |
+| 24 | 24 | 98,304 | `q8_0` | 3 | off | 25.5 | 393.2 | 24/24 | 17.5 |
+| 24 | 24 | 98,304 | `q8_0` | 5 | off | 31.6 | 459.6 | 24/24 | 17.8 |
+
+Repeat at 24 slots in reverse order (aggregate tok/s)
+
+- MTP 5 · 453.6 tok/s · 24/24 valid JSON · 17.8 GiB RSS
+- MTP 3 · 387.9 tok/s · 24/24 valid JSON · 17.5 GiB RSS
+- MTP off · 217.8 tok/s · 24/24 valid JSON · 15.8 GiB RSS
+<!-- /server-results -->
+
+The previous sweep used mixed output caps and its exact prompts were unavailable. Compare configurations within this sweep. At 16 concurrent requests without MTP, `q8_0` KV used 0.7 GiB less RSS than `f16` with similar throughput. Enabling `GGML_METAL_FTQ_W8A8=1` measured 195.2 versus 198.1 tok/s with the default setting.
 
 ---
 

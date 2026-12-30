@@ -43,6 +43,18 @@ Regenerate both themes and refresh the quality figures in the main README.
 python3 benchmarks/generate_charts.py --results-dir benchmarks/results --out-dir docs/assets --update-readme README.md
 ```
 
+## Reproduce the Metal server table
+
+Use a Release build of llama.cpp `e37a0d101` with FTQ `66882c3` on the M5 Ultra. The model directory must contain `Qwen4-35B-A3B-FTQ-10GiB-MTP.gguf` and `ngram-Qwen4-35B-A3B-IQ4_NL.gguf`. No vision projector is loaded. Start from the FTQ checkout with a fresh output directory.
+
+```sh
+python3 -B benchmarks/bench_server.py /path/to/llama-server /path/to/models /path/to/new-run
+```
+
+The [client](bench_server.py) starts a fresh local server per batch, checks readiness, warms it with one 16-token request and releases the concurrent requests together. The shared prefix asks for six inventory rows in JSON. Each request uses different quantities, greedy decoding, seed 42, `cache_prompt=true`, `enable_thinking=false`, JSON object mode and a 768-token cap. The run uses 12 decode threads and 16 batch threads. Each case has one batch, with a second pass in reverse order at 24 slots.
+
+The [recorded data](results/server_m5ultra.jsonl) contain the request counters, individual timings, batch wall time and post-batch RSS. Slot throughput is the median of server-reported generation rates. Aggregate throughput divides total completion tokens by client wall time including prompt evaluation, scheduling and HTTP overhead. JSON validity checks only that the returned content parses as an object. It does not grade the inventory decisions. The previous table used different output caps and its exact prompts were unavailable, so cross-snapshot changes cannot isolate the kernel update.
+
 ## Build
 
 CUDA (Linux):
