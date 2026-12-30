@@ -405,6 +405,46 @@ int check_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx, unsigned n, unsig
                 MCHECK(std::sqrt(err/norm) < .001, "split K boundary relative L2");
             }
         }
+        if (n == 4096 && k == 2560) {
+            // Grow and reuse planes in ordered passes. A borrowed concurrent encoder
+            // must keep the same three projections independent.
+            constexpr unsigned batches[] = {16, 128, 32};
+            for (bool concurrent : {false, true}) @autoreleasepool {
+                auto cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = concurrent
+                    ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : nil;
+                auto cmd = ftq_cmd_metal((__bridge void *)cb, (__bridge void *)enc, ftq_buf_null(),
+                                         concurrent ? FTQ_CMD_MTL_CONCURRENT : 0);
+                std::memset(y.contents, 0xff, y.length);
+                for (unsigned j = 0; j < 3; ++j) {
+                    ftq_linear_op op;
+                    ftq_linear_op_init(&op);
+                    op.batch = batches[j];
+                    op.x_dtype = op.y_dtype = FTQ_DTYPE_F32;
+                    op.x = ftq_buf_mtl((__bridge void *)x, j * k * 4, op.batch * k * 4);
+                    op.y = ftq_buf_mtl((__bridge void *)y, j * 128 * n * 4, op.batch * n * 4);
+                    op.prec_flags = FTQ_PREC_ALLOW_FP16;
+                    MCHECK(ftq_linear(ctx, &cmd, w, &op) == FTQ_OK, "split K multi-pass encode");
+                }
+                if (enc) [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                MCHECK(cb.status == MTLCommandBufferStatusCompleted, "split K multi-pass complete");
+                std::vector<float> ref(n);
+                for (unsigned j = 0; j < 3; ++j) {
+                    const unsigned last = batches[j] - 1;
+                    MCHECK(ftq_gemv_f32(&tv, static_cast<float *>(x.contents) + (j+last)*k,
+                                       ref.data(), nullptr) == FTQ_OK, "split K multi-pass reference");
+                    double err = 0, norm = 0;
+                    for (unsigned i = 0; i < n; ++i) {
+                        double d = static_cast<float *>(y.contents)[(j*128+last)*n+i] - ref[i];
+                        err += d*d;
+                        norm += double(ref[i])*ref[i];
+                    }
+                    MCHECK(std::sqrt(err/norm) < .001, "split K multi-pass accuracy");
+                }
+            }
+        }
         ftq_metal_tensor_destroy(w);
     }
     return 0;
@@ -422,7 +462,7 @@ int test_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
     if (check_dense_split_k(dev, ctx, 1024, 2560,
             {{16,16,1}, {31,12,2}, {64,16,1}, {65,12,2}, {193,6,4}, {512,3,8}})) return 1;
     if (check_dense_split_k(dev, ctx, 2560, 4096,
-            {{32,10,1}, {64,10,1}, {65,8,3}, {127,5,2}, {192,8,3}, {512,3,8}})) return 1;
+            {{16,10,1}, {32,10,1}, {64,10,1}, {65,8,3}, {127,5,2}, {192,8,3}, {512,3,8}})) return 1;
     if (check_dense_split_k(dev, ctx, 9728, 2560,
             {{16,3,1}, {47,3,1}, {65,2,1}, {97,3,2}, {128,3,2}, {129,1,0}, {512,1,0}})) return 1;
     if (check_dense_split_k(dev, ctx, 2560, 9728,

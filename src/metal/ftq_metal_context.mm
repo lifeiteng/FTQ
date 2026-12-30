@@ -52,8 +52,17 @@ Buffer allocate(ftq_metal_ctx *c, size_t bytes, const void *source) {
                   : [c->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
 }
 
-Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes) {
+static Buffer checkout_impl(const ftq_metal_ctx *c, Command cmd, size_t bytes, bool serial_split) {
     if (!c || !c->scratch_pool) return nil;
+    if (serial_split) {
+        auto *pool = c->scratch_pool.get();
+        std::lock_guard<std::mutex> g(pool->mu);
+        auto *batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, pool);
+        if (batch && batch->serial_split_slot) {
+            Buffer prev = batch->bufs[batch->serial_split_slot - 1];
+            if (prev.length >= bytes) return prev;
+        }
+    }
     Buffer buf = c->scratch_pool->acquire(bytes);
     if (buf && cmd) {
         std::shared_ptr<ScratchPool> pool = c->scratch_pool;
@@ -68,6 +77,7 @@ Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes) {
                 need_handler = true;
             }
             batch->bufs.push_back(buf);
+            if (serial_split) batch->serial_split_slot = batch->bufs.size();
         }
         if (need_handler) {
             [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
@@ -76,6 +86,17 @@ Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes) {
         }
     }
     return buf;
+}
+
+Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes) {
+    return checkout_impl(c, cmd, bytes, false);
+}
+
+Buffer checkout_split_planes(const ftq_metal_ctx *c, Command cmd, size_t bytes) {
+    // Only reuse tracked private buffers between separate, ordered compute passes.
+    // A borrowed encoder can dispatch several independent projections concurrently.
+    const bool owned = cmd && !(g_borrowed_encoder.cmd == cmd && g_borrowed_encoder.enc);
+    return checkout_impl(c, cmd, bytes, owned);
 }
 
 Encoder acquire_encoder(const ftq_metal_ctx *c, Command cmd, bool *out_owned, bool *out_concurrent) {

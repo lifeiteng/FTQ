@@ -39,6 +39,8 @@
 @interface FTQCmdScratchBatch : NSObject {
 @public
     std::vector<id<MTLBuffer>> bufs;
+    // One-based position in bufs, valid only until completion.
+    size_t serial_split_slot;
 }
 @end
 
@@ -270,6 +272,7 @@ struct ScratchPool {
         {
             std::lock_guard<std::mutex> g(mu);
             local.swap(batch->bufs);
+            batch->serial_split_slot = 0;
         }
         if (local.empty()) return;
         std::lock_guard<std::mutex> g(mu);
@@ -518,6 +521,7 @@ static inline ftq_status check_mtl_ftq_buf(const ftq_buf &b, id<MTLDevice> dev,
 }
 FTQ_METAL_HIDDEN Buffer allocate(ftq_metal_ctx *c, size_t bytes, const void *source = nullptr);
 FTQ_METAL_HIDDEN Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes);
+FTQ_METAL_HIDDEN Buffer checkout_split_planes(const ftq_metal_ctx *c, Command cmd, size_t bytes);
 FTQ_METAL_HIDDEN Encoder acquire_encoder(const ftq_metal_ctx *c, Command cmd, bool *out_owned, bool *out_concurrent);
 FTQ_METAL_HIDDEN unsigned split_k_threads(Pipeline p, uint32_t k_tiles, uint32_t groups, uint32_t target_sgs,
                                           uint32_t min_tiles_per_sg);

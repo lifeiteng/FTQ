@@ -935,7 +935,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                     size_t bytes = 0;
                     if (ftq_internal::safe_mul_size(yf_bytes, size_t(split.slices), &bytes) &&
                         bytes <= (16u << 20))
-                        yf = checkout_scratch(c, cmd, bytes);
+                        yf = checkout_split_planes(c, cmd, bytes);
                     if (!yf) split = {};
                 }
             }
