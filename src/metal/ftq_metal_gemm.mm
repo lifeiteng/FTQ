@@ -856,6 +856,15 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             (!use_w8a8) && f16_batch_ok && ((gemm_flags & FTQ_PREC_ALLOW_FP16) != 0u) && w->fp16_mma_safe;
         const bool use_mma = use_w8a8 || use_fp16_mma;
         const uint32_t yf_row_stride = w->outSigns ? w->pr : w->fmt.rows;
+        // The 80 K steps divide evenly into five slices for one M tile and four for two.
+        // Keep the original path for raw epilogues, other shapes and aliased or strided buffers.
+        uint32_t splits = 1u;
+        if (use_fp16_mma && w->gemm_f16_split_k && do_post_fwht && !overlap && !shared_prep &&
+            batch >= 64u && batch <= 128u && w->fmt.rows == 4096u && w->fmt.cols == 2560u &&
+            ld_x == w->fmt.cols && ld_y == w->fmt.rows && w->fmt.flags == FTQ_FLAG_ROT_BOTH_128 &&
+            (w->fmt.lut_kind == FTQ_LUT_INT8_1024 || w->fmt.lut_kind == FTQ_LUT_FP16_1024)) {
+            splits = batch == 64u ? 5u : 4u;
+        }
 
         Buffer yf = nil;
         if (need_y_scratch) {
@@ -863,7 +872,13 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             if (!ftq_internal::safe_mul_size((size_t)batch, (size_t)yf_row_stride, &yf_elems) ||
                 !ftq_internal::safe_mul_size(yf_elems, sizeof(float), &yf_bytes))
                 return FTQ_ERROR_BAD_SHAPE;
-            yf = checkout_scratch(c, cmd, yf_bytes);
+            if (splits > 1u) {
+                size_t partial_bytes = 0;
+                if (ftq_internal::safe_mul_size(yf_bytes, size_t(splits), &partial_bytes))
+                    yf = checkout_scratch(c, cmd, partial_bytes);
+                if (!yf) splits = 1u;
+            }
+            if (!yf) yf = checkout_scratch(c, cmd, yf_bytes);
             if (!yf) return FTQ_ERROR_OUT_OF_MEMORY;
         }
 
@@ -893,14 +908,14 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             stage_barrier(e, enc_conc, x_act, x_scales);
             {
                 uint32_t out_rows_lim = w->outSigns ? w->pr : w->fmt.rows;
-                uint32_t cfg[4] = {w->pc / 16u, out_rows_lim, batch, 0u};
+                uint32_t cfg[4] = {w->pc / 16u, out_rows_lim, batch, splits > 1u ? splits : 0u};
                 uint32_t dims_pad[2] = {w->pc, w->pr};
                 uint64_t ld_y_u64 = need_y_scratch ? (uint64_t)yf_row_stride : (uint64_t)ld_y;
                 const bool use_tensor = use_w8a8 || (w->gemm_f16_tensor != nil);
                 const uint32_t tile_m = use_tensor ? 64u : 32u;
                 Pipeline mma_pso = use_w8a8 ? w->gemm_w8a8_tensor
                                             : (use_tensor ? w->gemm_f16_tensor : w->gemm_f16_mma);
-                [e setComputePipelineState:mma_pso];
+                [e setComputePipelineState:(splits > 1u ? w->gemm_f16_split_k : mma_pso)];
                 [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
                 [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
                 [e setBuffer:(use_w8a8 ? w->lutI8 : w->lutHalf2) offset:0 atIndex:2];
@@ -912,14 +927,20 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                 [e setBytes:dims_pad length:sizeof(dims_pad) atIndex:8];
                 [e setBytes:&ld_y_u64 length:sizeof(ld_y_u64) atIndex:9];
                 [e dispatchThreadgroups:MTLSizeMake(size_t((uint64_t(out_rows_lim) + 63u) / 64u),
-                                                   size_t((uint64_t(batch) + tile_m - 1u) / tile_m), 1u)
+                                                   size_t((uint64_t(batch) + tile_m - 1u) / tile_m), splits)
                   threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
             }
             if (do_post_fwht) {
                 stage_barrier(e, enc_conc, yf);
-                uint32_t ocfg[4] = {w->fmt.rows, w->pr, batch, 0u};
+                uint32_t ocfg[4] = {w->fmt.rows, w->pr, batch, splits > 1u ? splits : 0u};
                 uint64_t ld_y_u64 = (uint64_t)ld_y;
-                [e setComputePipelineState:c->fwht128BatchF32CropStrided];
+                if (splits > 1u) {
+                    [e setComputePipelineState:c->fwht128SplitK];
+                    [e setBuffer:w->scales offset:0 atIndex:5];
+                    [e setBuffer:x_scales offset:0 atIndex:6];
+                } else {
+                    [e setComputePipelineState:c->fwht128BatchF32CropStrided];
+                }
                 [e setBuffer:yf offset:0 atIndex:0];
                 [e setBuffer:by offset:off_y atIndex:1];
                 [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];

@@ -227,6 +227,14 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
                                        : nil;
         if (gemm_f16_tensor && (gemm_f16_tensor.threadExecutionWidth != 32 || gemm_f16_tensor.maxTotalThreadsPerThreadgroup < 128))
             gemm_f16_tensor = nil;
+        // The pipeline key includes rate, table size and K. Check N and rotation at dispatch.
+        Pipeline split_k = nil;
+        if (gemm_f16_tensor && c->fwht128SplitK && !var && nc == 32 && (fb == 1 || fb == 2) &&
+            tiles == 160 && mask == 1023) {
+            Pipeline p = pipeline(c, c->libraryTensor, @"gemm_f16_split_k", v);
+            if (p && p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128)
+                split_k = p;
+        }
         Pipeline gemm_w8a8_tensor = (c->hasTensor && c->libraryTensor)
                                         ? pipeline(c, c->libraryTensor, @"gemm_w8a8_tensor", v)
                                         : nil;
@@ -276,7 +284,8 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
                        gemv_f32_opt_rot_in,
                        (gemm_w8a8_tensor ? (id)gemm_w8a8_tensor : (id)[NSNull null]),
                        (gemv_f32_opt_s8 ? (id)gemv_f32_opt_s8 : (id)[NSNull null]),
-                       (gemv_f32_opt_s16 ? (id)gemv_f32_opt_s16 : (id)[NSNull null]) ];
+                       (gemv_f32_opt_s16 ? (id)gemv_f32_opt_s16 : (id)[NSNull null]),
+                       (split_k ? (id)split_k : (id)[NSNull null]) ];
         c->cache[key] = pipelines;
     }
     w->gemv_f32_precise = pipelines[0];
@@ -300,6 +309,7 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     w->gemm_w8a8_tensor = (pipelines[18] != [NSNull null]) ? pipelines[18] : nil;
     w->gemv_f32_opt[1] = (pipelines[19] != [NSNull null]) ? pipelines[19] : nil;
     w->gemv_f32_opt[2] = (pipelines[20] != [NSNull null]) ? pipelines[20] : nil;
+    w->gemm_f16_split_k = (pipelines[21] != [NSNull null]) ? pipelines[21] : nil;
     return FTQ_OK;
 }
 
@@ -555,6 +565,11 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
         c->f32StridedPadFwhtBatch = pipeline(c.get(), c->librarySafe, @"f32_strided_pad_fwht_batch");
         c->f32StridedPadFwhtScaleF16Batch = pipeline(c.get(), c->librarySafe, @"f32_strided_pad_fwht_scale_f16_batch");
         c->fwht128BatchF32CropStrided = pipeline(c.get(), c->librarySafe, @"fwht128_batch_f32_crop_strided");
+        if (c->hasTensor && [c->name isEqualToString:@"Apple M5 Ultra"]) {
+            Pipeline post = pipeline(c.get(), c->librarySafe, @"fwht128_split_k");
+            if (post && post.threadExecutionWidth == 32 && post.maxTotalThreadsPerThreadgroup >= 256)
+                c->fwht128SplitK = post;
+        }
         c->f32Copy2d = pipeline(c.get(), c->librarySafe, @"f32_copy_2d");
         c->moeFwhtPrePairsF32 = pipeline(c.get(), c->librarySafe, @"moe_fwht_pre_pairs_f32");
         c->moeFwhtPreUniqueF32 = pipeline(c.get(), c->librarySafe, @"moe_fwht_pre_unique_f32");

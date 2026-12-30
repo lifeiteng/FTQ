@@ -308,7 +308,7 @@ struct ftq_metal_ctx {
     ftq_metal_internal::Pipeline fwht, fwht16, fwhtColsF32, fwhtColsFromTToF16, f16ToF32Pad, f16ToF32PadFwht, fwht128F32ToF16,
                                  f32Pad, f32PadFwht, fwht128F32Crop, f32StridedPadFwhtBatch, f32StridedPadFwhtScaleF16Batch,
                                  f32StridedPadFwhtScaleI8Batch, f32StridedPadScaleI8Batch,
-                                 fwht128BatchF32CropStrided, f32Copy2d,
+                                 fwht128BatchF32CropStrided, fwht128SplitK, f32Copy2d,
                                  moeFwhtPrePairsF32, moeFwhtPreUniqueF32, moeGemmF32Pairs, moeFwhtPostPairsF32,
                                  moeZeroU32, moeHistPairs, moeScanEmitTiles, moeScatterPairs,
                                  moePrepSortedF16, moePrepSortedI8, moePrepSortedI8Norot,
@@ -359,7 +359,7 @@ struct ftq_metal_tensor {
     uint32_t lutEntries;
     ftq_metal_internal::Pipeline gemv_f16_fast, gemv_f32_opt[3], gemv_f32_opt_rot_in, gemv_f32_precise,
                                  gemv_f32_precise_f32_to_f16, gemv_f32_precise_f16_to_f32, gemv_f32_precise_f16_io,
-                                 gemm_f32_batch8, gemm_f16_mma, gemm_f16_tensor, gemm_w8a8_tensor,
+                                 gemm_f32_batch8, gemm_f16_mma, gemm_f16_tensor, gemm_f16_split_k, gemm_w8a8_tensor,
                                  decode_f32_stored, decode_f32_rot_in, decode_f32_stored_T, decode_f32_rot_in_T,
                                  decode_f16_stored, decode_f16_rot_in,
                                  precompute_i8_row_params, decode_i8_with_params;

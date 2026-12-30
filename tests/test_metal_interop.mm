@@ -33,6 +33,7 @@
 @property(nonatomic, strong) id<MTLComputeCommandEncoder> encoder;
 @property(nonatomic, readonly) id<MTLDevice> device;
 @property(nonatomic, readonly) unsigned dispatches;
+@property(nonatomic, readonly) NSUInteger maxDepth;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline;
 @end
 
@@ -41,6 +42,10 @@
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline {
     ++_dispatches;
     [self.encoder setComputePipelineState:pipeline];
+}
+- (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {
+    _maxDepth = std::max(_maxDepth, groups.depth);
+    [self.encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
 }
 - (id)forwardingTargetForSelector:(SEL)selector {
     return [self.encoder respondsToSelector:selector] ? self.encoder : [super forwardingTargetForSelector:selector];
@@ -330,6 +335,63 @@ int test_weighted_reduce_extreme_experts(id<MTLDevice> dev, ftq_metal_ctx *ctx, 
     return 0;
 }
 
+int test_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
+    if (![dev.name isEqualToString:@"Apple M5 Ultra"]) return 0;
+    constexpr unsigned n = 4096, k = 2560;
+    auto queue = [dev newCommandQueue];
+    auto x = [dev newBufferWithLength:129 * k * 4 options:MTLResourceStorageModeShared];
+    auto y = [dev newBufferWithLength:129 * n * 4 options:MTLResourceStorageModeShared];
+    for (unsigned i = 0; i < 129 * k; ++i)
+        static_cast<float *>(x.contents)[i] = std::sin(i * 0.013f) * (i / k == 64 ? 1e5f : 1.0f);
+    for (unsigned bits : {3u, 4u}) {
+        auto tensor = make_constant_tiles(n, k, 0.01f, 8u * bits);
+        tensor.fmt.flags = FTQ_FLAG_ROT_BOTH_128;
+        tensor.fmt.lut_kind = bits == 3 ? FTQ_LUT_INT8_1024 : FTQ_LUT_FP16_1024;
+        tensor.signs_in.assign(k / 8, 0x69);
+        tensor.signs_out.assign(n / 8, 0x36);
+        uint32_t seed = 71;
+        for (auto &v : tensor.payload) {
+            seed = seed * 1664525u + 1013904223u;
+            v = uint8_t(seed >> 24);
+        }
+        auto tv = tensor.view();
+        ftq_metal_tensor *w = nullptr;
+        MCHECK(ftq_metal_tensor_create(ctx, &tv, &w) == FTQ_OK, "split K bind");
+        for (unsigned m : {1u, 63u, 64u, 65u, 128u, 129u}) {
+            auto cb = [queue commandBuffer];
+            FTQTestEncoderSpy *spy = [FTQTestEncoderSpy new];
+            spy.encoder = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            auto cmd = ftq_cmd_metal((__bridge void *)cb, (__bridge void *)spy,
+                                     ftq_buf_null(), FTQ_CMD_MTL_CONCURRENT);
+            ftq_linear_op op;
+            ftq_linear_op_init(&op);
+            op.batch = m;
+            op.x_dtype = op.y_dtype = FTQ_DTYPE_F32;
+            op.x = ftq_buf_mtl((__bridge void *)x, 0, x.length);
+            op.y = ftq_buf_mtl((__bridge void *)y, 0, y.length);
+            op.prec_flags = FTQ_PREC_ALLOW_FP16;
+            MCHECK(ftq_linear(ctx, &cmd, w, &op) == FTQ_OK, "split K encode");
+            [spy.encoder endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            MCHECK(cb.status == MTLCommandBufferStatusCompleted, "split K complete");
+            MCHECK(spy.maxDepth == (m == 64 ? 5u : m > 64 && m <= 128 ? 4u : 1u), "split K grid depth");
+            std::vector<float> ref(n);
+            MCHECK(ftq_gemv_f32(&tv, static_cast<float *>(x.contents) + (m-1)*k, ref.data(), nullptr) == FTQ_OK,
+                   "split K last row reference");
+            double err = 0, norm = 0;
+            for (unsigned i = 0; i < n; ++i) {
+                double d = static_cast<float *>(y.contents)[(m-1)*n+i] - ref[i];
+                err += d*d;
+                norm += double(ref[i])*ref[i];
+            }
+            MCHECK(std::sqrt(err/norm) < .001, "split K last row relative L2");
+        }
+        ftq_metal_tensor_destroy(w);
+    }
+    return 0;
+}
+
 int test_borrowed_encoder_rebind(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     id<MTLCommandBuffer> cmd = [q commandBuffer];
@@ -383,6 +445,7 @@ int test_borrowed_encoder_rebind(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
  * shape on M5 Ultra), so it is bounded at 1e-2. Encode cost scales with cols, so tensors are 64 x 64 to keep the
  * section fast. */
 int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
+    if (test_dense_split_k(dev, ctx) != 0) return 1;
     int limit_failures = test_fp16_scale_extremes(dev, ctx, 1e30f, 1e-37f);
     limit_failures += test_fp16_scale_extremes(dev, ctx, 1e30f, 1e-39f);
     limit_failures += test_fp16_scale_extremes(dev, ctx, 1e30f, 0.0f);

@@ -2338,6 +2338,30 @@ kernel void fwht128_batch_f32_crop_strided(device const float *src [[buffer(0)]]
     }
 }
 
+// Each SIMD group owns a complete 128-column transform. Sum unscaled
+// partials first so cancellation precedes even very large row scales.
+kernel void fwht128_split_k(device const float *partials [[buffer(0)]], device float *dst [[buffer(1)]],
+                            device const uchar *signs [[buffer(2)]], constant uint4 &cfg [[buffer(3)]],
+                            constant ulong &ld_dst [[buffer(4)]], device const float *ws [[buffer(5)]],
+                            device const float *xs [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint m = group.y * 8u + sg;
+    if (m >= cfg.z) return;
+    const uint block = group.x * 128u;
+    const uint col = block + lane;
+    device const float *p = partials + m * cfg.y + col;
+    float4 v(p[0], p[32], p[64], p[96]);
+    for (uint k = 1; k < cfg.w; ++k) {
+        p += cfg.z * cfg.y;
+        v += float4(p[0], p[32], p[64], p[96]);
+    }
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) v[j] = scale_dot(v[j], ws[col + 32u * j], xs[m]);
+    v = fwht128_step_f32(v, lane) * load_fwht128_signs(signs, block, lane);
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) dst[ulong(m) * ld_dst + col + 32u * j] = v[j];
+}
+
 // 2D strided FP32 copy helper for overlapping src/dst in GEMM_F32.
 kernel void f32_copy_2d(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
                         constant uint2 &dims [[buffer(2)]], constant ulong2 &strides [[buffer(3)]],
