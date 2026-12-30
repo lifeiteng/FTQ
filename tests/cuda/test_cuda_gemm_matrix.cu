@@ -389,6 +389,42 @@ int ftq_test_cuda_gemm_matrix(void) {
             return 0;
         };
 
+        // Hit the Ada Split-K dispatch at the production shape, including a partial panel.
+        cudaDeviceProp prop{};
+        CCHECK(cudaGetDeviceProperties(&prop, 0) == cudaSuccess, "gemm_f16 device properties");
+        for (unsigned q3 : {24u, 32u}) {
+            auto st = make_synth_tensor(4096u, 2560u, q3,
+                q3 == 24 ? FTQ_LUT_FP16_1024 : FTQ_LUT_INT8_1024, 0.0f, -1, 1900u + q3);
+            auto &tv = st.view;
+            tv.fmt.flags = FTQ_FLAG_ROT_BOTH_128;
+            const uint32_t batch = q3 == 24 ? 65u : 128u;
+            const unsigned splits = ftq_cuda_internal::dual_fwht_splits(
+                prop.major, prop.minor, prop.multiProcessorCount, prop.l2CacheSize, tv.fmt, batch);
+            if (splits == 1) continue;
+            std::vector<uint8_t> in(2560 / 8, 0x5a), out(4096 / 8, 0xc3);
+            tv.signs_in = in.data();
+            tv.signs_out = out.data();
+            if (verify_gemm_f16(tv, batch, 0, 0, false) != 0) return 1;
+            ftq_weight *ct = nullptr;
+            CCHECK(bind_host_tensor(ctx, &tv, &ct) == FTQ_OK, "split_k bind");
+            ftq_linear_op op{};
+            ftq_linear_op_init(&op);
+            op.batch = batch;
+            op.x_dtype = op.y_dtype = FTQ_DTYPE_F16;
+            op.prec_flags = FTQ_PREC_ALLOW_FP16;
+            ftq_op_check_arg arg{};
+            ftq_op_check_arg_init(&arg, FTQ_OP_LINEAR);
+            arg.weight = ct;
+            arg.op_desc = &op;
+            ftq_op_requirements req{};
+            ftq_op_requirements_init(&req);
+            CCHECK(ftq_op_check(ctx, &arg, &req) == FTQ_OK && req.supported, "split_k query");
+            const size_t needed = ftq_cuda_internal::splitk_partial_bytes(batch, splits) +
+                size_t(batch) * 2560 * sizeof(uint16_t) + ((batch * 8u + 255u) & ~255u);
+            CCHECK(req.scratch_bytes >= needed, "split_k scratch covers partials, input and scales");
+            ftq_weight_destroy(ct);
+        }
+
         const uint16_t gemm_rates[] = {16u, 22u, 32u, 40u, 44u, 48u, 56u};
         const uint32_t batches[] = {1u, 2u, 3u, 4u, 5u, 8u, 9u, 16u, 19u, 32u, 35u};
         for (uint16_t q3 : gemm_rates) {

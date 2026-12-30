@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
-#include "ftq_cuda_internal.cuh"
+#include "ftq_cuda_splitk.cuh"
 
 using namespace ftq_cuda_internal;
 
@@ -276,6 +276,7 @@ __global__ void fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, unsi
 }
 
 // Batched rotated GEMM forward/backward helpers supporting arbitrary ld_x / ld_y strides without extra padding/slice launches.
+template<bool PackMMA = false>
 __global__ void fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
                                             uint16_t *dst_f16, unsigned batch, size_t blocks_per_row,
                                             const uint8_t *signs, const float *inv_scales) {
@@ -312,7 +313,14 @@ __global__ void fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, u
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
-            write_value(dst_blk + i, a[k] * 0.08838834764831844f);
+            uint16_t *out = dst_blk + i;
+            if constexpr (PackMMA) {
+                // Consecutive lanes of an m16n8k16 warp load both B registers as one uint2.
+                const size_t tile = (col_base + i) / 16u;
+                const unsigned pos = (i & 6u) * 2u + ((i & 8u) >> 2) + (i & 1u);
+                out = dst_f16 + (tile * batch + m) * 16u + pos;
+            }
+            write_value(out, a[k] * 0.08838834764831844f);
         }
     }
 }
@@ -729,6 +737,14 @@ ftq_status launch_fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, un
                                        cudaStream_t stream) {
     fwht_f32_to_f16_post<<<grid((blocks + 3u) / 4u), threads, 0, stream>>>(
         out_f32, y_f16, valid_rows, blocks, sign_blocks, signs);
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch,
+                            const uint8_t *signs, const float *inv_scales, cudaStream_t stream) {
+    constexpr unsigned blocks = splitk_k / 128;
+    fwht_f16_pad_copy_pre_batch<true><<<batch * blocks / 4, threads, 0, stream>>>(
+        x, splitk_k, splitk_k, dst, batch, blocks, signs, inv_scales);
     return status(cudaGetLastError());
 }
 

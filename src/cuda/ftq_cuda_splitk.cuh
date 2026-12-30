@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+#pragma once
+
+#include "ftq_cuda_f16_dispatch.h"
+#include "ftq_cuda_internal.cuh"
+
+namespace ftq_cuda_internal {
+
+ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch,
+                            const uint8_t *signs, const float *inv_scales, cudaStream_t stream);
+
+ftq_status launch_dual_fwht_splitk(Weights w, unsigned batch,
+                                   const uint16_t *x, const float *scales, float *partials,
+                                   const uint8_t *signs, uint16_t *y, cudaStream_t stream);
+
+} // namespace ftq_cuda_internal

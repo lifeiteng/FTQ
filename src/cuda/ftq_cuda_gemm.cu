@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
-#include "ftq_cuda_f16_dispatch.h"
-#include "ftq_cuda_internal.cuh"
+#include "ftq_cuda_splitk.cuh"
 
 using namespace ftq_cuda_internal;
 
@@ -1648,8 +1647,26 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
         return FTQ_ERROR_BAD_SHAPE;
     }
 
+    const bool eligible = allow_mma && !overlap && ld_x == ptrdiff_t(w->fmt.cols) &&
+                          ld_y == ptrdiff_t(w->fmt.rows) && !eff_arena->caller_unsized;
+    unsigned splits = eligible ? dual_fwht_splits(ctx->prop.major, ctx->prop.minor, ctx->sm_count,
+                                                  ctx->prop.l2CacheSize, w->fmt, batch) : 1u;
     void *tmp_raw = nullptr;
-    FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_bytes, &tmp_raw));
+    if (splits > 1u) {
+        const size_t partial_bytes = splitk_partial_bytes(batch, splits);
+        const auto st = eff_arena->alloc(partial_bytes + packed_bytes + scale_bytes, &tmp_raw);
+        if (st == FTQ_ERROR_SCRATCH_TOO_SMALL) {
+            // Preserve the old execution path for callers with a smaller workspace.
+            splits = 1u;
+        } else if (st != FTQ_OK) {
+            return st;
+        } else {
+            out_bytes = partial_bytes;
+        }
+    }
+    if (splits == 1u) {
+        FTQ_RETURN_IF_ERROR(eff_arena->alloc(total_bytes, &tmp_raw));
+    }
     uint8_t *cur = static_cast<uint8_t *>(tmp_raw);
     float *out = need_f32_out ? reinterpret_cast<float *>(cur) : nullptr;
     cur += out_bytes;
@@ -1664,6 +1681,11 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
         const size_t in_bpr = size_t(w->pc / 128u);
         FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f16(
             d_x, ld_x, nx, batch, kFp16FwhtInputLimit, scales, inv_scales, stream));
+        if (splits > 1u) {
+            FTQ_RETURN_IF_ERROR(launch_splitk_pre(d_x, packed, batch, w->signs_in_ptr, inv_scales, stream));
+            return launch_dual_fwht_splitk(w->view(), batch, packed, scales, out,
+                                           w->signs_out_ptr, d_y, stream);
+        }
         FTQ_RETURN_IF_ERROR(launch_fwht_f16_pad_copy_pre_batch(
             d_x, ld_x, nx, packed, batch, in_bpr, w->signs_in_ptr, inv_scales, stream));
         input = packed;

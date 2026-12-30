@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_internal.cuh"
+#include "ftq_cuda_f16_dispatch.h"
 #include "ftq_cuda_moe_prefill_fast.cuh"
 
 using namespace ftq_cuda_internal;
@@ -1760,6 +1761,18 @@ static ftq_status validate_linear_op(
             ftq_internal::ranges_overlap(cuda_buf_ptr<const void>(op->x), out->span_x_bytes,
                                          cuda_buf_ptr<const void>(op->y), out->span_y_bytes)) {
             est_ws += align256_up(size_t(op->batch) * size_t(w->pr) * sizeof(float));
+        }
+        if (direct_f16 && want_fp16 && exec_mode != FTQ_EXEC_DECODE &&
+            out->eff_x_stride_bytes == ptrdiff_t(w->fmt.cols * sizeof(uint16_t)) &&
+            out->eff_y_stride_bytes == ptrdiff_t(w->fmt.rows * sizeof(uint16_t))) {
+            const auto splits = dual_fwht_splits(ctx->prop.major, ctx->prop.minor, ctx->sm_count,
+                                                  ctx->prop.l2CacheSize, w->fmt, op->batch);
+            if (splits > 1u) {
+                const size_t split_ws = splitk_partial_bytes(op->batch, splits) +
+                    align256_up(size_t(op->batch) * w->pc * sizeof(uint16_t)) +
+                    align256_up(size_t(op->batch) * 2u * sizeof(float));
+                est_ws = std::max(est_ws, split_ws);
+            }
         }
         (void)direct_i8;
         out->scratch_bytes = est_ws;
