@@ -48,6 +48,35 @@ with ftq.open_reader("model.ftq.safetensors") as r:
     y = t2.gemv(np.ones(256, dtype=np.float32))
 ```
 
+## Offline fitting for native 16 × 16 weights
+
+`ftq.encode_native_fit` accepts a floating point PyTorch matrix with both
+dimensions divisible by 16 at 3 or 4 bpw. It uses FP16 row scales and the
+FP16 pair table with 1024 entries. It leaves both rotations off. The existing
+`encode` and `encode_torch` defaults are unchanged.
+
+```python
+import torch
+import ftq
+
+w = torch.randn(32, 64)
+t = ftq.encode_native_fit(w, 4, cuts=2, rounds=2)
+decoded = ftq.from_bytes(t.to_bytes()).decode()
+```
+
+The search starts from a two-pass FP16-table encoding, tries cyclic starts
+per tile, alternates trellis search with rounded row-scale fitting, and
+selects a single fine step for the matrix. With the default settings, the
+step candidates include a least-squares estimate and factors 0.995 and
+1.005 times the nominal step. Set `delta_factors=()` to disable the step
+search. The original two-pass encoding wins any tie in decoded squared error.
+
+Use `tune_lut=True` to try a signed least-squares update of the table.
+If selected, the usual custom-table section adds 4096 bytes and may affect
+backend selection or table sharing across projections. The encoder runs on
+the input device unless `device` is specified. Final verification uses the
+native CPU decoder. Extra search and verification increase offline cost.
+
 ## Licensing
 
 Dual-licensed under **GNU AGPL-3.0-only** (with the additional attribution requirement in `NOTICE`) or a **Commercial License**. See `LICENSE` and `NOTICE` included in this distribution.

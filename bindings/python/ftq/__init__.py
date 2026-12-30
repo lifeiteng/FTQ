@@ -2494,6 +2494,13 @@ def encode(
     return Tensor(fmt, payload, scales, lut=lut, signs_in=signs_in, signs_out=signs_out, row_meta=row_meta)
 
 
+def encode_native_fit(*args, **kwargs) -> Tensor:
+    """Offline multi-start fitting for unrotated 16x16 FTQ1 tensors at 3 or 4 bpw."""
+    from .native_fit import encode_native_fit as _encode
+
+    return _encode(*args, **kwargs)
+
+
 def encode_torch(*args, **kwargs) -> Tensor:
     """Lazy wrapper around `ftq.torch_encode.encode_torch` (PyTorch + Triton/MPS GPU encoder)."""
     from .torch_encode import encode_torch as _encode_torch
@@ -3005,6 +3012,7 @@ __all__ = [
     "from_bytes",
     "encode",
     "encode_torch",
+    "encode_native_fit",
 ]
 
 
