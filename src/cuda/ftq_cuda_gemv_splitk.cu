@@ -9,13 +9,17 @@ namespace {
 // Each warp rotates 128 input values. Contiguous groups of four elements
 // keep the two lowest butterfly stages in registers. Preserve the FP32
 // intermediate range even for inputs close to the largest finite half.
+template<bool PackedSign>
 __device__ __forceinline__ float4 rotate_input(const uint16_t *x, const uint8_t *signs, unsigned lane) {
     const unsigned mask = signs[lane / 2] >> (4 * (lane % 2));
     const uint2 v = reinterpret_cast<const uint2 *>(x)[lane];
     const float2 lo = __half22float2(as_half2(v.x)), hi = __half22float2(as_half2(v.y));
     float a[4] = {lo.x, lo.y, hi.x, hi.y};
     #pragma unroll
-    for (int i = 0; i < 4; i++) if ((mask >> i) & 1) a[i] = -a[i];
+    for (int i = 0; i < 4; i++) {
+        if constexpr (PackedSign) a[i] = x_sign_bit<0>(a[i], mask >> i);
+        else if ((mask >> i) & 1) a[i] = -a[i];
+    }
     butterfly(a[0], a[1]);
     butterfly(a[2], a[3]);
     butterfly(a[0], a[2]);
@@ -32,18 +36,25 @@ __device__ __forceinline__ float4 rotate_input(const uint16_t *x, const uint8_t 
     return make_float4(a[0] * scale, a[1] * scale, a[2] * scale, a[3] * scale);
 }
 
-// A CTA shares the LUT and rotated input across two adjacent 16-row tiles.
+// Five 16-row tiles per CTA give Down exactly one CTA per SM on the 4090.
+// Gate and Up use the same layout with two extra masked tiles at the end.
+// Other shapes keep two tiles per CTA.
 // The K stride follows the original GEMV warp order, so the second kernel
 // can reduce the FP32 planes in that same order without global atomics.
-template<int FB, unsigned PlanesK, unsigned Iterations>
-__global__ void __launch_bounds__(256) gemv_partials(
+template<int FB, unsigned PlanesK, unsigned Iterations, unsigned Tiles>
+__global__ void __launch_bounds__(128 * Tiles) gemv_partials(
     Weights w, const uint16_t *x, const uint8_t *signs, float *out, unsigned rows) {
+    static_assert(Tiles == 2 || (Tiles == 5 && FB == 2));
     constexpr unsigned warps = 4;
+    constexpr bool wide = Tiles == 5;
     const unsigned tid = threadIdx.x, lane = tid % 32, r = lane % 16;
-    const unsigned tr = blockIdx.x * 2 + tid / 128;
+    const unsigned tr = blockIdx.x * Tiles + tid / 128;
+    // All warps participate in staging. Inactive warps may only prefetch
+    // from an existing tile and exit after the CTA barrier.
+    const bool tail = wide && PlanesK == 8 && tr >= rows / 16;
     const unsigned warp = (tid / 32) % warps;
     const unsigned plane = blockIdx.y * warps + warp;
-    const auto *row = reinterpret_cast<const uint32_t *>(w.payload + tr * w.tile_row_pitch_bytes);
+    const auto *row = reinterpret_cast<const uint32_t *>(w.payload + (tail ? 0 : tr) * w.tile_row_pitch_bytes);
     // Issue the first payload reads before rotating the input. Keep one
     // pair in flight during each dot product without staging the entire row.
     auto load = [&](unsigned i, unsigned &state, unsigned &codes) {
@@ -56,18 +67,24 @@ __global__ void __launch_bounds__(256) gemv_partials(
     unsigned current, codes;
     load(0, current, codes);
     __shared__ uint4 lut[256];
-    __shared__ float2 fine[16];
+    using FinePair = std::conditional_t<wide, __half2, float2>;
+    __shared__ FinePair fine[16];
     __shared__ float4 input[Iterations][32];
-    lut[tid] = reinterpret_cast<const uint4 *>(w.lut_h2)[tid];
+    if (!wide || tid < 256) lut[tid] = reinterpret_cast<const uint4 *>(w.lut_h2)[tid];
     if constexpr (FB == 2) {
-        if (tid < 16) fine[tid] = make_float2(4.f + float(tid % 4), 4.f + float(tid / 4));
+        if (tid < 16) {
+            const float a = 4.f + float(tid % 4), b = 4.f + float(tid / 4);
+            if constexpr (wide) fine[tid] = __floats2half2_rn(a, b);
+            else fine[tid] = make_float2(a, b);
+        }
     }
     #pragma unroll
-    for (unsigned i = tid / 32; i < Iterations; i += 8) {
+    for (unsigned i = tid / 32; i < Iterations; i += Tiles * warps) {
         const unsigned offset = blockIdx.y * 128 + i * PlanesK * 32;
-        input[i][lane] = rotate_input(x + offset, signs + offset / 8, lane);
+        input[i][lane] = rotate_input<wide>(x + offset, signs + offset / 8, lane);
     }
     __syncthreads();
+    if (tail) return;
 
     float coarse = 0, low = 0, high = 0;
     w.lut_shift = 21;
@@ -76,7 +93,8 @@ __global__ void __launch_bounds__(256) gemv_partials(
     for (unsigned i = 0; i < Iterations; i++) {
         const unsigned curr = current, word = codes;
         if (i + 1 < Iterations) load(i + 1, current, codes);
-        const unsigned prev = __shfl_sync(full, curr, (lane & 16) | ((r - 1) & 15));
+        const unsigned prev = wide ? __shfl_sync(full, curr, (lane - 1) & 15, 16)
+                                   : __shfl_sync(full, curr, (lane & 16) | ((r - 1) & 15));
         unsigned states[8];
         #pragma unroll
         for (int j = 0; j < 8; j++) states[j] = __funnelshift_r(curr, prev, 28 - 4 * j) & 65535;
@@ -100,7 +118,12 @@ __global__ void __launch_bounds__(256) gemv_partials(
             float a = 0, b = 0;
             #pragma unroll
             for (int j = 0; j < 8; j++) {
-                const float2 f = fine[(word >> (4 * j)) & 15];
+                const auto pair = fine[(word >> (4 * j)) & 15];
+                // The biased integers 4..7 are exact in half. Expand before
+                // the FP32 multiply-adds to preserve the original dot order.
+                float2 f;
+                if constexpr (wide) f = __half22float2(pair);
+                else f = pair;
                 a = fmaf(f.x, pairs[j].x, a);
                 b = fmaf(f.y, pairs[j].y, b);
             }
@@ -141,9 +164,12 @@ template<unsigned PlanesK, unsigned K>
 ftq_status run_gemv(const ftq_cuda_tensor *w, const uint16_t *x, uint16_t *y,
                     float *partials, cudaStream_t stream) {
     static_assert(K % (32 * PlanesK) == 0 && PlanesK % 4 == 0);
-    const dim3 grid(w->pr / 32, PlanesK / 4);
     auto launch = [&](auto fb) {
-        gemv_partials<decltype(fb)::value, PlanesK, K / (32 * PlanesK)><<<grid, 256, 0, stream>>>(
+        constexpr int bits = decltype(fb)::value;
+        constexpr unsigned tiles = bits == 2 && (K == 9728 || (K == 2560 && PlanesK == 8)) ? 5 : 2;
+        constexpr unsigned height = 16 * tiles;
+        const dim3 grid((w->pr + height - 1) / height, PlanesK / 4);
+        gemv_partials<bits, PlanesK, K / (32 * PlanesK), tiles><<<grid, 128 * tiles, 0, stream>>>(
             w->view(), x, w->signs_in_ptr, partials, w->pr);
     };
     if (w->fixed.fine_bits == 1) launch(std::integral_constant<int, 1>{});
