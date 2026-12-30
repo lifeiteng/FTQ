@@ -1679,13 +1679,14 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
     if (packed) {
         float *inv_scales = scales + batch;
         const size_t in_bpr = size_t(w->pc / 128u);
-        FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f16(
-            d_x, ld_x, nx, batch, kFp16FwhtInputLimit, scales, inv_scales, stream));
         if (splits > 0u) {
-            FTQ_RETURN_IF_ERROR(launch_splitk_pre(d_x, packed, batch, nx, w->signs_in_ptr, inv_scales, stream));
+            FTQ_RETURN_IF_ERROR(launch_splitk_pre(
+                d_x, packed, batch, nx, w->signs_in_ptr, kFp16FwhtInputLimit, scales, stream));
             return launch_dual_fwht_splitk(w->view(), batch, w->fmt.rows, packed, scales, out,
                                            w->signs_out_ptr, d_y, stream);
         }
+        FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f16(
+            d_x, ld_x, nx, batch, kFp16FwhtInputLimit, scales, inv_scales, stream));
         FTQ_RETURN_IF_ERROR(launch_fwht_f16_pad_copy_pre_batch(
             d_x, ld_x, nx, packed, batch, in_bpr, w->signs_in_ptr, inv_scales, stream));
         input = packed;

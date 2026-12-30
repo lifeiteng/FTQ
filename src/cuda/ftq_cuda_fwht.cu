@@ -275,6 +275,37 @@ __global__ void fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, unsi
     }
 }
 
+// Magnitudes of binary16 numbers have the same ordering as their unsigned
+// bits. A non-finite value outranks all finite values and selects unit scale.
+template<unsigned Threads>
+__global__ void packed_row_scales(const uint4 *x, unsigned vectors, float limit,
+                                  float *scales, float *inv_scales) {
+    __shared__ unsigned warp_max[Threads / 32];
+    const unsigned tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    unsigned p = 0;
+    for (unsigned i = tid; i < vectors; i += Threads) {
+        const uint4 v = x[blockIdx.x * vectors + i];
+        constexpr unsigned mask = 0x7fff7fffu;
+        const unsigned lo = __vmaxu2(v.x & mask, v.y & mask);
+        const unsigned hi = __vmaxu2(v.z & mask, v.w & mask);
+        p = __vmaxu2(p, __vmaxu2(lo, hi));
+    }
+    unsigned peak = max(p & 0xffffu, p >> 16);
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) peak = max(peak, __shfl_xor_sync(full, peak, d));
+    if (!lane) warp_max[warp] = peak;
+    __syncthreads();
+    if (!warp) {
+        peak = lane < Threads / 32 ? warp_max[lane] : 0;
+        #pragma unroll
+        for (int d = Threads / 64; d; d >>= 1) peak = max(peak, __shfl_xor_sync(full, peak, d));
+        if (!lane) {
+            const float amax = __half2float(__ushort_as_half(static_cast<unsigned short>(peak)));
+            fp16_row_scale_from_amax(amax, limit, scales[blockIdx.x], inv_scales[blockIdx.x]);
+        }
+    }
+}
+
 // Four adjacent input elements per lane. After the first two butterflies,
 // exchange half2 pairs across eight columns for the MMA B registers.
 __global__ void pack_two_k_tiles(const uint16_t *x, uint16_t *dst, unsigned batch,
@@ -783,7 +814,16 @@ ftq_status launch_fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, un
 }
 
 ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch, unsigned cols,
-                            const uint8_t *signs, const float *inv_scales, cudaStream_t stream) {
+                            const uint8_t *signs, float limit, float *scales, cudaStream_t stream) {
+    float *inv_scales = scales + batch;
+    if (splitk_pairs_k(cols) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+        packed_row_scales<256><<<batch, 256, 0, stream>>>(
+            reinterpret_cast<const uint4 *>(x), cols / 8, limit, scales, inv_scales);
+        FTQ_RETURN_IF_ERROR(status(cudaGetLastError()));
+    } else {
+        FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f16(
+            x, cols, cols, batch, limit, scales, inv_scales, stream));
+    }
     const unsigned blocks = cols / 128;
     if (splitk_pairs_k(cols)) {
         pack_two_k_tiles<<<dim3(blocks / 4, batch), 128, 0, stream>>>(x, dst, batch, signs, inv_scales);

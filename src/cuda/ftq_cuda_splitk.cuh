@@ -14,7 +14,7 @@ constexpr bool splitk_pairs_k(unsigned cols) {
 }
 
 ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch, unsigned cols,
-                            const uint8_t *signs, const float *inv_scales, cudaStream_t stream);
+                            const uint8_t *signs, float limit, float *scales, cudaStream_t stream);
 
 ftq_status launch_dual_fwht_splitk(Weights w, unsigned batch, unsigned rows,
                                    const uint16_t *x, const float *scales, float *partials,
