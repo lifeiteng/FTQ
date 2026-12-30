@@ -506,8 +506,8 @@ def build_latency_svg(model: str, panels: List[Tuple[str, Dict]], theme: Dict[st
         text(24, y, "13 GGUF types require fallback at K=1152 and are excluded.", 14, 700)
         y += 24
     text(24, y, "Each format is timed independently. Effective bpw includes quantization metadata.", 13, color="muted")
-    text(24, y+23, "GPU-EXACT · 2 passes · Gaussian weights · 256 MiB cold cache · minimum of 20 runs · Prefill accuracy was not measured.", 13)
-    text(24, y+46, "* Historical PRO 6000 measurements use 10 iterations. See benchmarks/README.md for build versions and raw timings.", 13, color="muted")
+    text(24, y+23, "GPU-EXACT · 2 passes · Gaussian weights · 256 MiB working-set target · minimum of 20 runs · Prefill accuracy was not measured.", 13)
+    text(24, y+46, "See benchmarks/README.md for build versions, timing details and raw measurements.", 13, color="muted")
     out.append("</svg>")
     return "\n".join(out)
 
@@ -540,7 +540,7 @@ def main() -> None:
         ("RTX 4090 · CUDA", "cuda_4090"),
         ("M5 Ultra · Metal run 1", "metal_m5ultra"),
         ("M5 Ultra · Metal run 2", "metal_m5ultra_repeat"),
-        ("PRO 6000 · CUDA *", "cuda_pro6000"),
+        ("PRO 6000 · CUDA", "cuda_pro6000"),
     ]
     for key, model, suffix in [("qwen4", "Qwen4-35B-A3B", ""), ("inkling2", "Inkling-2-Mini", "-inkling2")]:
         panels = [(label, parse_bench_file(rdir / f"{prefix}_{key}.txt")) for label, prefix in devices]

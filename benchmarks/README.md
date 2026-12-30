@@ -23,9 +23,11 @@ Concise benchmark suite comparing FTQ against GGUF quantization formats at their
 | RTX 4090 | [Log](results/cuda_4090_qwen4.txt) | [Log](results/cuda_4090_inkling2.txt) |
 | M5 Ultra run 1 | [Log](results/metal_m5ultra_qwen4.txt) | [Log](results/metal_m5ultra_inkling2.txt) |
 | M5 Ultra run 2 | [Log](results/metal_m5ultra_repeat_qwen4.txt) | [Log](results/metal_m5ultra_repeat_inkling2.txt) |
-| Historical PRO 6000 | [Log](results/cuda_pro6000_qwen4.txt) | [Log](results/cuda_pro6000_inkling2.txt) |
+| RTX PRO 6000 | [Log](results/cuda_pro6000_qwen4.txt) | [Log](results/cuda_pro6000_inkling2.txt) |
 
-**Timing setup.** FTQ `f9c118e`, llama.cpp `4e8364014` on RTX 4090 and `e37a0d101` on M5 Ultra. Each run uses one process, four host threads and the original two-pass GPU-EXACT Gaussian blobs with Hadamard disabled. The tables show minimum latency over 20 iterations with a 256 MiB cache flush. CUDA uses `GGML_CUDA_FTQ_W8A8=1`. Both Metal runs are shown to expose timing variation. The historical PRO 6000 column retains llama.cpp `227485738` and 10 iterations.
+**Timing setup.** Both NVIDIA devices use FTQ `5a2598e` with llama.cpp `4e8364014`. M5 Ultra uses FTQ `f9c118e` with llama.cpp `e37a0d101`. Each run uses one process, four host threads and the original two-pass GPU-EXACT Gaussian blobs with Hadamard disabled. The tables show minimum latency over 20 iterations with a 256 MiB target for the active weight set. The harness limits weight copies to 16 for decode and 3 for prefill, subject to available memory. CUDA uses `GGML_CUDA_FTQ_W8A8=1`. Both Metal runs are shown to expose timing variation.
+
+**Qwen4 prefill outlier.** Native GGUF IQ1_M takes 335.6 ms on RTX 4090 and 415.1 ms on RTX PRO 6000. In a separate RTX 4090 trace, IQ1_M repeatedly dequantized expert weights to FP16 and launched small GEMMs. IQ1_S used the quantized matrix kernel. The CUDA backend at this revision has no IQ1_M case in its grouped MMQ dispatch. Both measurements remain in the table. Profiling runs are excluded from the timings.
 
 These synthetic workloads use M=1 and M=512. The earlier logs used different builds of both libraries. Timing differences across snapshots cannot isolate a kernel change.
 
@@ -75,7 +77,7 @@ cmake --build benchmarks/build -j 4
 The commands below use the current 32-pass default. To reproduce the earlier timing setup, add `--refine-iters 2` to both preparation commands. The benchmark's `--iters` controls timing repetitions independently. Add `--hadamard` to enable FWHT-128.
 
 ```bash
-# On the recorded CUDA host, physical device 1 is the RTX 4090. Omit these exports on Metal.
+# On the recorded CUDA host, select device 1 for RTX 4090 or 0 for RTX PRO 6000. Omit these exports on Metal.
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 GGML_CUDA_FTQ_W8A8=1
 PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py --force \
   --model qwen4 --out-dir benchmarks/.cache/qwen4_exact --dist gaussian

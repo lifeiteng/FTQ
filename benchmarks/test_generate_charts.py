@@ -23,9 +23,14 @@ class NativeComparisonTests(unittest.TestCase):
                 paths.add(path)
                 self.assertIn(path, latency)
                 labels = [el.text for el in ET.parse(root / path).findall(".//{*}text")]
-                self.assertTrue(any("Historical PRO 6000" in label for label in labels))
+                self.assertIn("PRO 6000 · CUDA", labels)
+                self.assertFalse(any("10 iterations" in label for label in labels))
                 for i, device in enumerate(devices):
-                    data = charts.parse_bench_file(self.results / f"{device}_{key}.txt")
+                    log = self.results / f"{device}_{key}.txt"
+                    if device == "cuda_pro6000":
+                        self.assertIn("NVIDIA RTX PRO 6000", log.read_text())
+                        self.assertIn("| Format", log.read_text())
+                    data = charts.parse_bench_file(log)
                     for row in data["ftq"] + data["gguf"]:
                         start = labels.index(row["name"]) + 2 + i * 2
                         self.assertEqual(labels[start:start+2], [f"{row['decode']:.2f}", f"{row['prefill']:.1f}"])
@@ -51,20 +56,24 @@ class NativeComparisonTests(unittest.TestCase):
                 charts.build_bitrates_svg(rates[:-1], qwen["gguf"], theme)
 
     def test_legacy_fallbacks_do_not_affect_metrics(self):
-        source = self.results / "cuda_pro6000_inkling2.txt"
+        source = self.results / "cuda_4090_inkling2.txt"
         expected = charts.parse_bench_file(source)
         self.assertEqual(len(expected["ftq"]), 13)
         self.assertEqual({r["name"] for r in expected["gguf"]}, {"Q4_0", "IQ4_NL", "Q5_0", "Q8_0"})
-        lines = source.read_text().splitlines()
-        count = 0
-        for i, line in enumerate(lines):
-            cells = line.strip("|").split("|")
-            if cells[0].strip() in charts.INKLING_FALLBACKS:
-                for j in (2, 4, 6, 7, 9, 11, 12, 14):
-                    cells[j] = "invalid"
-                lines[i] = "|" + "|".join(cells) + "|"
-                count += 1
-        self.assertEqual(count, 13)
+        # Recreate the legacy paired layout without depending on obsolete timing logs.
+        lines = ["Benchmark: Inkling-2-Mini"]
+        fallbacks = iter(sorted(charts.INKLING_FALLBACKS))
+        for line in source.read_text().splitlines():
+            if not line.startswith("|") or "Format" in line:
+                continue
+            name, bpw, sqnr, err, decode, prefill = line.strip("|").split("|")
+            if name.strip().startswith("FTQ_"):
+                fields = [next(fallbacks), name, "invalid", bpw, "invalid", sqnr, "invalid",
+                          "invalid", err, "invalid", decode, "invalid", "invalid", prefill, "invalid"]
+                lines.append("|" + "|".join(fields) + "|")
+            else:
+                lines.append(line)
+        self.assertIsNone(next(fallbacks, None))
         with TemporaryDirectory() as tmp:
             p = Path(tmp) / "legacy.txt"
             p.write_text("\n".join(lines))

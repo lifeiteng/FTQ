@@ -56,7 +56,7 @@ Each row shows the measured storage cost and latency of one native format. These
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speedup-vs-gguf-dark.svg">
-  <img alt="Qwen4 core-layer timings on RTX 4090 and M5 Ultra, with historical PRO 6000 results" src="docs/assets/speedup-vs-gguf-light.svg" width="100%">
+  <img alt="Qwen4 core-layer timings on RTX 4090, M5 Ultra and RTX PRO 6000" src="docs/assets/speedup-vs-gguf-light.svg" width="100%">
 </picture>
 
 **Timing scope.** Decode uses M=1. Prefill uses M=512 and has timing data only. Both Metal runs are shown to make run-to-run variation visible.
@@ -71,7 +71,7 @@ Each row shows the measured storage cost and latency of one native format. These
 
 </details>
 
-[Raw results, build versions and methodology](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) · RTX 4090 and M5 Ultra use a 256 MiB cold cache and the minimum of 20 iterations. The PRO 6000 column uses an older build and 10 iterations.
+[Raw results, build versions and methodology](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) · All devices use a 256 MiB working-set target and report the minimum of 20 iterations.
 
 ---
 
