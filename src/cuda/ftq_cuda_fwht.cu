@@ -308,22 +308,10 @@ __global__ void packed_row_scales(const uint4 *x, unsigned vectors, float limit,
 
 // Four adjacent input elements per lane. After the first two butterflies,
 // exchange half2 pairs across eight columns for the MMA B registers.
-__global__ void pack_two_k_tiles(const uint16_t *x, uint16_t *dst, unsigned batch,
-                                 const uint8_t *signs, const float *inv_scales) {
-    const unsigned m = blockIdx.y, sb = blockIdx.x * 4 + threadIdx.x / 32;
+__device__ __forceinline__ void rotate_pack_pair(float (&a)[4], uint16_t *dst, unsigned batch,
+                                                  unsigned m, unsigned sb, const uint8_t *signs, float inv) {
     const unsigned lane = threadIdx.x % 32;
-    const auto *src = x + (m * gridDim.x * 4 + sb) * 128 + lane * 4;
-    const float inv = inv_scales[m];
     const unsigned mask = signs[sb * 16 + lane / 2] >> (4 * (lane & 1));
-    float a[4];
-    if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0) {
-        const auto v = *reinterpret_cast<const uint2 *>(src);
-        const auto lo = __half22float2(as_half2(v.x)), hi = __half22float2(as_half2(v.y));
-        a[0] = lo.x; a[1] = lo.y; a[2] = hi.x; a[3] = hi.y;
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) a[i] = read_value(src[i]);
-    }
     #pragma unroll
     for (int i = 0; i < 4; ++i) a[i] *= (mask >> i) & 1u ? -inv : inv;
     butterfly(a[0], a[1]);
@@ -346,6 +334,66 @@ __global__ void pack_two_k_tiles(const uint16_t *x, uint16_t *dst, unsigned batc
     const unsigned t = (lane & 1) * 2 + ((lane >> 1) & 1);
     reinterpret_cast<uint2 *>(dst)[(pair * batch + m) * 8 + t * 2 + ((lane >> 2) & 1)] =
         lane & 2 ? make_uint2(other, hi) : make_uint2(lo, other);
+}
+
+__global__ void pack_two_k_tiles(const uint16_t *x, uint16_t *dst, unsigned batch,
+                                 const uint8_t *signs, const float *inv_scales) {
+    const unsigned m = blockIdx.y, sb = blockIdx.x * 4 + threadIdx.x / 32;
+    const unsigned lane = threadIdx.x % 32;
+    const auto *src = x + (m * gridDim.x * 4 + sb) * 128 + lane * 4;
+    const float inv = inv_scales[m];
+    float a[4];
+    if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0) {
+        const auto v = *reinterpret_cast<const uint2 *>(src);
+        const auto lo = __half22float2(as_half2(v.x)), hi = __half22float2(as_half2(v.y));
+        a[0] = lo.x; a[1] = lo.y; a[2] = hi.x; a[3] = hi.y;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) a[i] = read_value(src[i]);
+    }
+    rotate_pack_pair(a, dst, batch, m, sb, signs, inv);
+}
+
+// Keep one row in registers across the absmax reduction and rotation.
+// Every warp computes the same reciprocal so only the output scale needs
+// to survive the kernel. A partial last iteration contains whole warps.
+template<unsigned K, unsigned Threads>
+__global__ void scale_and_pack_pairs(const uint2 *x, uint16_t *dst, unsigned batch,
+                                     const uint8_t *signs, float limit, float *scales) {
+    static_assert(K % 128 == 0 && Threads % 32 == 0 && Threads <= 1024);
+    constexpr unsigned vectors = K / 4;
+    constexpr unsigned items = (vectors + Threads - 1) / Threads;
+    const unsigned m = blockIdx.x, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    __shared__ unsigned warp_max[Threads / 32];
+    uint2 input[items];
+    unsigned p = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < items; ++i) {
+        const unsigned pos = tid + i * Threads;
+        const uint2 v = pos < vectors ? x[m * vectors + pos] : make_uint2(0, 0);
+        input[i] = v;
+        p = __vmaxu2(p, __vmaxu2(v.x & 0x7fff7fffu, v.y & 0x7fff7fffu));
+    }
+    unsigned peak = max(p & 0xffffu, p >> 16);
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) peak = max(peak, __shfl_xor_sync(full, peak, d));
+    if (!lane) warp_max[warp] = peak;
+    __syncthreads();
+    peak = lane < Threads / 32 ? warp_max[lane] : 0;
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) peak = max(peak, __shfl_xor_sync(full, peak, d));
+    float scale, inv;
+    fp16_row_scale_from_amax(__half2float(__ushort_as_half(static_cast<unsigned short>(peak))), limit, scale, inv);
+    if (!tid) scales[m] = scale;
+    #pragma unroll
+    for (unsigned i = 0; i < items; ++i) {
+        const unsigned sb = warp + i * (Threads / 32);
+        if (sb >= K / 128) break;
+        const auto lo = __half22float2(as_half2(input[i].x));
+        const auto hi = __half22float2(as_half2(input[i].y));
+        float a[4] = {lo.x, lo.y, hi.x, hi.y};
+        rotate_pack_pair(a, dst, batch, m, sb, signs, inv);
+    }
 }
 
 // Batched rotated GEMM forward/backward helpers supporting arbitrary ld_x / ld_y strides without extra padding/slice launches.
@@ -815,6 +863,20 @@ ftq_status launch_fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, un
 
 ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch, unsigned cols,
                             const uint8_t *signs, float limit, float *scales, cudaStream_t stream) {
+    if ((reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
+        const auto *vectors = reinterpret_cast<const uint2 *>(x);
+        if (cols == 4096) {
+            if (batch <= 64)
+                scale_and_pack_pairs<4096, 1024><<<batch, 1024, 0, stream>>>(vectors, dst, batch, signs, limit, scales);
+            else
+                scale_and_pack_pairs<4096, 512><<<batch, 512, 0, stream>>>(vectors, dst, batch, signs, limit, scales);
+            return status(cudaGetLastError());
+        }
+        if (cols == 9728 && batch >= 64 && batch <= 128) {
+            scale_and_pack_pairs<9728, 1024><<<batch, 1024, 0, stream>>>(vectors, dst, batch, signs, limit, scales);
+            return status(cudaGetLastError());
+        }
+    }
     float *inv_scales = scales + batch;
     if (splitk_pairs_k(cols) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
         packed_row_scales<256><<<batch, 256, 0, stream>>>(
