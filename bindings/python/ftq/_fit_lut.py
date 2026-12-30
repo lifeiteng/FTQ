@@ -19,12 +19,14 @@ def refine_lut(
     lut: torch.Tensor,
     *,
     fine_bits: int,
+    round_to_half: bool = True,
 ) -> torch.Tensor:
     """Fit a candidate FP16_1024 LUT from fixed native tile assignments.
 
     Inputs use the stored matrix orientation, row-major 16×16 tiles,
     and no padding. The caller can re-encode with the candidate LUT and
-    compare decoded error with the original wire.
+    compare decoded error with the original wire. Iterative optimizers may
+    keep an FP32 master copy and round only when constructing a wire.
     """
     if weights.ndim != 2 or any(dim == 0 or dim % 16 for dim in weights.shape):
         raise ValueError("LUT refinement requires nonempty 16×16-aligned weights")
@@ -77,4 +79,5 @@ def refine_lut(
     divisor = denominator[:, None] + penalty
     fitted = (numerator + penalty * original) / divisor.clamp_min(torch.finfo(acc_dtype).tiny)
     fitted = torch.where((denominator[:, None] > 0) & torch.isfinite(fitted), fitted, original)
-    return fitted.clamp(0, torch.finfo(torch.float16).max).to(torch.float16)
+    dtype = torch.float16 if round_to_half else torch.float32
+    return fitted.clamp(0, torch.finfo(torch.float16).max).to(dtype)

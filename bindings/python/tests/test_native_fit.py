@@ -105,6 +105,28 @@ class NativeFitTest(unittest.TestCase):
             self.assertLessEqual(new, old)
             np.testing.assert_array_equal(polished.decode()[0], 0)
 
+    def test_tensor_training_retains_native_incumbent(self):
+        w = self.weights()[:16].clone()
+        w[1, 8:12] *= 12
+        for bits in (3, 4):
+            opts = dict(device="cpu", tune_lut=True, cuts=1, rounds=1, polish_rounds=1)
+            previous = ftq.encode_native_fit(w, bits, **opts)
+            learned = ftq.encode_native_fit(w, bits, tensor_rounds=3, **opts)
+            old = self.assert_native_wire(previous.to_bytes(), w, bits, custom_allowed=True)
+            new = self.assert_native_wire(learned.to_bytes(), w, bits, custom_allowed=True)
+            self.assertLessEqual(new, old)
+            np.testing.assert_array_equal(learned.decode()[0], 0)
+            self.assertTrue(learned.fmt.flags & ftq.FTQ_FLAG_CUSTOM_LUT)
+            self.assertLess(new, old)
+
+    def test_tensor_training_options(self):
+        w = self.weights()
+        for n in (-1, 33, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "tensor_rounds"):
+                ftq.encode_native_fit(w, 3, tune_lut=True, tensor_rounds=n)
+        with self.assertRaisesRegex(ValueError, "tune_lut"):
+            ftq.encode_native_fit(w, 3, tensor_rounds=1)
+
     def test_seed_handles_correlated_pairs_and_isolated_peaks(self):
         from ftq.native_fit import _shape_seed
 

@@ -92,6 +92,17 @@ The second search uses its own initial fine step. An empty
 The output still uses a single table, one scale per row and fixed-rate
 16 × 16 tiles. No extra table, rotation or inference operation is needed.
 
+To continue training the pair table on the winning tensor, use
+`ftq.encode_native_fit(w, 4, tune_lut=True, polish_rounds=5, tensor_rounds=6)`.
+Each additional pass learns from the signed assignments and fine residuals of
+that matrix. It accumulates updates in FP32, quantizes the table to FP16 for
+path search, moves the cyclic start, and refits scales and the optional step.
+The CPU decoder compares the best candidate with the previous winner.
+`tensor_rounds` accepts 0 (default) through 32 and requires `tune_lut=True`
+when enabled. A built-in table can become a custom table, with the same
+4096-byte cost described above. An existing custom table is replaced in place
+within the new blob.
+
 ## Licensing
 
 Dual-licensed under **GNU AGPL-3.0-only** (with the additional attribution requirement in `NOTICE`) or a **Commercial License**. See `LICENSE` and `NOTICE` included in this distribution.

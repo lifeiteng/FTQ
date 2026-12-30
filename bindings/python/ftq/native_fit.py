@@ -87,7 +87,7 @@ def _step(x, seed, table, fb):
     return float(np.float32(max(0.5 * seed.delta, min(2 * seed.delta, step))))
 
 
-def _paths(x, scales, lut, table, delta, fb, cuts, batch, use_triton, previous, observe=None):
+def _paths(x, scales, lut, table, delta, fb, cuts, batch, use_triton, previous, observe=None, *, phase=0):
     safe = torch.where(scales > 0, scales, 1.0)
     y = _tiles(x / safe[:, None])
     # Relative scale squared converts normalized path cost to weight SSE.
@@ -105,7 +105,7 @@ def _paths(x, scales, lut, table, delta, fb, cuts, batch, use_triton, previous, 
     qa, qb = (lut.T * 64).round().clamp(0, 127).to(torch.int8).contiguous()
     all_states = previous.clone()
     for cut in range(cuts):
-        offset = cut * (128 // cuts)
+        offset = (phase + cut * (128 // cuts)) % 128
         for start in range(0, len(y), batch):
             region = slice(start, start + batch)
             target, weight = y[region], metric[region]
@@ -309,6 +309,49 @@ def _polish(x, base, rounds, batch, use_triton, fit_step):
     return _pack(best, base, fb)
 
 
+def _train_table(x, wire, rounds, batch, use_triton, fit_step):
+    """Continue learning from the selected tensor, retaining the best discrete iterate."""
+    fb = wire.fmt.rate_q3 // 8 - 2
+    if wire.fmt.flags & te.FTQ_FLAG_CUSTOM_LUT:
+        data = wire.lut.view("<f2").reshape(1024, 2).copy()
+    else:
+        data = np.stack(te._get_builtin_lut(wire.fmt.lut_kind)[:2], axis=1)
+    lut = torch.as_tensor(data, dtype=torch.float32, device=x.device)
+    scales = torch.tensor(wire.scales.view("<f2"), dtype=torch.float32, device=x.device)
+    states = _initial_states(wire, x.device)
+    step = wire.fmt.fine_delta or te.rate_info(rate_q3=wire.fmt.rate_q3).default_delta
+    current = _quantize(x, scales, states, _table(lut), step, fb, lut, True)
+    best = current
+    master = lut.clone()
+    velocity = torch.zeros_like(lut)
+    for i in range(rounds):
+        target = refine_lut(
+            x, current.scales, current.states, current.codes, current.delta,
+            current.lut, fine_bits=fb, round_to_half=False,
+        )
+        # Cross discrete assignment boundaries, but never return an overshoot
+        # just because it was the last iterate.
+        velocity = 0.5 * velocity + (target - current.lut)
+        master = (master + 2 * velocity).clamp(0, 65504)
+        lut = master.half().float()
+        table = _table(lut)
+        # Walk the cyclic boundary by a stride coprime to 128. Keep the old
+        # path in the competition under the *new* table and rounded scales.
+        states = _paths(
+            x, current.scales, lut, table, current.delta, fb, 1, batch, use_triton,
+            current.states, phase=(i + 1) * 49,
+        )
+        current = _quantize(x, current.scales, states, table, current.delta, fb, lut, True)
+        if fit_step:
+            step = _step(x, current, table, fb)
+            trial = _quantize(x, current.scales, states, table, step, fb, lut, True)
+            if trial.error < current.error:
+                current = trial
+        if current.error < best.error:
+            best = current
+    return _pack(best, wire, fb)
+
+
 @torch.no_grad()
 def encode_native_fit(
     weights,
@@ -319,6 +362,7 @@ def encode_native_fit(
     delta_factors=(0.995, 1.005),
     tune_lut=False,
     polish_rounds=0,
+    tensor_rounds=0,
     device=None,
     tile_batch_size=256,
     use_triton=None,
@@ -331,7 +375,9 @@ def encode_native_fit(
     An empty tuple disables step fitting. Optional per-matrix FP16
     table fitting costs 4096 bytes if selected. With tune_lut=True, set
     polish_rounds to 1..32 for a second, tail-aware search with alternating
-    codebook, scale and path updates. The normal decoder is unchanged.
+    codebook, scale and path updates. Set tensor_rounds to 1..32 to train
+    the pair table further from the winning tensor with a moving cyclic
+    boundary. Both searches are optional and leave the decoder unchanged.
     """
     if not isinstance(weights, torch.Tensor) or not weights.is_floating_point():
         raise TypeError("expected a floating point torch.Tensor")
@@ -351,6 +397,10 @@ def encode_native_fit(
         raise ValueError("polish_rounds must be an integer from 0 to 32")
     if polish_rounds and not tune_lut:
         raise ValueError("polish_rounds requires tune_lut=True")
+    if type(tensor_rounds) is not int or not 0 <= tensor_rounds <= 32:
+        raise ValueError("tensor_rounds must be an integer from 0 to 32")
+    if tensor_rounds and not tune_lut:
+        raise ValueError("tensor_rounds requires tune_lut=True")
     factors = tuple(delta_factors)
     if any(isinstance(f, bool) or not 0 < f <= 2 or not math.isfinite(f) for f in factors):
         raise ValueError("delta_factors must be in (0, 2]")
@@ -382,4 +432,8 @@ def encode_native_fit(
     candidates = [base, trial]
     if polish_rounds:
         candidates.append(_polish(x, base, polish_rounds, tile_batch_size, use_triton, bool(factors)))
-    return min(candidates, key=error)
+    winner = min(candidates, key=error)
+    if tensor_rounds:
+        learned = _train_table(x, winner, tensor_rounds, tile_batch_size, use_triton, bool(factors))
+        return min((winner, learned), key=error)
+    return winner
