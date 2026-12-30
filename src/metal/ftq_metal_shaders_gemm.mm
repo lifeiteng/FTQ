@@ -2367,7 +2367,7 @@ const char kShaderTensor[] = R"FTQ(
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
-template <int TK_DESC>
+template <int TK_DESC, int TM = 64>
 inline void gemm_f16_tensor_kloop(device const uint *tile_base, uint stride_words, bool valid_tr, float fine_delta,
                                   uint nc, uint fb, thread const RingRowPlan &rp, threadgroup const uint *lut_tg,
                                   uint lut_shift, uint lut_mask, threadgroup half *W_sm0, threadgroup half *W_sm1,
@@ -2376,7 +2376,7 @@ inline void gemm_f16_tensor_kloop(device const uint *tile_base, uint stride_word
                                   threadgroup float *C_sm) {
     matmul2d<
         matmul2d_descriptor(
-            64, 64, TK_DESC, false, true, true,
+            TM, 64, TK_DESC, false, true, true,
             matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<4>> mm;
     auto tX_desc = tensor(x_ptr, dextents<int32_t, 2>(int(pc), int(valid_m)), array<int, 2>({1, int(pc)}));
@@ -2506,8 +2506,9 @@ kernel void gemm_f16_tensor(device const uint *payload [[buffer(0)]],
     }
 }
 
-// One 64 x 64 FP32 partial per threadgroup. This pipeline is specialized only
+// One TM x 64 FP32 partial per threadgroup. This pipeline is specialized only
 // for full K steps, full N tiles, nc=32 and a 1024-entry half2 table.
+template <int TM>
 kernel void gemm_f16_split_k(device const uint *payload [[buffer(0)]],
                              device const TileRowRate *rates [[buffer(1)]],
                              device const uint4 *lut [[buffer(2)]],
@@ -2518,21 +2519,24 @@ kernel void gemm_f16_split_k(device const uint *payload [[buffer(0)]],
                              uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
     // cfg = {total K tiles, N, M, splits}. Each plane is a contiguous M x N matrix.
-    threadgroup uint4 storage[1024];
+    // Reuse the LUT and two weight tiles as the FP32 output tile after the K loop.
+    threadgroup uint4 storage[TM > 64 ? TM * 16 : 1024];
     const uint tid = 32u * sg + lane;
     storage[tid] = lut[tid];
     storage[tid + 128u] = lut[tid + 128u];
-    const uint m0 = group.y * 64u;
-    const uint valid = min(64u, cfg.z - m0);
-    const uint count = cfg.x / cfg.w;
-    const uint start = group.z * count;
+    const uint m0 = group.y * uint(TM);
+    const uint valid = min(uint(TM), cfg.z - m0);
+    // Partition whole 32-element MMA steps, including the remainder of uneven splits.
+    const uint steps = cfg.x / 2u;
+    const uint start = 2u * ((steps * group.z) / cfg.w);
+    const uint count = 2u * ((steps * (group.z + 1u)) / cfg.w) - start;
     const uint stride = 16u + 8u * static_fine_bits;
     const uint pc = cfg.x * 16u;
     TileRowRate row = rates[group.x * 4u + sg];
     const uint r = lane & 15u, base = lane & 16u;
     RingRowPlan rp{};
     threadgroup float *acc = (threadgroup float *)storage;
-    gemm_f16_tensor_kloop<32>(
+    gemm_f16_tensor_kloop<32, TM>(
         payload + row.word_offset + start * stride, stride, true, row.fine_delta,
         32u, static_fine_bits, rp, (threadgroup const uint *)storage, 21u, 1023u,
         (threadgroup half *)(storage + 256), (threadgroup half *)(storage + 512),
@@ -2543,6 +2547,12 @@ kernel void gemm_f16_split_k(device const uint *payload [[buffer(0)]],
         partials[m * cfg.y + group.x * 64u + (i & 63u)] = acc[i];
     }
 }
+
+typedef decltype(gemm_f16_split_k<64>) split_k_fn_t;
+template [[host_name("gemm_f16_split_k16")]] kernel split_k_fn_t gemm_f16_split_k<16>;
+template [[host_name("gemm_f16_split_k32")]] kernel split_k_fn_t gemm_f16_split_k<32>;
+template [[host_name("gemm_f16_split_k64")]] kernel split_k_fn_t gemm_f16_split_k<64>;
+template [[host_name("gemm_f16_split_k96")]] kernel split_k_fn_t gemm_f16_split_k<96>;
 
 // Grouped MoE main loop for one TM x 64 output tile (TM = 16 or 32 token rows, 4 SGs, K step 32) with
 // double-buffered FP16 weight decode; leaves the FP32 accumulator in C_sm (row stride 64).

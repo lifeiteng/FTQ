@@ -34,6 +34,7 @@
 @property(nonatomic, readonly) id<MTLDevice> device;
 @property(nonatomic, readonly) unsigned dispatches;
 @property(nonatomic, readonly) NSUInteger maxDepth;
+@property(nonatomic, readonly) NSUInteger splitRows;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline;
 @end
 
@@ -44,6 +45,7 @@
     [self.encoder setComputePipelineState:pipeline];
 }
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {
+    if (groups.depth > 1) _splitRows = groups.height;
     _maxDepth = std::max(_maxDepth, groups.depth);
     [self.encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
 }
@@ -335,13 +337,17 @@ int test_weighted_reduce_extreme_experts(id<MTLDevice> dev, ftq_metal_ctx *ctx, 
     return 0;
 }
 
-int test_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
-    if (![dev.name isEqualToString:@"Apple M5 Ultra"]) return 0;
-    constexpr unsigned n = 4096, k = 2560;
+struct SplitKCase {
+    unsigned m, depth, grid_rows;
+    bool padded = false, overlap = false;
+};
+
+int check_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx, unsigned n, unsigned k,
+                        std::initializer_list<SplitKCase> cases) {
     auto queue = [dev newCommandQueue];
-    auto x = [dev newBufferWithLength:129 * k * 4 options:MTLResourceStorageModeShared];
-    auto y = [dev newBufferWithLength:129 * n * 4 options:MTLResourceStorageModeShared];
-    for (unsigned i = 0; i < 129 * k; ++i)
+    auto x = [dev newBufferWithLength:513 * k * 4 options:MTLResourceStorageModeShared];
+    auto y = [dev newBufferWithLength:513 * (n + 1) * 4 options:MTLResourceStorageModeShared];
+    for (unsigned i = 0; i < 513 * k; ++i)
         static_cast<float *>(x.contents)[i] = std::sin(i * 0.013f) * (i / k == 64 ? 1e5f : 1.0f);
     for (unsigned bits : {3u, 4u}) {
         auto tensor = make_constant_tiles(n, k, 0.01f, 8u * bits);
@@ -357,7 +363,13 @@ int test_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         auto tv = tensor.view();
         ftq_metal_tensor *w = nullptr;
         MCHECK(ftq_metal_tensor_create(ctx, &tv, &w) == FTQ_OK, "split K bind");
-        for (unsigned m : {1u, 63u, 64u, 65u, 128u, 129u}) {
+        for (auto [m, depth, grid_rows, padded, overlap] : cases) @autoreleasepool {
+            const unsigned ld = n + unsigned(padded);
+            std::memset(y.contents, 0xff, y.length);
+            if (overlap) {
+                MCHECK(k <= n, "test input fits aliased output");
+                std::memcpy(y.contents, x.contents, m * k * sizeof(float));
+            }
             auto cb = [queue commandBuffer];
             FTQTestEncoderSpy *spy = [FTQTestEncoderSpy new];
             spy.encoder = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -369,26 +381,53 @@ int test_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             op.x_dtype = op.y_dtype = FTQ_DTYPE_F32;
             op.x = ftq_buf_mtl((__bridge void *)x, 0, x.length);
             op.y = ftq_buf_mtl((__bridge void *)y, 0, y.length);
+            if (overlap) op.x = op.y;
+            if (padded) op.y_row_stride_bytes = ld * sizeof(float);
             op.prec_flags = FTQ_PREC_ALLOW_FP16;
             MCHECK(ftq_linear(ctx, &cmd, w, &op) == FTQ_OK, "split K encode");
             [spy.encoder endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
             MCHECK(cb.status == MTLCommandBufferStatusCompleted, "split K complete");
-            MCHECK(spy.maxDepth == (m == 64 ? 5u : m > 64 && m <= 128 ? 4u : 1u), "split K grid depth");
+            MCHECK(spy.maxDepth == depth && spy.splitRows == grid_rows, "split K grid shape");
             std::vector<float> ref(n);
-            MCHECK(ftq_gemv_f32(&tv, static_cast<float *>(x.contents) + (m-1)*k, ref.data(), nullptr) == FTQ_OK,
-                   "split K last row reference");
-            double err = 0, norm = 0;
-            for (unsigned i = 0; i < n; ++i) {
-                double d = static_cast<float *>(y.contents)[(m-1)*n+i] - ref[i];
-                err += d*d;
-                norm += double(ref[i])*ref[i];
+            for (unsigned row = 0; row < m; ++row) {
+                if (row != 0 && row + 1 != m && row % 32 != 0 && row % 32 != 31 &&
+                    row != 15 && row != 16) continue;
+                MCHECK(ftq_gemv_f32(&tv, static_cast<float *>(x.contents) + row*k, ref.data(), nullptr) == FTQ_OK,
+                       "split K boundary reference");
+                double err = 0, norm = 0;
+                for (unsigned i = 0; i < n; ++i) {
+                    double d = static_cast<float *>(y.contents)[row*ld+i] - ref[i];
+                    err += d*d;
+                    norm += double(ref[i])*ref[i];
+                }
+                MCHECK(std::sqrt(err/norm) < .001, "split K boundary relative L2");
             }
-            MCHECK(std::sqrt(err/norm) < .001, "split K last row relative L2");
         }
         ftq_metal_tensor_destroy(w);
     }
+    return 0;
+}
+
+int test_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
+    if (![dev.name isEqualToString:@"Apple M5 Ultra"]) return 0;
+    // Populate the same K/rate cache first with an unsupported N.
+    if (check_dense_split_k(dev, ctx, 2048, 2560, {{64,1,0}})) return 1;
+    // A zero row count denotes the original unsplit path. Include ragged M and K tails.
+    if (check_dense_split_k(dev, ctx, 4096, 2560,
+            {{1,1,0}, {15,1,0}, {16,8,1}, {17,6,1}, {32,6,1}, {33,5,1}, {63,5,1}, {64,5,1},
+             {65,5,1}, {96,5,1}, {97,4,2}, {128,4,2}, {129,2,3}, {257,3,5}, {384,1,0},
+             {512,2,8}, {513,1,0}, {65,1,0,true}, {65,1,0,false,true}})) return 1;
+    if (check_dense_split_k(dev, ctx, 1024, 2560,
+            {{16,16,1}, {31,12,2}, {64,16,1}, {65,12,2}, {193,6,4}, {512,3,8}})) return 1;
+    if (check_dense_split_k(dev, ctx, 2560, 4096,
+            {{32,10,1}, {64,10,1}, {65,8,3}, {127,5,2}, {192,8,3}, {512,3,8}})) return 1;
+    if (check_dense_split_k(dev, ctx, 9728, 2560,
+            {{16,3,1}, {47,3,1}, {65,2,1}, {97,3,2}, {128,3,2}, {129,1,0}, {512,1,0}})) return 1;
+    if (check_dense_split_k(dev, ctx, 2560, 9728,
+            {{16,12,1}, {64,12,1}, {80,8,3}, {128,12,2}, {192,8,3}, {256,6,4},
+             {320,5,5}, {384,4,6}, {448,3,7}, {512,3,8}})) return 1;
     return 0;
 }
 

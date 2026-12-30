@@ -188,7 +188,7 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     uint32_t tiles = w->pc / 16;
     NSNumber *key = @((uint64_t(!var ? tiles : 0) << 32) | (w->lutEntries << 10) | (nc << 4) | (fb << 1) | var);
     NSArray *pipelines = c->cache[key];
-    if (!pipelines) {
+    auto make_constants = [&]() {
         MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
         [v setConstantValue:&nc type:MTLDataTypeUShort atIndex:0];
         [v setConstantValue:&fb type:MTLDataTypeUShort atIndex:1];
@@ -196,6 +196,10 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         [v setConstantValue:&shift type:MTLDataTypeUInt atIndex:3];
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
+        return v;
+    };
+    if (!pipelines) {
+        MTLFunctionConstantValues *v = make_constants();
         Pipeline gemv_f32_precise = pipeline(c, c->librarySafe, @"gemv_f32_precise", v);
         // Constant-address-space LUT avoids 4 KB TG copy + barriers: use it on all NSG for fb <= 1 or fb == 4,
         // and on s4 (128 thr/TG) for fb == 2..3 (higher NSG on fb == 2..3 use TG LUT to avoid constant-cache saturation).
@@ -227,14 +231,6 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
                                        : nil;
         if (gemm_f16_tensor && (gemm_f16_tensor.threadExecutionWidth != 32 || gemm_f16_tensor.maxTotalThreadsPerThreadgroup < 128))
             gemm_f16_tensor = nil;
-        // The pipeline key includes rate, table size and K. Check N and rotation at dispatch.
-        Pipeline split_k = nil;
-        if (gemm_f16_tensor && c->fwht128SplitK && !var && nc == 32 && (fb == 1 || fb == 2) &&
-            tiles == 160 && mask == 1023) {
-            Pipeline p = pipeline(c, c->libraryTensor, @"gemm_f16_split_k", v);
-            if (p && p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128)
-                split_k = p;
-        }
         Pipeline gemm_w8a8_tensor = (c->hasTensor && c->libraryTensor)
                                         ? pipeline(c, c->libraryTensor, @"gemm_w8a8_tensor", v)
                                         : nil;
@@ -284,8 +280,7 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
                        gemv_f32_opt_rot_in,
                        (gemm_w8a8_tensor ? (id)gemm_w8a8_tensor : (id)[NSNull null]),
                        (gemv_f32_opt_s8 ? (id)gemv_f32_opt_s8 : (id)[NSNull null]),
-                       (gemv_f32_opt_s16 ? (id)gemv_f32_opt_s16 : (id)[NSNull null]),
-                       (split_k ? (id)split_k : (id)[NSNull null]) ];
+                       (gemv_f32_opt_s16 ? (id)gemv_f32_opt_s16 : (id)[NSNull null]) ];
         c->cache[key] = pipelines;
     }
     w->gemv_f32_precise = pipelines[0];
@@ -309,7 +304,31 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     w->gemm_w8a8_tensor = (pipelines[18] != [NSNull null]) ? pipelines[18] : nil;
     w->gemv_f32_opt[1] = (pipelines[19] != [NSNull null]) ? pipelines[19] : nil;
     w->gemv_f32_opt[2] = (pipelines[20] != [NSNull null]) ? pipelines[20] : nil;
-    w->gemm_f16_split_k = (pipelines[21] != [NSNull null]) ? pipelines[21] : nil;
+    // The shared cache key omits N, rotation and scale safety. Extend the entry
+    // only on the first eligible bind, even if an earlier tensor used the same K.
+    const uint32_t n = w->fmt.rows, k = w->fmt.cols;
+    const bool measured = (k == 2560 && (n == 1024 || n == 4096 || n == 9728)) ||
+                          (n == 2560 && (k == 4096 || k == 9728));
+    if (measured && w->gemm_f16_tensor && c->fwht128SplitK && w->fp16_mma_safe &&
+        !var && nc == 32 && (fb == 1 || fb == 2) && mask == 1023 &&
+        w->fmt.flags == FTQ_FLAG_ROT_BOTH_128 &&
+        (w->fmt.lut_kind == FTQ_LUT_INT8_1024 || w->fmt.lut_kind == FTQ_LUT_FP16_1024)) {
+        constexpr NSUInteger first = 21;
+        if (pipelines.count == first) {
+            NSMutableArray *extended = [pipelines mutableCopy];
+            MTLFunctionConstantValues *v = make_constants();
+            NSString *names[] = {@"gemm_f16_split_k16", @"gemm_f16_split_k32",
+                                 @"gemm_f16_split_k64", @"gemm_f16_split_k96"};
+            for (unsigned i = 0; i < 4; ++i) {
+                Pipeline p = (i != 3 || k == 2560) ? pipeline(c, c->libraryTensor, names[i], v) : nil;
+                if (p && (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128)) p = nil;
+                [extended addObject:(p ? (id)p : (id)[NSNull null])];
+            }
+            c->cache[key] = pipelines = [extended copy];
+        }
+        for (unsigned i = 0; i < 4; ++i)
+            w->gemm_f16_split_k[i] = pipelines[first + i] != [NSNull null] ? pipelines[first + i] : nil;
+    }
     return FTQ_OK;
 }
 

@@ -7,6 +7,45 @@
 
 using namespace ftq_metal_internal;
 
+// Only the measured dense dual-rotation shapes reach these optional Metal 4 pipelines.
+// Each entry is the number of independent K planes for one 64-row band of M.
+struct SplitKPlan {
+    Pipeline pipeline = nil;
+    uint32_t tile_m = 64;
+    uint32_t slices = 1;
+};
+
+static SplitKPlan split_k_plan(const ftq_metal_tensor *w, uint32_t m) {
+    if (m < 16 || m > 512 || w->fmt.flags != FTQ_FLAG_ROT_BOTH_128 ||
+        (w->fmt.lut_kind != FTQ_LUT_INT8_1024 && w->fmt.lut_kind != FTQ_LUT_FP16_1024)) return {};
+    const uint32_t n = w->fmt.rows, k = w->fmt.cols;
+    const uint32_t band = (m - 1) / 64;
+    uint32_t tm = m == 16 ? 16 : m <= 32 ? 32 : 64;
+    uint32_t slices;
+    if (k == 2560 && n == 4096) {
+        constexpr uint32_t q[] = {5, 4, 2, 2, 3, 1, 2, 2};
+        slices = m == 16 ? 8 : m <= 32 ? 6 : q[band];
+        if (m > 64 && m <= 96) { tm = 96; slices = 5; }
+    } else if (k == 2560 && n == 1024) {
+        constexpr uint32_t kv[] = {16, 12, 8, 6, 4, 4, 4, 3};
+        slices = kv[band];
+        if (m > 16 && m <= 32) { tm = 16; slices = 12; }
+    } else if (k == 2560 && n == 9728 && m <= 128) {
+        slices = 3;
+        if (m > 64 && m <= 96) { tm = 96; slices = 2; }
+    } else if (n == 2560 && (k == 4096 || k == 9728)) {
+        constexpr uint32_t out[]  = {10, 5, 8, 6, 5, 4, 3, 3};
+        constexpr uint32_t down[] = {12, 12, 8, 6, 5, 4, 3, 3};
+        slices = k == 4096 ? out[band] : down[band];
+        if (m > 64 && m <= 96) { tm = 32; slices = 8; }
+    } else {
+        return {};
+    }
+    if (slices == 1) return {};
+    Pipeline p = w->gemm_f16_split_k[tm == 16 ? 0 : tm == 32 ? 1 : tm == 64 ? 2 : 3];
+    return p ? SplitKPlan{p, tm, slices} : SplitKPlan{};
+}
+
 static PtDenseCfg make_pt_gemm_cfg(const ftq_metal_tensor *w, uint32_t batch, uint32_t pad_k, uint32_t aux) {
     PtDenseCfg cfg{};
     cfg.rows = w->fmt.rows;
@@ -856,30 +895,17 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             (!use_w8a8) && f16_batch_ok && ((gemm_flags & FTQ_PREC_ALLOW_FP16) != 0u) && w->fp16_mma_safe;
         const bool use_mma = use_w8a8 || use_fp16_mma;
         const uint32_t yf_row_stride = w->outSigns ? w->pr : w->fmt.rows;
-        // The 80 K steps divide evenly into five slices for one M tile and four for two.
-        // Keep the original path for raw epilogues, other shapes and aliased or strided buffers.
-        uint32_t splits = 1u;
-        if (use_fp16_mma && w->gemm_f16_split_k && do_post_fwht && !overlap && !shared_prep &&
-            batch >= 64u && batch <= 128u && w->fmt.rows == 4096u && w->fmt.cols == 2560u &&
-            ld_x == w->fmt.cols && ld_y == w->fmt.rows && w->fmt.flags == FTQ_FLAG_ROT_BOTH_128 &&
-            (w->fmt.lut_kind == FTQ_LUT_INT8_1024 || w->fmt.lut_kind == FTQ_LUT_FP16_1024)) {
-            splits = batch == 64u ? 5u : 4u;
-        }
-
         Buffer yf = nil;
+        size_t yf_bytes = 0;
         if (need_y_scratch) {
-            size_t yf_elems = 0u, yf_bytes = 0u;
+            size_t yf_elems = 0u;
             if (!ftq_internal::safe_mul_size((size_t)batch, (size_t)yf_row_stride, &yf_elems) ||
                 !ftq_internal::safe_mul_size(yf_elems, sizeof(float), &yf_bytes))
                 return FTQ_ERROR_BAD_SHAPE;
-            if (splits > 1u) {
-                size_t partial_bytes = 0;
-                if (ftq_internal::safe_mul_size(yf_bytes, size_t(splits), &partial_bytes))
-                    yf = checkout_scratch(c, cmd, partial_bytes);
-                if (!yf) splits = 1u;
+            if (!use_mma) {
+                yf = checkout_scratch(c, cmd, yf_bytes);
+                if (!yf) return FTQ_ERROR_OUT_OF_MEMORY;
             }
-            if (!yf) yf = checkout_scratch(c, cmd, yf_bytes);
-            if (!yf) return FTQ_ERROR_OUT_OF_MEMORY;
         }
 
         if (use_mma) {
@@ -899,6 +925,25 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                 if (!x_act || !x_scales) return FTQ_ERROR_OUT_OF_MEMORY;
             }
 
+            // Reserve activation buffers before optional partials. A missing pipeline or
+            // allocation failure must restore both the unsplit grid and its epilogue.
+            SplitKPlan split;
+            if (use_fp16_mma && do_post_fwht && !overlap && !shared_prep &&
+                ld_x == w->fmt.cols && ld_y == w->fmt.rows) {
+                split = split_k_plan(w, batch);
+                if (split.pipeline) {
+                    size_t bytes = 0;
+                    if (ftq_internal::safe_mul_size(yf_bytes, size_t(split.slices), &bytes) &&
+                        bytes <= (16u << 20))
+                        yf = checkout_scratch(c, cmd, bytes);
+                    if (!yf) split = {};
+                }
+            }
+            if (need_y_scratch && !yf) {
+                yf = checkout_scratch(c, cmd, yf_bytes);
+                if (!yf) return FTQ_ERROR_OUT_OF_MEMORY;
+            }
+            const uint32_t splits = split.slices;
             bool enc_owned = true, enc_conc = false;
             Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
             if (!e) return FTQ_ERROR_BACKEND;
@@ -912,10 +957,10 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                 uint32_t dims_pad[2] = {w->pc, w->pr};
                 uint64_t ld_y_u64 = need_y_scratch ? (uint64_t)yf_row_stride : (uint64_t)ld_y;
                 const bool use_tensor = use_w8a8 || (w->gemm_f16_tensor != nil);
-                const uint32_t tile_m = use_tensor ? 64u : 32u;
+                const uint32_t tile_m = use_tensor ? split.tile_m : 32u;
                 Pipeline mma_pso = use_w8a8 ? w->gemm_w8a8_tensor
                                             : (use_tensor ? w->gemm_f16_tensor : w->gemm_f16_mma);
-                [e setComputePipelineState:(splits > 1u ? w->gemm_f16_split_k : mma_pso)];
+                [e setComputePipelineState:(split.pipeline ? split.pipeline : mma_pso)];
                 [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
                 [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
                 [e setBuffer:(use_w8a8 ? w->lutI8 : w->lutHalf2) offset:0 atIndex:2];
