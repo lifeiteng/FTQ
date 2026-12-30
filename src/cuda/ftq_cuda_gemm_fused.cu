@@ -1768,9 +1768,14 @@ static ftq_status validate_linear_op(
         if (direct_f16 && want_fp16 && exec_mode != FTQ_EXEC_DECODE &&
             out->eff_x_stride_bytes == ptrdiff_t(w->fmt.cols * sizeof(uint16_t)) &&
             out->eff_y_stride_bytes == ptrdiff_t(w->fmt.rows * sizeof(uint16_t))) {
+            const auto plain = plain_f16_splits(ctx->prop.major, ctx->prop.minor, ctx->sm_count,
+                                                 ctx->prop.l2CacheSize, w->fmt, op->batch);
             const auto splits = dual_fwht_splits(ctx->prop.major, ctx->prop.minor, ctx->sm_count,
                                                   ctx->prop.l2CacheSize, w->fmt, op->batch);
-            if (splits > 0u) {
+            if (plain && op->batch > 1u) {
+                est_ws = std::max(est_ws, splitk_partial_bytes(op->batch, plain, w->fmt.rows) +
+                                           size_t(op->batch) * w->pc * sizeof(uint16_t));
+            } else if (splits > 0u) {
                 const size_t split_ws = splitk_partial_bytes(op->batch, splits, w->fmt.rows) +
                     align256_up(size_t(op->batch) * w->pc * sizeof(uint16_t)) +
                     align256_up(size_t(op->batch) * 2u * sizeof(float));

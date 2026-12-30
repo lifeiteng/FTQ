@@ -1417,22 +1417,17 @@ ftq_status cuda_gemv_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
     const bool allow_h2 = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && w->fp16_mma_safe;
     const bool overlap = ftq_internal::ranges_overlap(x, uint64_t(w->fmt.cols) * sizeof(uint16_t),
                                                       y, uint64_t(w->fmt.rows) * sizeof(uint16_t));
-    if (!w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
-        return allow_h2
-            ? launch_gemv_h2(w->view(), w->pr, x, w->fmt.cols, y, w->fmt.rows, stream, ctx->sm_count, ctx)
-            : launch_gemv(w->view(), w->pr, x, w->fmt.cols, y, w->fmt.rows, stream, ctx->sm_count);
-    }
-
+    const bool plain = !w->signs_in_ptr && !w->signs_out_ptr;
     CudaScratchArena local_arena(ctx, nullptr, stream);
     CudaScratchArena *eff_arena = arena ? arena : &local_arena;
 
     // A short or unsized legacy workspace must keep using the original path.
-    if (allow_h2 && w->signs_in_ptr && w->signs_out_ptr && !overlap && !eff_arena->caller_unsized &&
+    if (allow_h2 && !overlap && !eff_arena->caller_unsized && (!plain || eff_arena->has_caller) &&
         (reinterpret_cast<uintptr_t>(x) & 7u) == 0u) {
         size_t bytes = gemv_splitk_bytes(ctx, w->fmt);
         // At these row counts eager GEMV may use a persistent slot and
         // a different reduction tree. Preserve it outside graph capture.
-        if (bytes && ctx->splitk_pool && (w->pr == 1024 || w->pr == 2560)) {
+        if (bytes && !plain && ctx->splitk_pool && (w->pr == 1024 || w->pr == 2560)) {
             cudaStreamCaptureStatus capture{};
             FTQ_RETURN_IF_ERROR(status(cudaStreamIsCapturing(stream, &capture)));
             if (capture != cudaStreamCaptureStatusActive) bytes = 0;
@@ -1443,6 +1438,12 @@ ftq_status cuda_gemv_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
             if (st == FTQ_OK) return launch_gemv_splitk(w, x, y, static_cast<float *>(scratch), stream);
             if (st != FTQ_ERROR_SCRATCH_TOO_SMALL) return st;
         }
+    }
+
+    if (plain && !overlap) {
+        return allow_h2
+            ? launch_gemv_h2(w->view(), w->pr, x, w->fmt.cols, y, w->fmt.rows, stream, ctx->sm_count, ctx)
+            : launch_gemv(w->view(), w->pr, x, w->fmt.cols, y, w->fmt.rows, stream, ctx->sm_count);
     }
 
     // Keep the rotated input in FP32. Finite half inputs can exceed 65504 after the FWHT.
@@ -1653,6 +1654,25 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
     const bool allow_mma = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) &&
                            (ctx->prop.major >= 8 && w->fp16_mma_safe);
     if (!w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
+        // Keep the original scratch-free contract for legacy and unsized calls.
+        if (allow_mma && eff_arena->has_caller && !eff_arena->caller_unsized &&
+            ld_x == ptrdiff_t(w->fmt.cols) && ld_y == ptrdiff_t(w->fmt.rows) &&
+            (reinterpret_cast<uintptr_t>(d_x) & 3u) == 0u) {
+            const unsigned splits = plain_f16_splits(ctx->prop.major, ctx->prop.minor, ctx->sm_count,
+                                                     ctx->prop.l2CacheSize, w->fmt, batch);
+            if (splits) {
+                const size_t partial_bytes = splitk_partial_bytes(batch, splits, w->pr);
+                void *tmp = nullptr;
+                const auto st = eff_arena->alloc(partial_bytes + size_t(batch) * w->pc * sizeof(uint16_t), &tmp);
+                if (st == FTQ_OK) {
+                    auto *packed = reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(tmp) + partial_bytes);
+                    FTQ_RETURN_IF_ERROR(launch_splitk_pack(d_x, packed, batch, w->pc, stream));
+                    return launch_f16_splitk(w->view(), batch, w->pr, packed, nullptr,
+                                             static_cast<float *>(tmp), nullptr, d_y, stream);
+                }
+                if (st != FTQ_ERROR_SCRATCH_TOO_SMALL) return st;
+            }
+        }
         return launch_gemm_f16(w->view(), w->pr, batch, d_x, ld_x, w->fmt.cols, d_y, ld_y, w->fmt.rows, allow_mma, stream);
     }
 
@@ -1702,7 +1722,7 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
         if (splits > 0u) {
             FTQ_RETURN_IF_ERROR(launch_splitk_pre(
                 d_x, packed, batch, nx, w->signs_in_ptr, kFp16FwhtInputLimit, scales, stream));
-            return launch_dual_fwht_splitk(w->view(), batch, w->fmt.rows, packed, scales, out,
+            return launch_f16_splitk(w->view(), batch, w->fmt.rows, packed, scales, out,
                                            w->signs_out_ptr, d_y, stream);
         }
         FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f16(

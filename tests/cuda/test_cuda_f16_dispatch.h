@@ -105,4 +105,49 @@ constexpr bool splitk_boundary() {
 }
 static_assert(splitk_boundary());
 
+constexpr bool plain_splitk_boundary() {
+    using ftq_cuda_internal::plain_f16_splits;
+    constexpr int l2 = 72 << 20;
+    ftq_format fmt{};
+    fmt.lut_kind = FTQ_LUT_FP16_1024;
+    auto splits = [&](unsigned m) { return plain_f16_splits(8, 9, 128, l2, fmt, m); };
+    auto planes = [&]() { return ftq_cuda_internal::plain_gemv_planes(8, 9, 128, l2, fmt); };
+    // Forced prefill at M=1 must not consume a GEMV plane count as an MMA layout.
+    fmt.rows = 9728;
+    fmt.cols = 2560;
+    fmt.rate_q3 = 24;
+    if (splits(1) || planes() != 8) return false;
+    struct Shape { unsigned rows, cols; };
+    for (auto shape : {Shape{9728, 2560}, Shape{2560, 4096}, Shape{2560, 9728}}) {
+        fmt.rows = shape.rows;
+        fmt.cols = shape.cols;
+        for (auto flag : {0u, FTQ_FLAG_CUSTOM_LUT}) {
+            fmt.flags = flag;
+            for (unsigned rate = 8; rate <= 64; ++rate) {
+                fmt.rate_q3 = rate;
+                for (unsigned m : {1u, 16u, 63u, 64u, 65u, 127u, 128u, 129u}) {
+                    const bool enabled = (rate == 24 || rate == 32) && (m == 1 || m == 64 || m == 128);
+                    const auto count = m == 1 ? planes() : splits(m);
+                    if ((count != 0) != enabled || (count && shape.cols % (16 * count))) return false;
+                }
+            }
+        }
+    }
+    fmt.rate_q3 = 24;
+    for (auto flag : {FTQ_FLAG_ROT_IN_128, FTQ_FLAG_ROT_OUT_128, FTQ_FLAG_ROT_BOTH_128,
+                      FTQ_FLAG_VAR_RATE, FTQ_FLAG_ROW_TILE, FTQ_FLAG_CUSTOM_LUT | FTQ_FLAG_VAR_RATE}) {
+        fmt.flags = flag;
+        if (planes() || splits(64)) return false;
+    }
+    fmt.flags = 0;
+    if (plain_f16_splits(12, 0, 128, l2, fmt, 64) != 0 || ftq_cuda_internal::plain_gemv_planes(8, 9, 126, l2, fmt) != 0 ||
+        plain_f16_splits(8, 9, 128, l2 / 2, fmt, 128) != 0) return false;
+    fmt.lut_kind = FTQ_LUT_FP16_512;
+    if (planes() || splits(128)) return false;
+    fmt.lut_kind = FTQ_LUT_FP16_1024;
+    fmt.cols = 2560;
+    return !splits(64) && !planes();
+}
+static_assert(plain_splitk_boundary());
+
 }  // namespace ftq_cuda_test

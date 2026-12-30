@@ -130,6 +130,14 @@ __global__ void splitk_reduce(const float4 *partials, unsigned batch, const floa
     const unsigned m = blockIdx.y * 8 + warp;
     if (m >= batch) return;
     const unsigned n = blockIdx.x * 128 + lane;
+    if (!signs) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned col = n + j * 32;
+            write_value(y + m * N + col, panel[warp][lane + j * 32] * ws[col]);
+        }
+        return;
+    }
     float a[4];
     #pragma unroll
     for (int j = 0; j < 4; ++j) a[j] = panel[warp][lane + 32 * j] * ws[n + 32 * j] * xs[m];
@@ -153,11 +161,44 @@ __global__ void splitk_reduce(const float4 *partials, unsigned batch, const floa
     }
 }
 
+// The wide projection also benefits from paired loads on a complete 64-row
+// tile. Its rotated path and its 128-row tile retain the single-tile layout.
+constexpr bool pair_wide_input(unsigned cols, unsigned batch) {
+    return cols == 2560 && batch == 64;
+}
+
+// Transpose dense half inputs into the B fragments consumed by splitk_mma.
+// Each group of four threads packs one or two adjacent K tiles for a token.
+template<bool Paired>
+__global__ void pack_f16(const uint32_t *x, uint16_t *dst, unsigned batch, unsigned cols) {
+    const unsigned lane = threadIdx.x % 4;
+    const unsigned m = blockIdx.y * 32 + threadIdx.x / 4;
+    const unsigned tile = blockIdx.x;
+    const auto *src = x + m * (cols / 2) + tile * (Paired ? 16 : 8) + lane;
+    const unsigned slot = (tile * batch + m) * 4 + lane;
+    if constexpr (Paired) {
+        reinterpret_cast<uint4 *>(dst)[slot] = make_uint4(src[0], src[4], src[8], src[12]);
+    } else {
+        reinterpret_cast<uint2 *>(dst)[slot] = make_uint2(src[0], src[4]);
+    }
+}
+
 } // namespace
 
-ftq_status launch_dual_fwht_splitk(Weights w, unsigned batch, unsigned rows,
-                                   const uint16_t *x, const float *scales, float *partials,
-                                   const uint8_t *signs, uint16_t *y, cudaStream_t stream) {
+ftq_status launch_splitk_pack(const uint16_t *x, uint16_t *dst, unsigned batch, unsigned cols,
+                              cudaStream_t stream) {
+    const auto *src = reinterpret_cast<const uint32_t *>(x);
+    if (splitk_pairs_k(cols) || pair_wide_input(cols, batch)) {
+        pack_f16<true><<<dim3(cols / 32, batch / 32), 128, 0, stream>>>(src, dst, batch, cols);
+    } else {
+        pack_f16<false><<<dim3(cols / 16, batch / 32), 128, 0, stream>>>(src, dst, batch, cols);
+    }
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_f16_splitk(Weights w, unsigned batch, unsigned rows,
+                             const uint16_t *x, const float *scales, float *partials,
+                             const uint8_t *signs, uint16_t *y, cudaStream_t stream) {
     auto *p = reinterpret_cast<float4 *>(partials);
     return visit_fwht_tile(rows, w.pc, batch, [&](auto layout) -> ftq_status {
         if constexpr (std::is_same_v<decltype(layout), std::nullptr_t>) {
@@ -173,6 +214,13 @@ ftq_status launch_dual_fwht_splitk(Weights w, unsigned batch, unsigned rows,
             const dim3 grid(rows / (16 * W), (batch + BM - 1) / BM, S);
             auto launch = [&](auto bits) {
                 constexpr int FB = decltype(bits)::value;
+                if constexpr (pair_wide_input(K, BM) && S == 5 && W == 8) {
+                    if (!signs && batch == BM) {
+                        splitk_mma<FB, layout.count, BM, W, 2, BM><<<grid, W * 32, 0, stream>>>(
+                            w, batch, x, p, layout.count);
+                        return;
+                    }
+                }
                 // Only specialize complete tiles. All tails retain the masked path.
                 constexpr bool two_tiles = K == 4096 && BM == 32 && S == 8;
                 constexpr bool full_down = K == 9728 && (BM == 64 || (FB == 2 && BM == 128 && S == 16));

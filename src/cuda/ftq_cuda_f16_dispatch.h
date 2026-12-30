@@ -97,6 +97,28 @@ constexpr unsigned dual_fwht_splits(
     });
 }
 
+// No-rotation kernels consume the same MMA fragments, but pack the input
+// without a transform and reduce directly to half. Only admit measured shapes.
+constexpr unsigned plain_gemv_planes(
+    int major, int minor, unsigned sm_count, int l2_bytes, const ftq_format &fmt) {
+    if (major != 8 || minor != 9 || sm_count != 128 || l2_bytes != 72 * 1024 * 1024 ||
+        fmt.lut_kind != FTQ_LUT_FP16_1024 || (fmt.flags & ~FTQ_FLAG_CUSTOM_LUT) ||
+        (fmt.rate_q3 != 24 && fmt.rate_q3 != 32)) return 0;
+    const bool wide = fmt.cols == 2560 && fmt.rows == 9728;
+    if (!wide && !(fmt.rows == 2560 && (fmt.cols == 4096 || fmt.cols == 9728))) return 0;
+    return wide ? 8 : 16;
+}
+
+constexpr unsigned plain_f16_splits(
+    int major, int minor, unsigned sm_count, int l2_bytes,
+    const ftq_format &fmt, uint32_t batch) {
+    if ((batch != 64 && batch != 128) || !plain_gemv_planes(major, minor, sm_count, l2_bytes, fmt)) return 0;
+    return visit_fwht_tile(fmt.rows, fmt.cols, batch, [](auto layout) {
+        if constexpr (std::is_same_v<decltype(layout), std::nullptr_t>) return 0u;
+        else return layout.splits;
+    });
+}
+
 // Each warp writes one float4 per lane for a 16 by 8 MMA fragment.
 constexpr size_t splitk_partial_bytes(unsigned batch, unsigned splits, unsigned rows) {
     return size_t((batch + 7u) / 8u) * 8u * rows * sizeof(float) * splits;

@@ -41,7 +41,7 @@ __device__ __forceinline__ float4 rotate_input(const uint16_t *x, const uint8_t 
 // Other shapes keep two tiles per CTA.
 // The K stride follows the original GEMV warp order, so the second kernel
 // can reduce the FP32 planes in that same order without global atomics.
-template<int FB, unsigned PlanesK, unsigned Iterations, unsigned Tiles>
+template<int FB, unsigned PlanesK, unsigned Iterations, unsigned Tiles, bool PlainGate = false>
 __global__ void __launch_bounds__(128 * Tiles) gemv_partials(
     Weights w, const uint16_t *x, const uint8_t *signs, float *out, unsigned rows) {
     static_assert(Tiles == 2 || (Tiles == 5 && FB == 2));
@@ -81,7 +81,13 @@ __global__ void __launch_bounds__(128 * Tiles) gemv_partials(
     #pragma unroll
     for (unsigned i = tid / 32; i < Iterations; i += Tiles * warps) {
         const unsigned offset = blockIdx.y * 128 + i * PlanesK * 32;
-        input[i][lane] = rotate_input<wide>(x + offset, signs + offset / 8, lane);
+        if (!PlainGate && signs) {
+            input[i][lane] = rotate_input<wide>(x + offset, signs + offset / 8, lane);
+        } else {
+            const uint2 v = reinterpret_cast<const uint2 *>(x + offset)[lane];
+            const float2 lo = __half22float2(as_half2(v.x)), hi = __half22float2(as_half2(v.y));
+            input[i][lane] = make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
     }
     __syncthreads();
     if (tail) return;
@@ -89,7 +95,9 @@ __global__ void __launch_bounds__(128 * Tiles) gemv_partials(
     float coarse = 0, low = 0, high = 0;
     w.lut_shift = 21;
     w.lut_mask = 1023;
-    #pragma unroll 1
+    // Two iterations hide LUT latency on the ten-iteration plain Gate dot.
+    constexpr int loop_unroll = PlainGate ? 2 : 1;
+    #pragma unroll loop_unroll
     for (unsigned i = 0; i < Iterations; i++) {
         const unsigned curr = current, word = codes;
         if (i + 1 < Iterations) load(i + 1, current, codes);
@@ -143,6 +151,10 @@ __global__ void gemv_output(const float *out, unsigned rows, const float *scales
     #pragma unroll
     for (unsigned j = 0; j < PlanesK; j++) a += out[j * rows + row];
     a *= scales[row];
+    if (!signs) {
+        write_value(y + row, a);
+        return;
+    }
     #pragma unroll
     for (int d = 1; d <= 16; d *= 2) {
         const float b = __shfl_xor_sync(full, a, d);
@@ -169,6 +181,13 @@ ftq_status run_gemv(const ftq_cuda_tensor *w, const uint16_t *x, uint16_t *y,
         constexpr unsigned tiles = bits == 2 && (K == 9728 || (K == 2560 && PlanesK == 8)) ? 5 : 2;
         constexpr unsigned height = 16 * tiles;
         const dim3 grid((w->pr + height - 1) / height, PlanesK / 4);
+        if constexpr (bits == 2 && K == 2560 && PlanesK == 8) {
+            if (!w->signs_in_ptr) {
+                gemv_partials<bits, PlanesK, K / (32 * PlanesK), tiles, true><<<grid, 128 * tiles, 0, stream>>>(
+                    w->view(), x, nullptr, partials, w->pr);
+                return;
+            }
+        }
         gemv_partials<bits, PlanesK, K / (32 * PlanesK), tiles><<<grid, 128 * tiles, 0, stream>>>(
             w->view(), x, w->signs_in_ptr, partials, w->pr);
     };
