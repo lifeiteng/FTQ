@@ -6,16 +6,13 @@
 namespace ftq_cuda_internal {
 namespace {
 
-constexpr unsigned N = splitk_n;
-constexpr unsigned K = splitk_k;
-
 // A warp owns 16 output columns and BM token rows in one independent K slice.
 // Store MMA fragments intact so every warp writes consecutive float4s.
-template<int FB, int Splits, int BM, int Warps>
-__global__ void splitk_q_mma(Weights w, unsigned batch, const uint16_t *x, float4 *partials) {
-    static_assert(K % (Splits * 16) == 0 && BM % 8 == 0 && N % (16 * Warps) == 0);
+template<int FB, int StaticCount, int BM, int Warps>
+__global__ void splitk_mma(Weights w, unsigned batch, const uint16_t *x, float4 *partials, unsigned slice_tiles) {
+    const unsigned count = StaticCount ? StaticCount : slice_tiles;
+    const unsigned N = gridDim.x * (16 * Warps);
     constexpr unsigned chunks = BM / 8;
-    constexpr unsigned count = K / (16 * Splits);
     constexpr unsigned tile_words = 16 + 8 * FB;
     __shared__ __align__(16) uint32_t lut[1024];
     __shared__ FineStorageH2<FB> fs;
@@ -26,7 +23,8 @@ __global__ void splitk_q_mma(Weights w, unsigned batch, const uint16_t *x, float
     const unsigned m0 = blockIdx.y * BM;
     const auto *row = reinterpret_cast<const uint32_t *>(w.payload + tr * w.tile_row_pitch_bytes);
     float c[chunks][4] = {};
-    #pragma unroll (BM == 64 ? 5 : 8)
+    // Limit live B fragments for the large accumulator tiles on SM89.
+    #pragma unroll (BM >= 96 ? 4 : (BM == 64 && StaticCount % 5 == 0 ? 5 : 8))
     for (unsigned i = 0; i < count; ++i) {
         const unsigned tc = blockIdx.z * count + i;
         const auto *p = row + tc * tile_words;
@@ -64,11 +62,12 @@ __global__ void splitk_q_mma(Weights w, unsigned batch, const uint16_t *x, float
 // Eight warps transpose one 8 x 128 panel. Each output warp then owns one
 // token's complete FWHT, including the partial last panel.
 template<int Splits>
-__global__ void splitk_q_reduce(const float4 *partials, unsigned batch, const float *ws,
-                                const float *xs, const uint8_t *signs, uint16_t *y) {
+__global__ void splitk_reduce(const float4 *partials, unsigned batch, const float *ws,
+                              const float *xs, const uint8_t *signs, uint16_t *y) {
     __shared__ float panel[8][132];
     const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned r = warp * 16 + lane / 4, t = 2 * (lane % 4);
+    const unsigned N = gridDim.x * 128;
     const unsigned stride = gridDim.y * N * 2;
     const unsigned offset = blockIdx.y * N * 2 + blockIdx.x * 256 + threadIdx.x;
     float4 sum = partials[offset];
@@ -113,25 +112,29 @@ __global__ void splitk_q_reduce(const float4 *partials, unsigned batch, const fl
 
 } // namespace
 
-ftq_status launch_dual_fwht_splitk(Weights w, unsigned batch,
+ftq_status launch_dual_fwht_splitk(Weights w, unsigned batch, unsigned rows,
                                    const uint16_t *x, const float *scales, float *partials,
                                    const uint8_t *signs, uint16_t *y, cudaStream_t stream) {
     auto *p = reinterpret_cast<float4 *>(partials);
-    auto launch = [&](auto tile) -> ftq_status {
-        constexpr int S = splitk_count, BM = decltype(tile)::value, W = 8;
-        const dim3 grid(N / (16 * W), (batch + BM - 1) / BM, S);
-        if (w.fixed.fine_bits == 1)
-            splitk_q_mma<1, S, BM, W><<<grid, W * 32, 0, stream>>>(w, batch, x, p);
-        else
-            splitk_q_mma<2, S, BM, W><<<grid, W * 32, 0, stream>>>(w, batch, x, p);
-        FTQ_RETURN_IF_ERROR(status(cudaGetLastError()));
-        splitk_q_reduce<S><<<dim3(N / 128, (batch + 7) / 8), 256, 0, stream>>>(
-            p, batch, w.scales, scales, signs, y);
-        return status(cudaGetLastError());
-    };
-    // Two 48-row tiles avoid computing a full second 64-row tile just above M=64.
-    if (batch > 64 && batch <= 96) return launch(std::integral_constant<int, 48>{});
-    return launch(std::integral_constant<int, 64>{});
+    return visit_fwht_tile(rows, w.pc, batch, [&](auto layout) -> ftq_status {
+        if constexpr (std::is_same_v<decltype(layout), std::nullptr_t>) {
+            return FTQ_ERROR_BAD_SHAPE;
+        } else {
+            constexpr int S = layout.splits, BM = layout.tile, W = layout.warps;
+            // Reuse the large-tile kernel across K lengths. A runtime trip count
+            // also keeps the compiler from expanding the entire inner loop.
+            constexpr int C = BM >= 96 ? 0 : layout.count;
+            const dim3 grid(rows / (16 * W), (batch + BM - 1) / BM, S);
+            if (w.fixed.fine_bits == 1)
+                splitk_mma<1, C, BM, W><<<grid, W * 32, 0, stream>>>(w, batch, x, p, layout.count);
+            else
+                splitk_mma<2, C, BM, W><<<grid, W * 32, 0, stream>>>(w, batch, x, p, layout.count);
+            FTQ_RETURN_IF_ERROR(status(cudaGetLastError()));
+            splitk_reduce<S><<<dim3(rows / 128, (batch + 7) / 8), 256, 0, stream>>>(
+                p, batch, w.scales, scales, signs, y);
+            return status(cudaGetLastError());
+        }
+    });
 }
 
 } // namespace ftq_cuda_internal
