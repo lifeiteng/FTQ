@@ -156,6 +156,155 @@ ftq_status sync_gemv_f16(ftq_ctx *ctx, const ftq_weight *w, const uint16_t *x, u
     return FTQ_OK;
 }
 
+ftq_status alloc_shared_buf(ftq_ctx *ctx, size_t bytes, const void *init_data, ftq_buf *out_buf) {
+    if (!ctx || !out_buf) return FTQ_ERROR_INVALID_ARG;
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ftq_metal_device(ctx);
+        if (!dev) return FTQ_ERROR_BACKEND;
+        const size_t alloc_len = std::max<size_t>(bytes, 16u);
+        id<MTLBuffer> mb = [dev newBufferWithLength:alloc_len options:MTLResourceStorageModeShared];
+        if (!mb) return FTQ_ERROR_BACKEND;
+        if (init_data && bytes > 0u) std::memcpy(mb.contents, init_data, bytes);
+        const void *retained = CFBridgingRetain(mb);
+        *out_buf = ftq_buf_mtl(const_cast<void *>(retained), 0u, alloc_len);
+    }
+    return FTQ_OK;
+}
+
+void free_shared_buf(ftq_buf buf) {
+    if (buf.handle != 0u) {
+        id obj = CFBridgingRelease(reinterpret_cast<CFTypeRef>(static_cast<uintptr_t>(buf.handle)));
+        (void)obj;
+    }
+}
+
+ftq_status sync_linear_f32(ftq_ctx *ctx, const ftq_weight *w, const ftq_weight *w_gate, uint32_t batch,
+                           const float *x, float *y, uint32_t prec_flags, const ftq_epilogue *ep) {
+    if (!ctx || !w || !x || !y || batch == 0u) return FTQ_ERROR_INVALID_ARG;
+    ftq_weight_info wi{};
+    ftq_weight_info_init(&wi);
+    ftq_status st = ftq_weight_get_info(w, &wi);
+    if (st != FTQ_OK) return st;
+    const bool packed_glu = (ep && (ep->flags & FTQ_EPI_PACKED_GATE_UP) != 0u);
+    const uint32_t out_rows = packed_glu ? (wi.fmt.rows / 2u) : wi.fmt.rows;
+    const size_t xbytes = size_t(batch) * size_t(wi.fmt.cols) * sizeof(float);
+    const size_t ybytes = size_t(batch) * size_t(out_rows) * sizeof(float);
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ftq_metal_device(ctx);
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLBuffer> bx = [dev newBufferWithBytes:x length:std::max<size_t>(xbytes, 16u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> by = [dev newBufferWithLength:std::max<size_t>(ybytes, 16u) options:MTLResourceStorageModeShared];
+        ftq_epilogue ep_local{};
+        if (ep) {
+            ep_local = *ep;
+            if (w_gate) ep_local.w_gate = w_gate;
+        }
+        ftq_linear_op op{};
+        ftq_linear_op_init(&op);
+        op.batch = batch;
+        op.x_dtype = FTQ_DTYPE_F32;
+        op.y_dtype = FTQ_DTYPE_F32;
+        op.prec_flags = prec_flags;
+        op.x = ftq_buf_mtl((__bridge void *)bx, 0u, bx.length);
+        op.y = ftq_buf_mtl((__bridge void *)by, 0u, by.length);
+        op.epilogue = ep ? &ep_local : nullptr;
+
+        ftq_op_check_arg ca{};
+        ftq_op_check_arg_init(&ca, FTQ_OP_LINEAR);
+        ca.weight = w;
+        ca.op_desc = &op;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        st = ftq_op_check(ctx, &ca, &req);
+        if (st != FTQ_OK) return st;
+        id<MTLBuffer> bscr = (req.scratch_bytes > 0u)
+            ? [dev newBufferWithLength:size_t(req.scratch_bytes) options:MTLResourceStorageModePrivate]
+            : nil;
+        ftq_buf scr = bscr ? ftq_buf_mtl((__bridge void *)bscr, 0u, bscr.length) : ftq_buf_null();
+
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        ftq_cmd fcmd = ftq_cmd_metal((__bridge void *)cmd, nullptr, scr, 0u);
+        st = ftq_linear(ctx, &fcmd, w, &op);
+        if (st != FTQ_OK) return st;
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return FTQ_ERROR_BACKEND;
+        std::memcpy(y, by.contents, ybytes);
+    }
+    return FTQ_OK;
+}
+
+ftq_status sync_moe_routed_f32(ftq_ctx *ctx, ftq_projection proj, ftq_projection gate_proj,
+                               uint32_t n_tokens, uint32_t top_k, uint32_t n_x_slots,
+                               const int32_t *ids, const float *x, const float *probs, float *y,
+                               uint32_t output_mode, uint32_t prec_flags, const ftq_epilogue *ep) {
+    if (!ctx || !proj.table || !ids || !x || !y || n_tokens == 0u || top_k == 0u) return FTQ_ERROR_INVALID_ARG;
+    ftq_moe_table_info ti{};
+    ftq_moe_table_info_init(&ti);
+    ftq_status st = ftq_moe_table_get_info(proj.table, proj.part, &ti);
+    if (st != FTQ_OK) return st;
+    const bool packed_glu = (ep && (ep->flags & FTQ_EPI_PACKED_GATE_UP) != 0u);
+    const uint32_t out_rows = packed_glu ? (ti.rows / 2u) : ti.rows;
+    const size_t ids_bytes = size_t(n_tokens) * size_t(top_k) * sizeof(int32_t);
+    const size_t x_bytes = size_t(n_tokens) * size_t(n_x_slots) * size_t(ti.cols) * sizeof(float);
+    const size_t y_elems = (output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE)
+        ? (size_t(n_tokens) * size_t(out_rows))
+        : (size_t(n_tokens) * size_t(top_k) * size_t(out_rows));
+    const size_t y_bytes = y_elems * sizeof(float);
+    const size_t p_bytes = size_t(n_tokens) * size_t(top_k) * sizeof(float);
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ftq_metal_device(ctx);
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLBuffer> bids = [dev newBufferWithBytes:ids length:std::max<size_t>(ids_bytes, 16u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bx = [dev newBufferWithBytes:x length:std::max<size_t>(x_bytes, 16u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> by = [dev newBufferWithLength:std::max<size_t>(y_bytes, 16u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bp = probs ? [dev newBufferWithBytes:probs length:std::max<size_t>(p_bytes, 16u) options:MTLResourceStorageModeShared] : nil;
+
+        ftq_epilogue ep_local{};
+        if (ep) {
+            ep_local = *ep;
+            if (gate_proj.table) ep_local.gate_proj = gate_proj;
+        }
+        ftq_moe_routed_op op{};
+        ftq_moe_routed_op_init(&op);
+        op.n_tokens = n_tokens;
+        op.top_k = top_k;
+        op.n_x_slots = n_x_slots;
+        op.x_dtype = FTQ_DTYPE_F32;
+        op.y_dtype = FTQ_DTYPE_F32;
+        op.prec_flags = prec_flags;
+        op.output_mode = output_mode;
+        op.ids = ftq_buf_mtl((__bridge void *)bids, 0u, bids.length);
+        op.x = ftq_buf_mtl((__bridge void *)bx, 0u, bx.length);
+        op.y = ftq_buf_mtl((__bridge void *)by, 0u, by.length);
+        if (bp) op.probs = ftq_buf_mtl((__bridge void *)bp, 0u, bp.length);
+        op.epilogue = ep ? &ep_local : nullptr;
+
+        ftq_op_check_arg ca{};
+        ftq_op_check_arg_init(&ca, FTQ_OP_MOE_ROUTED);
+        ca.moe_proj = proj;
+        ca.op_desc = &op;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        st = ftq_op_check(ctx, &ca, &req);
+        if (st != FTQ_OK) return st;
+        id<MTLBuffer> bscr = (req.scratch_bytes > 0u)
+            ? [dev newBufferWithLength:size_t(req.scratch_bytes) options:MTLResourceStorageModePrivate]
+            : nil;
+        ftq_buf scr = bscr ? ftq_buf_mtl((__bridge void *)bscr, 0u, bscr.length) : ftq_buf_null();
+
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        ftq_cmd fcmd = ftq_cmd_metal((__bridge void *)cmd, nullptr, scr, 0u);
+        st = ftq_moe_routed(ctx, &fcmd, proj, &op);
+        if (st != FTQ_OK) return st;
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return FTQ_ERROR_BACKEND;
+        std::memcpy(y, by.contents, y_bytes);
+    }
+    return FTQ_OK;
+}
+
 } // namespace ftq_metal_test
 
 int ftq_test_metal_moe_dynamic(void) {

@@ -299,7 +299,7 @@ static ftq_status cpu_weight_bind(void * /*ctx_impl*/, const ftq_weight_bind_des
             resolve_lut_f32(&wd->tensor, *lut);
             wd->lut = lut;
         } else {
-            wd->lut = builtin_pair_lut(wd->tensor.fmt.lut_kind);
+            wd->lut = builtin_pair_lut(wd->tensor.fmt.lut_kind, wd->tensor.fmt.lut_id, wd->tensor.fmt.lut_version);
             if (!wd->lut) { free_weight_data(wd); return FTQ_ERROR_UNSUPPORTED; }
         }
         wd->padded_rows = padded_rows_for(wd->tensor.fmt);

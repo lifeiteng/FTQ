@@ -216,6 +216,7 @@ FTQ_LUT_INT8_1024 = 0
 FTQ_LUT_INT8_512 = 1
 FTQ_LUT_FP16_1024 = 2
 FTQ_LUT_FP16_512 = 3
+FTQ_LUT_E2M1_1024 = 4
 FTQ_LUT_DEFAULT = 0xFF
 FTQ_DEFAULT_REFINE_ITERS = 32
 FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 = 44  # >= 5.500 bpw defaults to FTQ_LUT_FP16_1024
@@ -228,12 +229,18 @@ def default_lut_kind(rate_q3: int) -> int:
 
 def _infer_custom_lut_kind(custom_lut: Union[np.ndarray, memoryview]) -> int:
     cl_arr = np.asarray(custom_lut)
+    if cl_arr.dtype == np.uint8 and cl_arr.shape == (FTQ_LUT_FIB1024,):
+        return FTQ_LUT_E2M1_1024
     if cl_arr.dtype == np.float16:
         return FTQ_LUT_FP16_512 if cl_arr.ndim >= 1 and cl_arr.shape[0] == FTQ_LUT_FIB512 else FTQ_LUT_FP16_1024
     return FTQ_LUT_INT8_512 if cl_arr.ndim >= 1 and cl_arr.shape[0] == FTQ_LUT_FIB512 else FTQ_LUT_INT8_1024
 
 FTQ_LUT_ID_CUSTOM = 0
 FTQ_LUT_ID_GAUSS_FIB = 1
+FTQ_LUT_ID_E2M1_S150 = 2
+FTQ_LUT_ID_E2M1_R165 = 3
+FTQ_LUT_ID_E2M1_P1_ROT = 4
+FTQ_LUT_ID_E2M1_P1_UNROT = 5
 
 FTQ_LUT_VER_CUSTOM = 0
 FTQ_LUT_VER_V1 = 1
@@ -1355,9 +1362,15 @@ def _builtin_lut_snapshot(lut_kind: int, lut_id: int, lut_version: int) -> np.nd
 
 
 def _normalize_custom_lut_np(custom_lut: Union[np.ndarray, memoryview], lut_kind: int) -> np.ndarray:
-    """Validate and normalize an externally provided [M, 2] custom LUT to canonical raw uint8 bytes."""
-    M = FTQ_LUT_FIB1024 if lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else FTQ_LUT_FIB512
+    """Validate and normalize an externally provided custom LUT to canonical raw uint8 bytes."""
     arr = np.asarray(custom_lut)
+    if lut_kind == FTQ_LUT_E2M1_1024:
+        if arr.dtype != np.uint8 or arr.shape != (FTQ_LUT_FIB1024,):
+            raise ValueError(f"custom_lut for E2M1 lut_kind={lut_kind} must have dtype uint8 and shape (1024,), got {arr.dtype} {arr.shape}")
+        if bool((arr & np.uint8(0x88)).any()):
+            raise ValueError("custom_lut E2M1 positive-quadrant bytes must satisfy (b & 0x88) == 0")
+        return np.ascontiguousarray(arr, dtype=np.uint8).copy()
+    M = FTQ_LUT_FIB1024 if lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else FTQ_LUT_FIB512
     if arr.shape != (M, 2):
         raise ValueError(f"custom_lut for lut_kind={lut_kind} must have shape ({M}, 2), got {arr.shape}")
     if lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512):
@@ -1454,7 +1467,7 @@ class Tensor:
             if scale_align == 0:
                 raise ValueError(f"unsupported scale_kind={int(fmt.scale_kind)}")
             require("scales", scales, sz.scales_bytes, scale_align)
-            lut_align = 1 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else 2
+            lut_align = 1 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_E2M1_1024) else 2
             require("lut", lut, sz.lut_bytes, lut_align)
         require("signs_in", signs_in, sz.signs_in_bytes)
         require("signs_out", signs_out, sz.signs_out_bytes)

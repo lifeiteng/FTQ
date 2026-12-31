@@ -1178,7 +1178,7 @@ static ftq_status dequant_i8_impl(const ftq_tensor *t, const ftq_internal::PairL
     DequantI8Ctx ctx{};
     ctx.t = t;
     ctx.kt = &ftq_internal::get_kernels();
-    if (ftq_internal::is_lut_int8(t->fmt.lut_kind)) {
+    if (ftq_internal::is_lut_dyadic_i8_grid(t->fmt.lut_kind)) {
         ftq_internal::resolve_lut_i8(t, ctx.lut_a_i8, ctx.lut_b_i8, &ctx.i8_shift, &ctx.i8_mask);
     }
     if (pre_lut) ctx.lut_f32 = *pre_lut;

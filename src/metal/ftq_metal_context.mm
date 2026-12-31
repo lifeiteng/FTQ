@@ -36,6 +36,10 @@ Pipeline pipeline(ftq_metal_ctx *c, id<MTLLibrary> library, NSString *name, MTLF
     id<MTLFunction> fn = constants
                              ? [library newFunctionWithName:name constantValues:constants error:&error]
                              : [library newFunctionWithName:name];
+    if (!constants && fn && fn.functionConstantsDictionary.count > 0) {
+        MTLFunctionConstantValues *empty = [MTLFunctionConstantValues new];
+        fn = [library newFunctionWithName:name constantValues:empty error:&error];
+    }
     Pipeline p = fn ? [c->device newComputePipelineStateWithFunction:fn error:&error] : nil;
     if (!p)
         NSLog(@"FTQ Metal pipeline %@: %@", name, error);
@@ -182,18 +186,28 @@ bool resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
                         const void *custom_lut, uint16_t out[FTQ_LUT_MAX_ENTRIES],
                         uint32_t *out_entries) {
     if (out_entries) *out_entries = 0u;
-    if (!ftq_internal::is_lut_int8(lut_kind)) return true;
+    if (!ftq_internal::is_lut_dyadic_i8_grid(lut_kind)) return true;
     const uint32_t M = ftq_internal::lut_entry_count(lut_kind);
     const void *src = custom_lut ? custom_lut : ftq_builtin_lut_resolve(lut_kind, lut_id, lut_version);
     if (!src || M == 0u || M > FTQ_LUT_MAX_ENTRIES) return false;
 #ifdef FTQ_TEST_COUNTERS
     ftq_test_add(FTQ_TEST_LUT, 1);
 #endif
-    const int8_t *p = static_cast<const int8_t *>(src);
-    for (uint32_t m = 0u; m < M; ++m) {
-        int qa = p[2u * m + 0u]; if (qa < 0) qa = -qa; if (qa > 127) qa = 127;
-        int qb = p[2u * m + 1u]; if (qb < 0) qb = -qb; if (qb > 127) qb = 127;
-        out[m] = uint16_t(uint8_t(qa)) | (uint16_t(uint8_t(qb)) << 8u);
+    if (ftq_internal::is_lut_e2m1(lut_kind)) {
+        const uint8_t *p = static_cast<const uint8_t *>(src);
+        for (uint32_t m = 0u; m < M; ++m) {
+            const uint8_t b = p[m];
+            const uint8_t qa = uint8_t(ftq_internal::kE2M1DyadicLevelsI8[b & 7u]);
+            const uint8_t qb = uint8_t(ftq_internal::kE2M1DyadicLevelsI8[(b >> 4u) & 7u]);
+            out[m] = uint16_t(qa) | (uint16_t(qb) << 8u);
+        }
+    } else {
+        const int8_t *p = static_cast<const int8_t *>(src);
+        for (uint32_t m = 0u; m < M; ++m) {
+            int qa = p[2u * m + 0u]; if (qa < 0) qa = -qa; if (qa > 127) qa = 127;
+            int qb = p[2u * m + 1u]; if (qb < 0) qb = -qb; if (qb > 127) qb = 127;
+            out[m] = uint16_t(uint8_t(qa)) | (uint16_t(uint8_t(qb)) << 8u);
+        }
     }
     if (out_entries) *out_entries = M;
     return true;
@@ -207,7 +221,13 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     std::lock_guard<std::mutex> guard(c->lock);
     uint32_t shift = w->lutEntries == 1024 ? 21 : 22, mask = w->lutEntries - 1;
     uint32_t tiles = w->pc / 16;
-    NSNumber *key = @((uint64_t(!var ? tiles : 0) << 32) | (w->lutEntries << 10) | (nc << 4) | (fb << 1) | var);
+    const bool is_e2m1 = (!var && w->is_e2m1 && w->lutE2M1 != nil);
+    const bool e2m1_clut = is_e2m1 && metal_use_e2m1_clut_for_fb(fb);
+    const bool use_fp4_t = is_e2m1 && metal_use_fp4_tensor();
+    w->bind_e2m1 = is_e2m1;
+    NSNumber *key = @((uint64_t(!var ? tiles : 0) << 32) | (uint64_t(is_e2m1 ? 1u : 0u) << 31) |
+                      (uint64_t(use_fp4_t ? 1u : 0u) << 30) | (uint64_t(e2m1_clut ? 1u : 0u) << 29) |
+                      (w->lutEntries << 10) | (nc << 4) | (fb << 1) | var);
     NSArray *pipelines = c->cache[key];
     auto make_constants = [&]() {
         MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
@@ -217,15 +237,17 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         [v setConstantValue:&shift type:MTLDataTypeUInt atIndex:3];
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
+        [v setConstantValue:&is_e2m1 type:MTLDataTypeBool atIndex:6];
         return v;
     };
     if (!pipelines) {
         MTLFunctionConstantValues *v = make_constants();
         Pipeline gemv_f32_precise = pipeline(c, c->librarySafe, @"gemv_f32_precise", v);
-        // Constant-address-space LUT avoids 4 KB TG copy + barriers: use it on all NSG for fb <= 1 or fb == 4,
-        // and on s4 (128 thr/TG) for fb == 2..3 (higher NSG on fb == 2..3 use TG LUT to avoid constant-cache saturation).
-        const bool opt_clut_s4 = (!var && fb <= 4u);
-        const bool opt_clut_s8_16 = (!var && (fb <= 1u || fb == 4u));
+        // 1 KB E2M1 defaults to 3-op subnormal SWAR CLUT for fb == 0 (0 TG LUT bytes, 0 TG barrier) and
+        // 1x/TG unpack into 4 KB TG half2 for fb >= 1; FTQ_METAL_E2M1_CLUT=0/1 overrides.
+        const bool opt_clut_s4 = (!var && (is_e2m1 ? (e2m1_clut && fb <= 4u) : (fb <= 4u)));
+        const bool opt_clut_s8_16 = (!var && (is_e2m1 ? (e2m1_clut && fb <= 4u) : (fb <= 1u || fb == 4u)));
+        const bool opt_rot_in_clut = (!var && (is_e2m1 ? (e2m1_clut && fb <= 4u) : (nc < 32u || fb <= 1u || fb == 4u)));
         Pipeline gemv_f32_opt = pipeline(c, c->libraryFast, opt_clut_s4 ? @"gemv_f32_opt_const_lut_s4" : @"gemv_f32_opt_s4", v);
         Pipeline gemv_f32_opt_s8 = pipeline(c, c->libraryFast, opt_clut_s8_16 ? @"gemv_f32_opt_const_lut_s8" : @"gemv_f32_opt_s8", v);
         Pipeline gemv_f32_opt_s16 = pipeline(c, c->libraryFast, opt_clut_s8_16 ? @"gemv_f32_opt_const_lut_s16" : @"gemv_f32_opt_s16", v);
@@ -233,7 +255,8 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
             gemv_f32_opt_s8 = nil;
         if (gemv_f32_opt_s16 && (gemv_f32_opt_s16.threadExecutionWidth != 32 || gemv_f32_opt_s16.maxTotalThreadsPerThreadgroup < 512))
             gemv_f32_opt_s16 = nil;
-        Pipeline gemv_f32_opt_rot_in = pipeline(c, c->libraryFast, @"gemv_f32_opt_rot_in", v);
+        Pipeline gemv_f32_opt_rot_in = pipeline(
+            c, c->libraryFast, opt_rot_in_clut ? @"gemv_f32_opt_rot_in_clut" : @"gemv_f32_opt_rot_in", v);
         Pipeline gemv_f32_precise_f32_to_f16 = pipeline(c, c->librarySafe, @"gemv_f32_precise_f32_to_f16", v);
         Pipeline gemv_f32_precise_f16_to_f32 = pipeline(c, c->librarySafe, @"gemv_f32_precise_f16_to_f32", v);
         Pipeline gemv_f32_precise_f16_io = pipeline(c, c->librarySafe, @"gemv_f32_precise_f16_io", v);
@@ -257,6 +280,11 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
                                         : nil;
         if (gemm_w8a8_tensor && (gemm_w8a8_tensor.threadExecutionWidth != 32 || gemm_w8a8_tensor.maxTotalThreadsPerThreadgroup < 128))
             gemm_w8a8_tensor = nil;
+        Pipeline gemm_fp4_tensor = (use_fp4_t && fb == 0u && c->hasFp4Tensor && c->libraryTensorFp4)
+                                       ? pipeline(c, c->libraryTensorFp4, @"gemm_fp4_tensor", v)
+                                       : nil;
+        if (gemm_fp4_tensor && (gemm_fp4_tensor.threadExecutionWidth != 32 || gemm_fp4_tensor.maxTotalThreadsPerThreadgroup < 128))
+            gemm_fp4_tensor = nil;
         Pipeline gemv_f16_fast = nil;
         if (!var) {
             gemv_f16_fast = pipeline(c, c->libraryFast, @"gemv_f16_fast", v);
@@ -301,7 +329,8 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
                        gemv_f32_opt_rot_in,
                        (gemm_w8a8_tensor ? (id)gemm_w8a8_tensor : (id)[NSNull null]),
                        (gemv_f32_opt_s8 ? (id)gemv_f32_opt_s8 : (id)[NSNull null]),
-                       (gemv_f32_opt_s16 ? (id)gemv_f32_opt_s16 : (id)[NSNull null]) ];
+                       (gemv_f32_opt_s16 ? (id)gemv_f32_opt_s16 : (id)[NSNull null]),
+                       (gemm_fp4_tensor ? (id)gemm_fp4_tensor : (id)[NSNull null]) ];
         c->cache[key] = pipelines;
     }
     w->gemv_f32_precise = pipelines[0];
@@ -325,6 +354,7 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     w->gemm_w8a8_tensor = (pipelines[18] != [NSNull null]) ? pipelines[18] : nil;
     w->gemv_f32_opt[1] = (pipelines[19] != [NSNull null]) ? pipelines[19] : nil;
     w->gemv_f32_opt[2] = (pipelines[20] != [NSNull null]) ? pipelines[20] : nil;
+    w->gemm_fp4_tensor = (pipelines[21] != [NSNull null]) ? pipelines[21] : nil;
     // The shared cache key omits N, rotation and scale safety. Extend the entry
     // only on the first eligible bind, even if an earlier tensor used the same K.
     const uint32_t n = w->fmt.rows, k = w->fmt.cols;
@@ -333,8 +363,9 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     if (measured && w->gemm_f16_tensor && c->fwht128SplitK && w->fp16_mma_safe &&
         !var && nc == 32 && (fb == 1 || fb == 2) && mask == 1023 &&
         w->fmt.flags == FTQ_FLAG_ROT_BOTH_128 &&
-        (w->fmt.lut_kind == FTQ_LUT_INT8_1024 || w->fmt.lut_kind == FTQ_LUT_FP16_1024)) {
-        constexpr NSUInteger first = 21;
+        (w->fmt.lut_kind == FTQ_LUT_INT8_1024 || w->fmt.lut_kind == FTQ_LUT_FP16_1024 ||
+         w->fmt.lut_kind == FTQ_LUT_E2M1_1024)) {
+        constexpr NSUInteger first = 22;
         if (pipelines.count == first) {
             NSMutableArray *extended = [pipelines mutableCopy];
             MTLFunctionConstantValues *v = make_constants();
@@ -417,9 +448,21 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
     }
     for (uint32_t i = 0u; i < pr; ++i)
         static_cast<float *>(w->scales.contents)[i] = ftq_internal::load_row_scale(&tv, i);
+    const bool custom_lut = (tv.fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0u;
     uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
-    ftq_internal::resolve_lut_half2_u32(tv.fmt.lut_kind, tv.lut, lut_h2, &w->lutEntries);
+    ftq_internal::resolve_lut_half2_u32(tv.fmt.lut_kind, custom_lut ? tv.lut : nullptr, lut_h2, &w->lutEntries,
+                                        tv.fmt.lut_id, tv.fmt.lut_version);
     w->lutHalf2 = allocate(c, w->lutEntries * sizeof(uint32_t), lut_h2);
+    w->is_e2m1 = ftq_internal::is_lut_e2m1(tv.fmt.lut_kind);
+    w->bind_e2m1 = false;
+    if (w->is_e2m1) {
+        const void *raw_e2m1 = custom_lut
+            ? tv.lut
+            : ftq_builtin_lut_resolve(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version);
+        if (!raw_e2m1) return FTQ_ERROR_UNSUPPORTED;
+        w->lutE2M1 = allocate(c, FTQ_LUT_FIB1024, raw_e2m1);
+        if (!w->lutE2M1) return FTQ_ERROR_OUT_OF_MEMORY;
+    }
     ftq_internal::PairLutF32 lut;
     ftq_internal::resolve_lut_f32(&tv, lut);
     w->lut32 = allocate(c, lut.entries * 2u * sizeof(float));
@@ -438,10 +481,11 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
         w->w8a8_eligible = false;
         return FTQ_OK;
     }
-    if (ftq_internal::is_lut_int8(tv.fmt.lut_kind)) {
+    if (ftq_internal::is_lut_dyadic_i8_grid(tv.fmt.lut_kind)) {
         uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
         uint32_t i8_entries = 0u;
-        if (!resolve_lut_i8_u16(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, tv.lut, lut_i8, &i8_entries))
+        if (!resolve_lut_i8_u16(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version,
+                                custom_lut ? tv.lut : nullptr, lut_i8, &i8_entries))
             return FTQ_ERROR_UNSUPPORTED;
         if (i8_entries > 0u) {
             w->lutI8 = allocate(c, size_t(i8_entries) * sizeof(uint16_t), lut_i8);
@@ -587,6 +631,27 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
                     c->ptMoeGroupedW8A8Mxfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_mxfp4_tensor");
                     c->ptMoeGroupedW8A8Nvfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_nvfp4_tensor");
                     c->hasTensor = true;
+
+                    // Optional Metal 4.1 native metal_fp4_e2m1_format NAX matmul2d library (M5 family).
+                    MTLCompileOptions *fp4Opts = [MTLCompileOptions new];
+                    fp4Opts.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
+                    if (@available(macOS 15.0, *)) {
+                        fp4Opts.mathMode = MTLMathModeSafe;
+                        fp4Opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+                    }
+                    NSString *fp4Source = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShaderTensorFp4];
+                    NSError *fp4Err = nil;
+                    id<MTLLibrary> fp4Lib = [c->device newLibraryWithSource:fp4Source options:fp4Opts error:&fp4Err];
+                    if (!fp4Lib) {
+                        MTLCompileOptions *fp4Fallback = [MTLCompileOptions new];
+                        fp4Fallback.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
+                        fp4Err = nil;
+                        fp4Lib = [c->device newLibraryWithSource:fp4Source options:fp4Fallback error:&fp4Err];
+                    }
+                    if (fp4Lib) {
+                        c->libraryTensorFp4 = fp4Lib;
+                        c->hasFp4Tensor = true;
+                    }
                 }
             } else if (tErr) {
                 NSLog(@"FTQ Metal tensor shader compilation: %@", tErr);
@@ -2241,6 +2306,10 @@ bool ctx_has_tensor_ops(const ftq_metal_ctx *c) {
     return c && c->hasTensor && c->libraryTensor != nil;
 }
 
+bool ctx_has_fp4_tensor_ops(const ftq_metal_ctx *c) {
+    return c && c->hasFp4Tensor && c->libraryTensorFp4 != nil;
+}
+
 id<MTLComputePipelineState> ctx_pipeline(const ftq_metal_ctx *c, CtxPipe which) {
     if (!c) return nil;
     switch (which) {
@@ -2270,6 +2339,7 @@ bool tensor_view(const ftq_metal_ctx *c, const ftq_metal_tensor *w, TensorView *
     out->tile_row_rates = w->tile_row_rates;
     out->scales = w->scales;
     out->lut_half2 = w->lutHalf2;
+    out->lut_e2m1 = w->lutE2M1;
     out->lut_i8 = w->lutI8;
     out->in_signs = w->inSigns;
     out->out_signs = w->outSigns;
@@ -2283,6 +2353,7 @@ bool tensor_view(const ftq_metal_ctx *c, const ftq_metal_tensor *w, TensorView *
     out->fp16_mma_safe = w->fp16_mma_safe;
     out->w8a8_eligible = w->w8a8_eligible;
     out->is_pt = w->pt.is_pt;
+    out->is_e2m1 = w->is_e2m1;
     return true;
 }
 
@@ -2294,6 +2365,7 @@ bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, MoeTa
     out->row_rates_pool = tbl->row_rates_pool;
     out->scales_pool = tbl->scales_pool;
     out->lut_half2_pool = tbl->lut_half2_pool;
+    out->lut_e2m1_pool = tbl->lut_e2m1_pool;
     out->lut_i8_pool = tbl->lut_i8_pool;
     out->max_slots = tbl->max_slots;
     out->rows = tbl->rows;
@@ -2310,6 +2382,8 @@ bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_part *tbl, MoeTa
     out->all_w8a8_eligible = tbl->all_w8a8_eligible;
     out->is_pt = tbl->is_pt;
     out->single_builtin_lut = tbl->single_builtin_lut;
+    out->single_unique_lut = tbl->single_unique_lut;
+    out->all_e2m1 = tbl->all_e2m1;
     out->builtin_lut_kind = tbl->builtin_lut_kind;
     out->builtin_lut_id = tbl->builtin_lut_id;
     out->builtin_lut_version = tbl->builtin_lut_version;
@@ -2341,6 +2415,7 @@ const char *shader_source(ShaderPart part) {
         case ShaderPart::core: return kShaderCore;
         case ShaderPart::gemm_moe: return kShaderGemmMoe;
         case ShaderPart::tensor: return kShaderTensor;
+        case ShaderPart::tensor_fp4: return kShaderTensorFp4;
     }
     return nullptr;
 }
@@ -2366,12 +2441,17 @@ MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c, const ftq_metal_
         grouped_pipe = w8a8_pipe;
         use_tensor_grouped = true;
     } else if (use_fp16_grouped) {
+        const bool can_fp4 =
+            tbl->uniform_rate && ((tbl->pc_max & 31u) == 0u) && (tbl->moe_grouped_fp4_tensor_uniform != nil);
         grouped_pipe =
             tbl->uniform_rate
-                ? (tbl->moe_grouped_tensor_uniform ? tbl->moe_grouped_tensor_uniform : tbl->moe_grouped_mma_uniform)
+                ? (can_fp4 ? tbl->moe_grouped_fp4_tensor_uniform
+                           : (tbl->moe_grouped_tensor_uniform ? tbl->moe_grouped_tensor_uniform : tbl->moe_grouped_mma_uniform))
                 : (c->moeGroupedF16Tensor ? c->moeGroupedF16Tensor : c->moeGroupedF16Mma);
         use_tensor_grouped =
-            (grouped_pipe == tbl->moe_grouped_tensor_uniform || grouped_pipe == c->moeGroupedF16Tensor);
+            (grouped_pipe == tbl->moe_grouped_fp4_tensor_uniform ||
+             grouped_pipe == tbl->moe_grouped_tensor_uniform ||
+             grouped_pipe == c->moeGroupedF16Tensor);
     }
     if (!grouped_pipe) return out;
     out.grouped = true;
@@ -2379,7 +2459,7 @@ MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c, const ftq_metal_
     out.use_tensor_grouped = use_tensor_grouped;
     out.grouped_pipe = grouped_pipe;
     out.tile_m =
-        (use_tensor_grouped && c->device.maxThreadgroupMemoryLength >= 18432u && n_pairs > 22u * tbl->max_slots)
+        (use_tensor_grouped && c->device.maxThreadgroupMemoryLength >= 16384u && n_pairs > 22u * tbl->max_slots)
             ? 64u
             : 32u;
     return out;

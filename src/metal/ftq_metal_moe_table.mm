@@ -9,15 +9,19 @@ using namespace ftq_metal_internal;
 
 namespace {
 ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t lutEntries, bool use_clut,
+                          bool is_e2m1,
                           Pipeline *out_gemv, Pipeline *out_gemv_norot,
                           Pipeline *out_gemv_norot_r4_s4, Pipeline *out_gemv_norot_r4_s8,
                           Pipeline *out_mma, Pipeline *out_tensor,
-                          Pipeline *out_w8a8_tensor) {
+                          Pipeline *out_fp4_tensor, Pipeline *out_w8a8_tensor) {
     std::lock_guard<std::mutex> guard(c->lock);
     uint32_t shift = lutEntries == 1024u ? 21u : 22u, mask = lutEntries - 1u;
     bool var = false;
     uint32_t tiles = 0u;
-    NSNumber *key = @((uint64_t(use_clut ? 1u : 0u) << 28) | (uint64_t(lutEntries) << 12) | (uint64_t(nc) << 4) | fb);
+    const bool use_fp4_t = is_e2m1 && metal_use_fp4_tensor();
+    NSNumber *key = @((uint64_t(use_fp4_t ? 1u : 0u) << 30) |
+                      (uint64_t(is_e2m1 ? 1u : 0u) << 29) | (uint64_t(use_clut ? 1u : 0u) << 28) |
+                      (uint64_t(lutEntries) << 12) | (uint64_t(nc) << 4) | fb);
     NSArray *pipelines = c->moeCache[key];
     if (!pipelines) {
         MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
@@ -27,16 +31,15 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
         [v setConstantValue:&shift type:MTLDataTypeUInt atIndex:3];
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
+        [v setConstantValue:&is_e2m1 type:MTLDataTypeBool atIndex:6];
         Pipeline moe_gemv_uniform =
             pipeline(c, c->libraryFast, use_clut ? @"moe_gemv_f32_uniform_clut" : @"moe_gemv_f32_uniform", v);
         Pipeline moe_gemv_uniform_norot = pipeline(
             c, c->libraryFast, use_clut ? @"moe_gemv_f32_uniform_norot_clut" : @"moe_gemv_f32_uniform_norot", v);
-        Pipeline moe_gemv_norot_r4_s4 = use_clut
-                                            ? nil
-                                            : pipeline(c, c->libraryFast, @"moe_gemv_f32_uniform_norot_r4_s4", v);
-        Pipeline moe_gemv_norot_r4_s8 = use_clut
-                                            ? nil
-                                            : pipeline(c, c->libraryFast, @"moe_gemv_f32_uniform_norot_r4_s8", v);
+        Pipeline moe_gemv_norot_r4_s4 = pipeline(
+            c, c->libraryFast, use_clut ? @"moe_gemv_f32_uniform_norot_r4_clut_s4" : @"moe_gemv_f32_uniform_norot_r4_s4", v);
+        Pipeline moe_gemv_norot_r4_s8 = pipeline(
+            c, c->libraryFast, use_clut ? @"moe_gemv_f32_uniform_norot_r4_clut_s8" : @"moe_gemv_f32_uniform_norot_r4_s8", v);
         if (moe_gemv_norot_r4_s4 && moe_gemv_norot_r4_s4.maxTotalThreadsPerThreadgroup < 128)
             moe_gemv_norot_r4_s4 = nil;
         if (moe_gemv_norot_r4_s8 && moe_gemv_norot_r4_s8.maxTotalThreadsPerThreadgroup < 256)
@@ -47,6 +50,11 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
                                           : nil;
         if (moe_tensor_uniform && (moe_tensor_uniform.threadExecutionWidth != 32 || moe_tensor_uniform.maxTotalThreadsPerThreadgroup < 128))
             moe_tensor_uniform = nil;
+        Pipeline moe_fp4_tensor_uniform = (use_fp4_t && fb == 0u && c->hasFp4Tensor && c->libraryTensorFp4)
+                                              ? pipeline(c, c->libraryTensorFp4, @"moe_grouped_fp4_tensor_uniform", v)
+                                              : nil;
+        if (moe_fp4_tensor_uniform && (moe_fp4_tensor_uniform.threadExecutionWidth != 32 || moe_fp4_tensor_uniform.maxTotalThreadsPerThreadgroup < 128))
+            moe_fp4_tensor_uniform = nil;
         Pipeline moe_w8a8_tensor_uniform = (c->hasTensor && c->libraryTensor)
                                                ? pipeline(c, c->libraryTensor, @"moe_grouped_w8a8_tensor_uniform", v)
                                                : nil;
@@ -60,7 +68,8 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
         pipelines = @[ moe_gemv_uniform, moe_mma_uniform, (moe_tensor_uniform ? (id)moe_tensor_uniform : (id)[NSNull null]),
                        moe_gemv_uniform_norot, (moe_w8a8_tensor_uniform ? (id)moe_w8a8_tensor_uniform : (id)[NSNull null]),
                        (moe_gemv_norot_r4_s4 ? (id)moe_gemv_norot_r4_s4 : (id)[NSNull null]),
-                       (moe_gemv_norot_r4_s8 ? (id)moe_gemv_norot_r4_s8 : (id)[NSNull null]) ];
+                       (moe_gemv_norot_r4_s8 ? (id)moe_gemv_norot_r4_s8 : (id)[NSNull null]),
+                       (moe_fp4_tensor_uniform ? (id)moe_fp4_tensor_uniform : (id)[NSNull null]) ];
         c->moeCache[key] = pipelines;
     }
     *out_gemv = pipelines[0];
@@ -70,6 +79,7 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
     *out_w8a8_tensor = (pipelines[4] != [NSNull null]) ? pipelines[4] : nil;
     *out_gemv_norot_r4_s4 = (pipelines[5] != [NSNull null]) ? pipelines[5] : nil;
     *out_gemv_norot_r4_s8 = (pipelines[6] != [NSNull null]) ? pipelines[6] : nil;
+    *out_fp4_tensor = (pipelines[7] != [NSNull null]) ? pipelines[7] : nil;
     return FTQ_OK;
 }
 } // namespace
@@ -374,6 +384,7 @@ static ftq_status build_static_moe_part(
         std::vector<float> h_scales;
         std::vector<float> h_luts;
         std::vector<uint32_t> h_luts_h2;
+        std::vector<uint8_t> h_luts_e2m1;
         std::vector<uint16_t> h_luts_i8;
         struct BuiltinLutKey {
             uint8_t kind;
@@ -382,7 +393,15 @@ static ftq_status build_static_moe_part(
             uint64_t off_elems;
             uint64_t i8_off_elems;
         };
+        struct UniqueLutKey {
+            uint8_t kind;
+            const void *raw_ptr;
+            size_t raw_bytes;
+            uint64_t off_elems;
+            uint64_t i8_off_elems;
+        };
         std::vector<BuiltinLutKey> builtin_luts;
+        std::vector<UniqueLutKey> unique_luts;
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
         struct OvfProbeSlot {
             uint32_t slot;
@@ -394,6 +413,7 @@ static ftq_status build_static_moe_part(
         uint64_t running_off = 0ull;
         bool uniform_rate = true;
         bool has_custom_lut = false;
+        bool all_e2m1 = (n_slots > 0u);
         bool all_fp16_mma_safe = true;
         bool all_w8a8_eligible = true;
         bool shared_rot_in = (n_slots > 0u);
@@ -520,7 +540,8 @@ static ftq_status build_static_moe_part(
                 tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, tv.lut);
             bool slot_may_ovf = false;
 #endif
-            bool slot_w8a8_eligible = ftq_internal::is_lut_int8(tv.fmt.lut_kind);
+            if (!ftq_internal::is_lut_e2m1(tv.fmt.lut_kind)) all_e2m1 = false;
+            bool slot_w8a8_eligible = ftq_internal::is_lut_dyadic_i8_grid(tv.fmt.lut_kind);
             uint64_t packed_payload = 0ull;
             for (uint32_t i = 0u; i < nr; ++i) {
                 ftq_rate_info(var ? tv.row_meta[i].rate_q3 : tv.fmt.rate_q3, &spec);
@@ -559,38 +580,53 @@ static ftq_status build_static_moe_part(
             if (!check_fp16_mma_safe(lut, &h_rates[row_rates_off_elems], nr)) {
                 all_fp16_mma_safe = false;
             }
-            uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
-            uint32_t lut_h2_entries = 0u;
-            ftq_internal::resolve_lut_half2_u32(tv.fmt.lut_kind, tv.lut, lut_h2, &lut_h2_entries);
             const bool custom_lut = (tv.fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0u;
             if (custom_lut) has_custom_lut = true;
-            bool found_builtin = false;
+            const void *slot_raw_lut = custom_lut
+                ? tv.lut
+                : ftq_builtin_lut_resolve(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version);
+            const size_t slot_raw_bytes = ftq_lut_byte_size(tv.fmt.lut_kind);
+            if (!slot_raw_lut || slot_raw_bytes == 0u) return FTQ_ERROR_UNSUPPORTED;
+
+            uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
+            uint32_t lut_h2_entries = 0u;
+            ftq_internal::resolve_lut_half2_u32(tv.fmt.lut_kind, custom_lut ? tv.lut : nullptr, lut_h2,
+                                                &lut_h2_entries, tv.fmt.lut_id, tv.fmt.lut_version);
             if (!custom_lut) {
+                bool seen_bk = false;
                 for (const BuiltinLutKey &bk : builtin_luts) {
                     if (bk.kind == tv.fmt.lut_kind && bk.id == tv.fmt.lut_id && bk.version == tv.fmt.lut_version) {
-                        lut_off_elems = bk.off_elems;
-                        lut_i8_off_elems = bk.i8_off_elems;
-                        found_builtin = true;
+                        seen_bk = true;
                         break;
                     }
                 }
+                if (!seen_bk) {
+                    builtin_luts.push_back({tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, 0ull, 0ull});
+                }
             }
-            if (!found_builtin) {
+            bool found_unique = false;
+            for (const UniqueLutKey &uk : unique_luts) {
+                if (uk.kind == tv.fmt.lut_kind && uk.raw_bytes == slot_raw_bytes &&
+                    (uk.raw_ptr == slot_raw_lut || std::memcmp(uk.raw_ptr, slot_raw_lut, slot_raw_bytes) == 0)) {
+                    lut_off_elems = uk.off_elems;
+                    lut_i8_off_elems = uk.i8_off_elems;
+                    found_unique = true;
+                    break;
+                }
+            }
+            if (!found_unique) {
                 lut_off_elems = uint64_t(h_luts.size() / 2u);
-                if (ftq_internal::is_lut_int8(tv.fmt.lut_kind)) {
+                if (ftq_internal::is_lut_dyadic_i8_grid(tv.fmt.lut_kind)) {
                     uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
                     uint32_t lut_i8_entries = 0u;
                     if (!resolve_lut_i8_u16(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version,
-                                            tv.lut, lut_i8, &lut_i8_entries)) {
+                                            custom_lut ? tv.lut : nullptr, lut_i8, &lut_i8_entries)) {
                         return FTQ_ERROR_UNSUPPORTED;
                     }
                     lut_i8_off_elems = uint64_t(h_luts_i8.size());
                     h_luts_i8.insert(h_luts_i8.end(), lut_i8, lut_i8 + lut_i8_entries);
                 }
-                if (!custom_lut) {
-                    builtin_luts.push_back(
-                        {tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, lut_off_elems, lut_i8_off_elems});
-                }
+                unique_luts.push_back({tv.fmt.lut_kind, slot_raw_lut, slot_raw_bytes, lut_off_elems, lut_i8_off_elems});
                 const size_t old_sz = h_luts.size();
                 h_luts.resize(old_sz + size_t(lut.entries) * 2u);
                 for (uint32_t i = 0u; i < lut.entries; ++i) {
@@ -601,6 +637,10 @@ static ftq_status build_static_moe_part(
                 h_luts_h2.resize(old_h2 + size_t(lut_h2_entries));
                 for (uint32_t i = 0u; i < lut_h2_entries; ++i) {
                     h_luts_h2[old_h2 + i] = lut_h2[i];
+                }
+                if (ftq_internal::is_lut_e2m1(tv.fmt.lut_kind)) {
+                    const auto *e2m1_src = static_cast<const uint8_t *>(slot_raw_lut);
+                    h_luts_e2m1.insert(h_luts_e2m1.end(), e2m1_src, e2m1_src + slot_raw_bytes);
                 }
             }
             all_w8a8_eligible = all_w8a8_eligible && slot_w8a8_eligible;
@@ -637,6 +677,8 @@ static ftq_status build_static_moe_part(
         }
 
         tbl->uniform_rate = uniform_rate;
+        tbl->all_e2m1 = all_e2m1;
+        tbl->single_unique_lut = (unique_luts.size() == 1u);
         if (!has_custom_lut && builtin_luts.size() == 1u) {
             tbl->single_builtin_lut = true;
             tbl->builtin_lut_kind = builtin_luts[0].kind;
@@ -648,17 +690,22 @@ static ftq_status build_static_moe_part(
         tbl->shared_rot_out = shared_rot_out;
         tbl->shared_signs_in_off = shared_rot_in ? shared_sin_off : 0ull;
         tbl->shared_signs_out_off = shared_rot_out ? shared_sout_off : 0ull;
+        if (all_e2m1) {
+            tbl->lut_e2m1_pool = allocate(c, h_luts_e2m1.size(), h_luts_e2m1.data());
+            if (!tbl->lut_e2m1_pool) return FTQ_ERROR_OUT_OF_MEMORY;
+        }
         if (uniform_rate) {
             tbl->u_nc = u_nc;
             tbl->u_fb = u_fb;
             tbl->u_lut_entries = u_lut_entries;
-            const bool use_clut = (u_nc < 32u || u_fb <= 4u) &&
-                                  (h_luts_h2.size() * sizeof(uint32_t) <= 65536u);
+            const size_t active_lut_bytes = all_e2m1 ? h_luts_e2m1.size() : (h_luts_h2.size() * sizeof(uint32_t));
+            const bool use_clut = (!all_e2m1 || metal_use_e2m1_clut_for_fb(u_fb)) &&
+                                  (u_nc < 32u || u_fb <= 4u) && (active_lut_bytes <= 65536u);
             Pipeline gemv_u = nil, gemv_u_norot = nil, gemv_u_norot_r4_s4 = nil, gemv_u_norot_r4_s8 = nil,
-                     mma_u = nil, tensor_u = nil, w8a8_tensor_u = nil;
-            ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, use_clut, &gemv_u, &gemv_u_norot,
-                                              &gemv_u_norot_r4_s4, &gemv_u_norot_r4_s8, &mma_u,
-                                              &tensor_u, &w8a8_tensor_u);
+                     mma_u = nil, tensor_u = nil, fp4_tensor_u = nil, w8a8_tensor_u = nil;
+            ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, use_clut, all_e2m1,
+                                              &gemv_u, &gemv_u_norot, &gemv_u_norot_r4_s4, &gemv_u_norot_r4_s8,
+                                              &mma_u, &tensor_u, &fp4_tensor_u, &w8a8_tensor_u);
             if (sp_st != FTQ_OK) return sp_st;
             tbl->moe_gemv_uniform = gemv_u;
             tbl->moe_gemv_uniform_norot = gemv_u_norot;
@@ -666,6 +713,7 @@ static ftq_status build_static_moe_part(
             tbl->moe_gemv_uniform_norot_r4_s8 = gemv_u_norot_r4_s8;
             tbl->moe_grouped_mma_uniform = mma_u;
             tbl->moe_grouped_tensor_uniform = tensor_u;
+            tbl->moe_grouped_fp4_tensor_uniform = fp4_tensor_u;
             tbl->moe_grouped_w8a8_tensor_uniform = w8a8_tensor_u;
         }
 
@@ -868,9 +916,6 @@ static ftq_status build_dynamic_moe_part(
     if (weight_class->scale_kind != FTQ_SCALE_FP16 && weight_class->scale_kind != FTQ_SCALE_FP32) {
         return FTQ_ERROR_UNSUPPORTED;
     }
-    if (weight_class->lut_id != FTQ_LUT_ID_GAUSS_FIB || weight_class->lut_version != FTQ_LUT_VER_V1) {
-        return FTQ_ERROR_UNSUPPORTED;
-    }
     const void *raw_lut = ftq_builtin_lut_resolve(weight_class->lut_kind, weight_class->lut_id, weight_class->lut_version);
     if (!raw_lut) return FTQ_ERROR_UNSUPPORTED;
     ftq_rate_spec spec{};
@@ -915,6 +960,8 @@ static ftq_status build_dynamic_moe_part(
         tbl->shared_rot_out = false;
         tbl->uniform_rate = true;
         tbl->single_builtin_lut = true;
+        tbl->single_unique_lut = true;
+        tbl->all_e2m1 = ftq_internal::is_lut_e2m1(weight_class->lut_kind);
         tbl->is_dynamic = true;
         tbl->builtin_lut_kind = weight_class->lut_kind;
         tbl->builtin_lut_id = weight_class->lut_id;
@@ -927,12 +974,14 @@ static ftq_status build_dynamic_moe_part(
         tbl->blob_buf = buf;
 
         ftq_internal::PairLutF32 lut{};
-        ftq_internal::resolve_lut_f32_from_raw(weight_class->lut_kind, raw_lut, lut);
+        ftq_internal::resolve_lut_f32_from_raw(weight_class->lut_kind, raw_lut, lut,
+                                               weight_class->lut_id, weight_class->lut_version);
         tbl->u_lut_entries = lut.entries;
 
         uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
         uint32_t lut_h2_entries = 0u;
-        ftq_internal::resolve_lut_half2_u32(weight_class->lut_kind, raw_lut, lut_h2, &lut_h2_entries);
+        ftq_internal::resolve_lut_half2_u32(weight_class->lut_kind, raw_lut, lut_h2, &lut_h2_entries,
+                                            weight_class->lut_id, weight_class->lut_version);
 
         size_t total_rates_bytes = 0u, total_scales_bytes = 0u;
         if (!ftq_internal::safe_mul_size(total_rates_elems, sizeof(TileRowRate), &total_rates_bytes) ||
@@ -949,6 +998,10 @@ static ftq_status build_dynamic_moe_part(
         tbl->scales_pool = allocate(c, total_scales_bytes);
         tbl->lut_pool = allocate(c, size_t(lut.entries) * 2u * sizeof(float), lut.ab);
         tbl->lut_half2_pool = allocate(c, size_t(lut_h2_entries) * sizeof(uint32_t), lut_h2);
+        if (tbl->all_e2m1) {
+            tbl->lut_e2m1_pool = allocate(c, FTQ_LUT_FIB1024, raw_lut);
+            if (!tbl->lut_e2m1_pool) return FTQ_ERROR_OUT_OF_MEMORY;
+        }
         if (!tbl->slots_buf || !tbl->slots_buf.contents ||
             !tbl->slot_valid_buf || !tbl->slot_valid_buf.contents ||
             !tbl->row_rates_pool || !tbl->row_rates_pool.contents ||
@@ -970,7 +1023,7 @@ static ftq_status build_dynamic_moe_part(
         }
 
         tbl->all_fp16_mma_safe = check_fp16_mma_safe(lut, rates_dst, nr);
-        tbl->all_w8a8_eligible = (spec.fine_bits == 0u) && ftq_internal::is_lut_int8(weight_class->lut_kind);
+        tbl->all_w8a8_eligible = (spec.fine_bits == 0u) && ftq_internal::is_lut_dyadic_i8_grid(weight_class->lut_kind);
 
         auto *slots_dst = static_cast<MetalMoeSlot *>(tbl->slots_buf.contents);
         for (uint32_t s = 0u; s < max_slots; ++s) {
@@ -986,13 +1039,14 @@ static ftq_status build_dynamic_moe_part(
             sl.fine_bits = spec.fine_bits;
         }
 
-        const bool use_clut = (spec.nc < 32u || spec.fine_bits <= 4u) &&
-                              (size_t(lut_h2_entries) * sizeof(uint32_t) <= 65536u);
+        const size_t active_lut_bytes = tbl->all_e2m1 ? FTQ_LUT_FIB1024 : (size_t(lut_h2_entries) * sizeof(uint32_t));
+        const bool use_clut = (!tbl->all_e2m1 || metal_use_e2m1_clut_for_fb(spec.fine_bits)) &&
+                              (spec.nc < 32u || spec.fine_bits <= 4u) && (active_lut_bytes <= 65536u);
         Pipeline gemv_u = nil, gemv_u_norot = nil, gemv_u_norot_r4_s4 = nil, gemv_u_norot_r4_s8 = nil,
-                 mma_u = nil, tensor_u = nil, w8a8_tensor_u = nil;
-        st = specialize_moe(c, spec.nc, spec.fine_bits, lut.entries, use_clut, &gemv_u, &gemv_u_norot,
-                            &gemv_u_norot_r4_s4, &gemv_u_norot_r4_s8, &mma_u,
-                            &tensor_u, &w8a8_tensor_u);
+                 mma_u = nil, tensor_u = nil, fp4_tensor_u = nil, w8a8_tensor_u = nil;
+        st = specialize_moe(c, spec.nc, spec.fine_bits, lut.entries, use_clut, tbl->all_e2m1,
+                            &gemv_u, &gemv_u_norot, &gemv_u_norot_r4_s4, &gemv_u_norot_r4_s8, &mma_u,
+                            &tensor_u, &fp4_tensor_u, &w8a8_tensor_u);
         if (st != FTQ_OK) return st;
         tbl->moe_gemv_uniform = gemv_u;
         tbl->moe_gemv_uniform_norot = gemv_u_norot;
@@ -1000,9 +1054,10 @@ static ftq_status build_dynamic_moe_part(
         tbl->moe_gemv_uniform_norot_r4_s8 = gemv_u_norot_r4_s8;
         tbl->moe_grouped_mma_uniform = mma_u;
         tbl->moe_grouped_tensor_uniform = tensor_u;
+        tbl->moe_grouped_fp4_tensor_uniform = fp4_tensor_u;
         tbl->moe_grouped_w8a8_tensor_uniform = w8a8_tensor_u;
 
-        if (ftq_internal::is_lut_int8(weight_class->lut_kind)) {
+        if (ftq_internal::is_lut_dyadic_i8_grid(weight_class->lut_kind)) {
             uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
             uint32_t lut_i8_entries = 0u;
             if (!resolve_lut_i8_u16(weight_class->lut_kind, weight_class->lut_id, weight_class->lut_version,

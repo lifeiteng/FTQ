@@ -261,9 +261,65 @@ int ftq_test_cuda_passthrough(void) {
                  "op_check MOE_GROUPED MXFP4 -> OK supported=0 UNSUPPORTED");
     }
 
+    /* 12. FTQ_LUT_E2M1_1024 rejected on CUDA across FROM_HOST_TENSOR, FROM_SECTIONS, blob, MoE, and op_check */
+    {
+        ftq_format efmt{};
+        ftq_format_init(&efmt, R, C, FTQ_BPW_2_000);
+        efmt.lut_kind = FTQ_LUT_E2M1_1024;
+        efmt.lut_id = FTQ_LUT_ID_E2M1_P1_UNROT;
+        ftq_buffer_sizes esz{};
+        check_eq(ftq_encode_sizes(&efmt, nullptr, &esz) == FTQ_OK, "e2m1 encode_sizes");
+        std::vector<uint8_t> epay(size_t(esz.payload_bytes), 0u);
+        std::vector<uint8_t> esc(size_t(esz.scales_bytes), 0u);
+        ftq_tensor etv{};
+        etv.fmt = efmt;
+        etv.payload = epay.data();
+        etv.payload_bytes = esz.payload_bytes;
+        etv.scales = esc.data();
+        etv.scales_bytes = esz.scales_bytes;
+        etv.lut = ftq_builtin_lut_resolve(efmt.lut_kind, efmt.lut_id, efmt.lut_version);
+        std::vector<uint8_t> eblob;
+        check_eq(serialize_blob(etv, eblob) == 0, "e2m1 serialize_blob");
+
+        uint8_t *d_eblob = nullptr;
+        if (cudaMalloc(&d_eblob, eblob.size()) == cudaSuccess &&
+            cudaMemcpy(d_eblob, eblob.data(), eblob.size(), cudaMemcpyHostToDevice) == cudaSuccess) {
+            ftq_weight *w = nullptr;
+            check_eq(bind_host_tensor(ctx, &etv, &w) == FTQ_ERROR_UNSUPPORTED && w == nullptr,
+                     "weight_bind FROM_HOST_TENSOR E2M1 -> UNSUPPORTED");
+            ftq_weight_bind_desc bbd{};
+            ftq_weight_bind_desc_init(&bbd);
+            bbd.blob = ftq_buf_cuda(d_eblob, eblob.size());
+            check_eq(ftq_weight_bind(ctx, &bbd, &w) == FTQ_ERROR_UNSUPPORTED && w == nullptr,
+                     "weight_bind device blob (no host_hdr64) E2M1 -> UNSUPPORTED");
+            bbd.host_hdr64 = eblob.data();
+            check_eq(ftq_weight_bind(ctx, &bbd, &w) == FTQ_ERROR_UNSUPPORTED && w == nullptr,
+                     "weight_bind device blob (host_hdr64) E2M1 -> UNSUPPORTED");
+
+            ftq_moe_part_desc pd{};
+            ftq_moe_part_desc_init(&pd);
+            pd.base = ftq_buf_cuda(d_eblob, eblob.size());
+            ftq_moe_table_desc td{};
+            ftq_moe_table_desc_init(&td);
+            td.mode = FTQ_MOE_TABLE_STATIC;
+            td.n_slots = 1u;
+            td.n_parts = 1u;
+            td.parts = &pd;
+            ftq_moe_table *tbl = nullptr;
+            check_eq(ftq_moe_table_create(ctx, &td, &tbl) == FTQ_ERROR_UNSUPPORTED && tbl == nullptr,
+                     "moe_table_create STATIC E2M1 (no host_headers64) -> UNSUPPORTED");
+            td.host_headers64 = eblob.data();
+            check_eq(ftq_moe_table_create(ctx, &td, &tbl) == FTQ_ERROR_UNSUPPORTED && tbl == nullptr,
+                     "moe_table_create STATIC E2M1 (host_headers64) -> UNSUPPORTED");
+        } else {
+            rc = 1;
+        }
+        if (d_eblob) cudaFree(d_eblob);
+    }
+
     cleanup();
     if (rc == 0) {
-        std::printf("[PASS] test_ftq_cuda_passthrough: 11/11 CUDA PT guard checks passed\n");
+        std::printf("[PASS] test_ftq_cuda_passthrough: 12/12 CUDA PT/E2M1 guard checks passed\n");
     }
     return rc;
 }

@@ -383,7 +383,7 @@ static ftq_status encode_gemv_f16_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             [e setComputePipelineState:w->gemv_f16_fast];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-            [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+            [e setBuffer:(w->bind_e2m1 ? w->lutE2M1 : w->lutHalf2) offset:0 atIndex:2];
             [e setBuffer:w->scales offset:0 atIndex:3];
             [e setBuffer:bx offset:off_x atIndex:4];
             [e setBuffer:by offset:off_y atIndex:5];
@@ -553,6 +553,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
         const uint32_t out_rows_lim = w->outSigns ? w->pr : w->fmt.rows;
         const uint32_t cfg[2] = {w->pc / 16u, out_rows_lim};
         const uint32_t gemv_groups = uint32_t((uint64_t(out_rows_lim) + 15u) / 16u);
+        Buffer lut_buf = w->bind_e2m1 ? w->lutE2M1 : w->lutHalf2;
 
         // Fast direct path: consume bx directly without extra padding/rotation when 16B aligned and non-overlapping.
         if (!w->inSigns && !overlap && w->pc == w->fmt.cols && aligned_x16 &&
@@ -566,7 +567,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             [e setComputePipelineState:w->gemv_f32_opt[vi]];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-            [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+            [e setBuffer:lut_buf offset:0 atIndex:2];
             [e setBuffer:w->scales offset:0 atIndex:3];
             [e setBuffer:bx offset:off_x atIndex:4];
             [e setBuffer:(do_post_fwht ? yf : by) offset:(do_post_fwht ? 0u : off_y) atIndex:5];
@@ -598,7 +599,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             [e setComputePipelineState:w->gemv_f32_opt_rot_in];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-            [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+            [e setBuffer:lut_buf offset:0 atIndex:2];
             [e setBuffer:w->scales offset:0 atIndex:3];
             [e setBuffer:bx offset:off_x atIndex:4];
             [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:5];
@@ -653,7 +654,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             [e setComputePipelineState:w->gemv_f32_opt[vi]];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-            [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+            [e setBuffer:lut_buf offset:0 atIndex:2];
             [e setBuffer:w->scales offset:0 atIndex:3];
             [e setBuffer:xf offset:0 atIndex:4];
             [e setBuffer:(do_post_fwht ? yf : by) offset:(do_post_fwht ? 0u : off_y) atIndex:5];
@@ -742,6 +743,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                              ftq_internal::byte_ranges_overlap((uint64_t)off_x, (uint64_t)x_span,
                                                                (uint64_t)off_y, (uint64_t)y_span);
         const bool do_post_fwht = !raw_out && (w->outSigns != nil);
+        Buffer lut_buf = w->bind_e2m1 ? w->lutE2M1 : w->lutHalf2;
 
         if (exec_mode == FTQ_EXEC_DECODE) {
             /* Deterministic M=1-exact decode loop: allocate single-row scratch ONCE outside the m loop
@@ -802,7 +804,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                     [e setComputePipelineState:w->gemv_f32_opt[vi]];
                     [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
                     [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-                    [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+                    [e setBuffer:lut_buf offset:0 atIndex:2];
                     [e setBuffer:w->scales offset:0 atIndex:3];
                     [e setBuffer:bx offset:off_xm atIndex:4];
                     [e setBuffer:(do_post_fwht ? yf_rot_1 : dst_y) offset:(do_post_fwht ? 0u : off_ym) atIndex:5];
@@ -815,7 +817,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                     [e setComputePipelineState:w->gemv_f32_opt_rot_in];
                     [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
                     [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-                    [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+                    [e setBuffer:lut_buf offset:0 atIndex:2];
                     [e setBuffer:w->scales offset:0 atIndex:3];
                     [e setBuffer:bx offset:off_xm atIndex:4];
                     [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:5];
@@ -848,7 +850,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                     [e setComputePipelineState:w->gemv_f32_opt[vi]];
                     [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
                     [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-                    [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+                    [e setBuffer:lut_buf offset:0 atIndex:2];
                     [e setBuffer:w->scales offset:0 atIndex:3];
                     [e setBuffer:xf_1 offset:0 atIndex:4];
                     [e setBuffer:(do_post_fwht ? yf_rot_1 : dst_y) offset:(do_post_fwht ? 0u : off_ym) atIndex:5];
@@ -956,14 +958,18 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                 uint32_t cfg[4] = {w->pc / 16u, out_rows_lim, batch, splits > 1u ? splits : 0u};
                 uint32_t dims_pad[2] = {w->pc, w->pr};
                 uint64_t ld_y_u64 = need_y_scratch ? (uint64_t)yf_row_stride : (uint64_t)ld_y;
-                const bool use_tensor = use_w8a8 || (w->gemm_f16_tensor != nil);
+                const bool use_fp4_tensor =
+                    (!use_w8a8) && (splits <= 1u) && ((w->pc & 31u) == 0u) && (w->gemm_fp4_tensor != nil);
+                const bool use_tensor = use_w8a8 || use_fp4_tensor || (w->gemm_f16_tensor != nil);
                 const uint32_t tile_m = use_tensor ? split.tile_m : 32u;
-                Pipeline mma_pso = use_w8a8 ? w->gemm_w8a8_tensor
-                                            : (use_tensor ? w->gemm_f16_tensor : w->gemm_f16_mma);
+                Pipeline mma_pso = use_w8a8
+                                       ? w->gemm_w8a8_tensor
+                                       : (use_fp4_tensor ? w->gemm_fp4_tensor
+                                                         : (use_tensor ? w->gemm_f16_tensor : w->gemm_f16_mma));
                 [e setComputePipelineState:(split.pipeline ? split.pipeline : mma_pso)];
                 [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
                 [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-                [e setBuffer:(use_w8a8 ? w->lutI8 : w->lutHalf2) offset:0 atIndex:2];
+                [e setBuffer:(use_w8a8 ? w->lutI8 : (split.pipeline ? w->lutHalf2 : lut_buf)) offset:0 atIndex:2];
                 [e setBuffer:w->scales offset:0 atIndex:3];
                 [e setBuffer:x_act offset:0 atIndex:4];
                 [e setBuffer:x_scales offset:0 atIndex:5];

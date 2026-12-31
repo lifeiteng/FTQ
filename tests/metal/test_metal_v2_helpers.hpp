@@ -466,6 +466,14 @@ ftq_status sync_decode_f32(ftq_ctx *ctx, const ftq_weight *w, float *dst, uint32
 ftq_status sync_dequant_i8(ftq_ctx *ctx, const ftq_weight *w, int8_t *q8, float *sc);
 ftq_status sync_gemv_f32(ftq_ctx *ctx, const ftq_weight *w, const float *x, float *y);
 ftq_status sync_gemv_f16(ftq_ctx *ctx, const ftq_weight *w, const uint16_t *x, uint16_t *y, uint32_t prec_flags);
+ftq_status alloc_shared_buf(ftq_ctx *ctx, size_t bytes, const void *init_data, ftq_buf *out_buf);
+void       free_shared_buf(ftq_buf buf);
+ftq_status sync_linear_f32(ftq_ctx *ctx, const ftq_weight *w, const ftq_weight *w_gate, uint32_t batch,
+                           const float *x, float *y, uint32_t prec_flags, const ftq_epilogue *ep);
+ftq_status sync_moe_routed_f32(ftq_ctx *ctx, ftq_projection proj, ftq_projection gate_proj,
+                               uint32_t n_tokens, uint32_t top_k, uint32_t n_x_slots,
+                               const int32_t *ids, const float *x, const float *probs, float *y,
+                               uint32_t output_mode, uint32_t prec_flags, const ftq_epilogue *ep);
 
 inline ftq_status ftq_metal_decode_f32(ftq_ctx *ctx, const ftq_weight *w, float *dst, uint32_t dflags) {
     return sync_decode_f32(ctx, w, dst, dflags);

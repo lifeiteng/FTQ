@@ -724,14 +724,21 @@ static ftq_status encode_moe_gemm_f32_impl(
                 if (!need_y_buf) stage_barrier(e, enc_conc, by);
             }
 
+            const bool is_fp4_grouped =
+                (!use_w8a8) && (grouped_pipe == tbl->moe_grouped_fp4_tensor_uniform);
+            const bool bind_e2m1_grouped =
+                (!use_w8a8) && tbl->uniform_rate && tbl->all_e2m1 && (tbl->lut_e2m1_pool != nil);
             [e setComputePipelineState:grouped_pipe];
             if (use_tensor_grouped) {
-                [e setThreadgroupMemoryLength:(tile_m == 64u ? 18432u : 12288u) atIndex:0];
+                const NSUInteger tg_len =
+                    (tile_m == 64u) ? 16384u : (is_fp4_grouped ? 8192u : 12288u);
+                [e setThreadgroupMemoryLength:tg_len atIndex:0];
             }
             [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
             [e setBuffer:tbl->row_rates_pool offset:0 atIndex:1];
             [e setBuffer:tbl->scales_pool offset:0 atIndex:2];
-            [e setBuffer:(use_w8a8 ? tbl->lut_i8_pool : tbl->lut_half2_pool) offset:0 atIndex:3];
+            [e setBuffer:(use_w8a8 ? tbl->lut_i8_pool : (bind_e2m1_grouped ? tbl->lut_e2m1_pool : tbl->lut_half2_pool))
+                  offset:0 atIndex:3];
             [e setBuffer:tbl->slots_buf offset:0 atIndex:4];
             [e setBuffer:work offset:bind_off_mtiles atIndex:5];
             [e setBuffer:work offset:bind_off_totals atIndex:6];
@@ -859,11 +866,13 @@ static ftq_status encode_moe_gemm_f32_impl(
                     gemv_threads = 128u;
                 }
             }
+            const bool bind_e2m1_gemv =
+                tbl->uniform_rate && tbl->all_e2m1 && (tbl->lut_e2m1_pool != nil);
             [e setComputePipelineState:gemv_pipe];
             [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
             [e setBuffer:tbl->row_rates_pool offset:0 atIndex:1];
             [e setBuffer:tbl->scales_pool offset:0 atIndex:2];
-            [e setBuffer:tbl->lut_half2_pool offset:0 atIndex:3];
+            [e setBuffer:(bind_e2m1_gemv ? tbl->lut_e2m1_pool : tbl->lut_half2_pool) offset:0 atIndex:3];
             [e setBuffer:tbl->slots_buf offset:0 atIndex:4];
             [e setBuffer:bids offset:off_ids atIndex:5];
             [e setBuffer:e2s_bind offset:e2s_off atIndex:6];

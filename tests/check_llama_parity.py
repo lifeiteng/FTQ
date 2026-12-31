@@ -108,6 +108,7 @@ EXEMPT_SYMBOLS: dict[str, str] = {
     "ftq_builtin_lut_int8_512": "offline/FFI builtin LUT helper",
     "ftq_builtin_lut_fp16_1024": "offline/FFI builtin LUT helper",
     "ftq_builtin_lut_fp16_512": "offline/FFI builtin LUT helper",
+    "ftq_builtin_lut_e2m1_1024": "offline/FFI builtin LUT helper",
     "ftq_builtin_lut_resolve": "offline/FFI builtin LUT resolver",
     "ftq_lut_byte_size": "offline/FFI LUT helper",
     "ftq_tensor_validate": "offline validation helper (FTQ validates on bind)",
@@ -213,6 +214,14 @@ _VK_DEVICE_API_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ftq_decode(fctx, ...)", re.compile(r"\bftq_decode\s*\(\s*fctx\s*,")),
     ("ftq_weight_bind(ds->ftq_ctx_handle, ...)", re.compile(r"\bftq_weight_bind\s*\(\s*ds->ftq_ctx_handle\s*,")),
 )
+NON_E2M1_GPU_GUARD_FILES: tuple[str, ...] = (
+    "src/vulkan/ftq_vulkan_tensor.cpp",
+    "src/vulkan/ftq_vulkan_moe.cpp",
+    "src/cuda/ftq_cuda_context.cu",
+    "src/cuda/ftq_cuda_moe_table.cu",
+    "src/webgpu/ftq_webgpu_context.cpp",
+)
+_PT_IF_RE = re.compile(r"if\s*\(([^;{]*?\bFTQ_FLAG_PASSTHROUGH\b[^;{]*)\)")
 
 
 def scan_cpp(text: str, strip_strings: bool) -> str:
@@ -436,6 +445,32 @@ def check_llama_repo(llama_root: Path) -> list[str]:
     return errors
 
 
+def check_ftq_backend_guards(ftq_root: Path) -> list[str]:
+    """Ensure non-Metal GPU backends guard FTQ_LUT_E2M1_1024 alongside FTQ_FLAG_PASSTHROUGH."""
+    errors: list[str] = []
+    disp_path = ftq_root / "src/core/ftq_dispatch.cpp"
+    if disp_path.is_file():
+        disp_code = strip_cpp_code_only(disp_path.read_text(encoding="utf-8", errors="replace"))
+        if "supports_e2m1_lut" not in disp_code or "hdr64_has_e2m1_lut" not in disp_code:
+            errors.append("Missing supports_e2m1_lut / hdr64_has_e2m1_lut guards in src/core/ftq_dispatch.cpp")
+    for rel_path in NON_E2M1_GPU_GUARD_FILES:
+        path = ftq_root / rel_path
+        if not path.is_file():
+            continue
+        code = strip_cpp_code_only(path.read_text(encoding="utf-8", errors="replace"))
+        pt_ifs = list(_PT_IF_RE.finditer(code))
+        if not pt_ifs:
+            errors.append(f"Expected FTQ_FLAG_PASSTHROUGH guard in {rel_path}")
+            continue
+        for m in pt_ifs:
+            if "is_lut_e2m1" not in m.group(1):
+                line = code.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"Missing is_lut_e2m1 guard alongside FTQ_FLAG_PASSTHROUGH at {rel_path}:{line}"
+                )
+    return errors
+
+
 def _run_self_test() -> int:
     failures: list[str] = []
 
@@ -524,11 +559,24 @@ def _run_self_test() -> int:
         e_errs = check_classification({"ftq_x"}, required_map={"ftq_x": set()}, exempt_map={})
         expect(any("Empty backend set" in e for e in e_errs), f"empty backend set passed: {e_errs}")
 
+        # 8. Missing is_lut_e2m1 guard alongside FTQ_FLAG_PASSTHROUGH in non-Metal GPU backend must fail
+        vk_file = tmp / "ftq" / "src/vulkan/ftq_vulkan_tensor.cpp"
+        vk_file.parent.mkdir(parents=True, exist_ok=True)
+        vk_file.write_text(
+            "int bind() { if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return -8; return 0; }\n",
+            encoding="utf-8",
+        )
+        g_errs = check_ftq_backend_guards(tmp / "ftq")
+        expect(
+            any("Missing is_lut_e2m1 guard" in e and "ftq_vulkan_tensor.cpp" in e for e in g_errs),
+            f"missing E2M1 backend guard passed: {g_errs}",
+        )
+
     if failures:
         for msg in failures:
             print(f"SELF-TEST FAIL: {msg}", file=sys.stderr)
         return 1
-    print("check_llama_parity.py --self-test OK (7/7 negative invariants enforced)")
+    print("check_llama_parity.py --self-test OK (8/8 negative invariants enforced)")
     return 0
 
 
@@ -559,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     ftq_root = args.ftq_root.resolve()
     symbols, errors = extract_public_symbols(ftq_root)
     errors.extend(check_classification(symbols))
+    errors.extend(check_ftq_backend_guards(ftq_root))
 
     if args.llama_root is not None:
         llama_root = args.llama_root.resolve()

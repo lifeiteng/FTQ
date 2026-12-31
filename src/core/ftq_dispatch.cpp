@@ -70,6 +70,27 @@ static inline bool hdr64_has_passthrough(const uint8_t *hdr64) {
     return (ftq_internal::load_le32(hdr64 + 24) & FTQ_FLAG_PASSTHROUGH) != 0u;
 }
 
+static inline bool supports_e2m1_lut(const ftq_ctx *ctx) {
+    return ctx->backend == FTQ_BACKEND_CPU || ctx->backend == FTQ_BACKEND_METAL;
+}
+
+static inline bool fmt_has_e2m1_lut(const ftq_format &fmt) {
+    return (fmt.flags & FTQ_FLAG_PASSTHROUGH) == 0u && ftq_internal::is_lut_e2m1(fmt.lut_kind);
+}
+
+static inline bool hdr64_has_e2m1_lut(const uint8_t *hdr64) {
+    if (!hdr64) return false;
+    if (ftq_internal::load_le32(hdr64 + 0) != FTQ_MAGIC_U32) return false;
+    if (ftq_internal::load_le32(hdr64 + 4) != FTQ_FORMAT_VERSION) return false;
+    /* ftq_format starts at offset 8; flags is at +16 (hdr64+24), lut_kind is at +22 (hdr64+30). */
+    if ((ftq_internal::load_le32(hdr64 + 24) & FTQ_FLAG_PASSTHROUGH) != 0u) return false;
+    return ftq_internal::is_lut_e2m1(hdr64[30]);
+}
+
+static inline bool class_has_e2m1_lut(const ftq_moe_class_desc &cls) {
+    return (cls.flags & FTQ_FLAG_PASSTHROUGH) == 0u && ftq_internal::is_lut_e2m1(cls.lut_kind);
+}
+
 static inline bool valid_ctx(const ftq_ctx *ctx) {
     return ctx != nullptr && ctx->magic == FTQ_CTX_MAGIC && ctx->vtbl != nullptr && ctx->impl != nullptr;
 }
@@ -209,7 +230,8 @@ FTQ_API ftq_status ftq_weight_bind(ftq_ctx *ctx, const ftq_weight_bind_desc *des
     }
     if (from_sec) {
         if (!desc->fmt || !desc->sections) return FTQ_ERROR_INVALID_ARG;
-        if ((desc->fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u && !ctx->vtbl->supports_passthrough) {
+        if (((desc->fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u && !ctx->vtbl->supports_passthrough) ||
+            (fmt_has_e2m1_lut(*desc->fmt) && !supports_e2m1_lut(ctx))) {
             return FTQ_ERROR_UNSUPPORTED;
         }
         st = ftq_internal::validate_ext_struct(desc->sections, desc->sections->struct_size,
@@ -217,12 +239,14 @@ FTQ_API ftq_status ftq_weight_bind(ftq_ctx *ctx, const ftq_weight_bind_desc *des
         if (st != FTQ_OK) return st;
     } else if (from_ht) {
         if (!desc->host_tensor) return FTQ_ERROR_INVALID_ARG;
-        if ((desc->host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u && !ctx->vtbl->supports_passthrough) {
+        if (((desc->host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u && !ctx->vtbl->supports_passthrough) ||
+            (fmt_has_e2m1_lut(desc->host_tensor->fmt) && !supports_e2m1_lut(ctx))) {
             return FTQ_ERROR_UNSUPPORTED;
         }
     } else {
         if (desc->blob.handle == 0u || desc->blob.size == 0u) return FTQ_ERROR_INVALID_ARG;
-        if (!ctx->vtbl->supports_passthrough && hdr64_has_passthrough(desc->host_hdr64)) {
+        if ((!ctx->vtbl->supports_passthrough && hdr64_has_passthrough(desc->host_hdr64)) ||
+            (!supports_e2m1_lut(ctx) && hdr64_has_e2m1_lut(desc->host_hdr64))) {
             return FTQ_ERROR_UNSUPPORTED;
         }
     }
@@ -302,11 +326,12 @@ FTQ_API ftq_status ftq_moe_table_create(ftq_ctx *ctx, const ftq_moe_table_desc *
         st = ftq_internal::validate_ext_struct(&desc->parts[p], desc->parts[p].struct_size,
                                                (uint32_t)sizeof(ftq_moe_part_desc), 4096u);
         if (st != FTQ_OK) return st;
-        if (!ctx->vtbl->supports_passthrough && (desc->parts[p].cls.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
+        if ((!ctx->vtbl->supports_passthrough && (desc->parts[p].cls.flags & FTQ_FLAG_PASSTHROUGH) != 0u) ||
+            (!supports_e2m1_lut(ctx) && class_has_e2m1_lut(desc->parts[p].cls))) {
             return FTQ_ERROR_UNSUPPORTED;
         }
     }
-    if (!ctx->vtbl->supports_passthrough &&
+    if ((!ctx->vtbl->supports_passthrough || !supports_e2m1_lut(ctx)) &&
         desc->mode == FTQ_MOE_TABLE_STATIC &&
         desc->host_headers64 != nullptr) {
         uint64_t total_hdrs = 0u;
@@ -314,7 +339,9 @@ FTQ_API ftq_status ftq_moe_table_create(ftq_ctx *ctx, const ftq_moe_table_desc *
             return FTQ_ERROR_BAD_SHAPE;
         }
         for (uint64_t idx = 0u; idx < total_hdrs; ++idx) {
-            if (hdr64_has_passthrough(desc->host_headers64 + idx * FTQ1_WIRE_HEADER_SIZE)) {
+            const uint8_t *h = desc->host_headers64 + idx * FTQ1_WIRE_HEADER_SIZE;
+            if ((!ctx->vtbl->supports_passthrough && hdr64_has_passthrough(h)) ||
+                (!supports_e2m1_lut(ctx) && hdr64_has_e2m1_lut(h))) {
                 return FTQ_ERROR_UNSUPPORTED;
             }
         }
@@ -355,12 +382,13 @@ FTQ_API ftq_status ftq_moe_table_update_slot(ftq_moe_table *tbl, uint32_t slot, 
     if (!parts || n_parts == 0u || n_parts != dt_chk->n_parts || slot >= dt_chk->n_slots) {
         return FTQ_ERROR_INVALID_ARG;
     }
-    if (!tbl->owner_ctx->vtbl->supports_passthrough) {
+    if (!tbl->owner_ctx->vtbl->supports_passthrough || !supports_e2m1_lut(tbl->owner_ctx)) {
         for (uint32_t p = 0u; p < n_parts; ++p) {
             ftq_status pst = ftq_internal::validate_ext_struct(
                 &parts[p], parts[p].struct_size, (uint32_t)sizeof(ftq_slot_part_span), 4096u);
             if (pst != FTQ_OK) return pst;
-            if (hdr64_has_passthrough(parts[p].hdr64)) {
+            if ((!tbl->owner_ctx->vtbl->supports_passthrough && hdr64_has_passthrough(parts[p].hdr64)) ||
+                (!supports_e2m1_lut(tbl->owner_ctx) && hdr64_has_e2m1_lut(parts[p].hdr64))) {
                 return FTQ_ERROR_UNSUPPORTED;
             }
         }
@@ -495,7 +523,8 @@ FTQ_API ftq_status ftq_op_check(const ftq_ctx *ctx, const ftq_op_check_arg *arg,
             st = ftq_internal::validate_ext_struct(op, op->struct_size,
                                                    (uint32_t)sizeof(ftq_moe_grouped_op), 4096u);
             if (st != FTQ_OK) return st;
-            if (!ctx->vtbl->supports_passthrough && (op->weight_class.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
+            if ((!ctx->vtbl->supports_passthrough && (op->weight_class.flags & FTQ_FLAG_PASSTHROUGH) != 0u) ||
+                (!supports_e2m1_lut(ctx) && class_has_e2m1_lut(op->weight_class))) {
                 return reject_req(FTQ_ERROR_UNSUPPORTED);
             }
         } else if (arg->op_kind == FTQ_OP_QUANTIZE_ACT) {
@@ -556,7 +585,8 @@ FTQ_API ftq_status ftq_moe_grouped(ftq_ctx *ctx, const ftq_cmd *cmd,
     if (st != FTQ_OK) return st;
     st = ftq_internal::validate_ext_struct(op, op->struct_size, (uint32_t)sizeof(ftq_moe_grouped_op), 4096u);
     if (st != FTQ_OK) return st;
-    if (!ctx->vtbl->supports_passthrough && (op->weight_class.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
+    if ((!ctx->vtbl->supports_passthrough && (op->weight_class.flags & FTQ_FLAG_PASSTHROUGH) != 0u) ||
+        (!supports_e2m1_lut(ctx) && class_has_e2m1_lut(op->weight_class))) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     return ctx->vtbl->moe_grouped(ctx->impl, cmd, op);

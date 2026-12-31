@@ -104,12 +104,14 @@ typedef int32_t ftq_status;
 
 #define FTQ_HAS_ROW_TILE        1u
 #define FTQ_HAS_PASSTHROUGH     1u
+#define FTQ_HAS_PACKED_E2M1_LUT 1u
 
 /* LUT storage dtype */
 #define FTQ_LUT_INT8_1024       0u
 #define FTQ_LUT_INT8_512        1u
 #define FTQ_LUT_FP16_1024       2u
 #define FTQ_LUT_FP16_512        3u
+#define FTQ_LUT_E2M1_1024       4u  /* 1024B packed uint8_t ((b & 0x88)==0): lo=a, hi=b in 0.25*E2M1 [0..1.5] */
 
 #define FTQ_LUT_DEFAULT                    0xFFu
 #define FTQ_DEFAULT_REFINE_ITERS           32u
@@ -119,10 +121,14 @@ static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
     return (rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3) ? FTQ_LUT_FP16_1024 : FTQ_LUT_INT8_1024;
 }
 
-#define FTQ_LUT_ID_CUSTOM       0u
-#define FTQ_LUT_ID_GAUSS_FIB    1u
-#define FTQ_LUT_VER_CUSTOM      0u
-#define FTQ_LUT_VER_V1          1u
+#define FTQ_LUT_ID_CUSTOM         0u
+#define FTQ_LUT_ID_GAUSS_FIB      1u
+#define FTQ_LUT_ID_E2M1_S150      2u  /* Unrotated-optimized 1024B Packed E2M1 codebook (S150) */
+#define FTQ_LUT_ID_E2M1_R165      3u  /* FWHT-128-optimized 1024B Packed E2M1 codebook (R165) */
+#define FTQ_LUT_ID_E2M1_P1_ROT    4u  /* FWHT-128 2-opt Nash-polished 1024B Packed E2M1 codebook */
+#define FTQ_LUT_ID_E2M1_P1_UNROT  5u  /* Unrotated 2-opt Nash-polished 1024B Packed E2M1 codebook */
+#define FTQ_LUT_VER_CUSTOM        0u
+#define FTQ_LUT_VER_V1            1u
 
 /* Scale storage dtype (append-only; trellis continues to allow only FP16/FP32) */
 #define FTQ_SCALE_FP16          0u

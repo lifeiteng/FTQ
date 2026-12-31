@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -55,6 +56,18 @@ using Buffer = id<MTLBuffer>;
 using Pipeline = id<MTLComputePipelineState>;
 using Command = id<MTLCommandBuffer>;
 using Encoder = id<MTLComputeCommandEncoder>;
+
+inline bool metal_use_fp4_tensor() {
+    const char *v = std::getenv("FTQ_METAL_FP4_TENSOR");
+    return v && v[0] != '\0' && v[0] != '0';
+}
+
+inline bool metal_use_e2m1_clut_for_fb(uint32_t fb) {
+    if (const char *v = std::getenv("FTQ_METAL_E2M1_CLUT")) {
+        if (v[0] != '\0') return v[0] != '0';
+    }
+    return fb == 0u;
+}
 
 // Mirrors TileRowRate in MSL. Offsets are in 32-bit words, including for variable-rate tile rows.
 struct TileRowRate {
@@ -212,10 +225,11 @@ struct MetalMoeArgs {
 static_assert(sizeof(MetalMoeArgs) == 104);
 
 /* Embedded MSL sources (ftq_metal_shaders_core.mm / ftq_metal_shaders_gemm.mm). */
-extern const char kShaderCommon[];  /* prelude prepended to every library */
-extern const char kShaderCore[];    /* dense GEMV, decode, i8 dequant, FWHT (first half of the main library) */
-extern const char kShaderGemmMoe[]; /* dense GEMM + MoE kernels (second half, continues kShaderCore) */
-extern const char kShaderTensor[];  /* Metal 4 matmul2d dense + MoE grouped kernels */
+extern const char kShaderCommon[];    /* prelude prepended to every library */
+extern const char kShaderCore[];      /* dense GEMV, decode, i8 dequant, FWHT (first half of the main library) */
+extern const char kShaderGemmMoe[];   /* dense GEMM + MoE kernels (second half, continues kShaderCore) */
+extern const char kShaderTensor[];    /* Metal 4 matmul2d dense + MoE grouped kernels */
+extern const char kShaderTensorFp4[]; /* Metal 4.1 native metal_fp4_e2m1_format matmul2d kernels */
 
 enum I8GridMode : uint8_t {
     i8_grid_none_eligible = 0u,
@@ -305,8 +319,8 @@ struct I8RowParamsCache {
 struct ftq_metal_ctx {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLLibrary> librarySafe, libraryFast, libraryTensor;
-    bool hasTensor;
+    id<MTLLibrary> librarySafe, libraryFast, libraryTensor, libraryTensorFp4;
+    bool hasTensor, hasFp4Tensor;
     NSString *name;
     ftq_metal_internal::Pipeline fwht, fwht16, fwhtColsF32, fwhtColsFromTToF16, f16ToF32Pad, f16ToF32PadFwht, fwht128F32ToF16,
                                  f32Pad, f32PadFwht, fwht128F32Crop, f32StridedPadFwhtBatch, f32StridedPadFwhtScaleF16Batch,
@@ -357,12 +371,14 @@ struct ftq_metal_tensor {
     bool has_actual_i8_overflow;
     bool fp16_mma_safe;
     bool w8a8_eligible;
-    ftq_metal_internal::Buffer payload, tile_row_rates, tile_row_i8_grid_eligible, scales, lut32, lutHalf2, lutI8,
+    bool is_e2m1;
+    bool bind_e2m1;
+    ftq_metal_internal::Buffer payload, tile_row_rates, tile_row_i8_grid_eligible, scales, lut32, lutHalf2, lutE2M1, lutI8,
                                inSigns, outSigns;
     uint32_t lutEntries;
     ftq_metal_internal::Pipeline gemv_f16_fast, gemv_f32_opt[3], gemv_f32_opt_rot_in, gemv_f32_precise,
                                  gemv_f32_precise_f32_to_f16, gemv_f32_precise_f16_to_f32, gemv_f32_precise_f16_io,
-                                 gemm_f32_batch8, gemm_f16_mma, gemm_f16_tensor, gemm_f16_split_k[4], gemm_w8a8_tensor,
+                                 gemm_f32_batch8, gemm_f16_mma, gemm_f16_tensor, gemm_fp4_tensor, gemm_f16_split_k[4], gemm_w8a8_tensor,
                                  decode_f32_stored, decode_f32_rot_in, decode_f32_stored_T, decode_f32_rot_in_T,
                                  decode_f16_stored, decode_f16_rot_in,
                                  precompute_i8_row_params, decode_i8_with_params;
@@ -376,6 +392,8 @@ struct ftq_metal_moe_part {
     bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out, uniform_rate, all_w8a8_eligible;
     std::atomic<bool> all_fp16_mma_safe{false};
     bool single_builtin_lut;
+    bool single_unique_lut;
+    bool all_e2m1;
     bool is_dynamic;
     bool is_pt;
     bool opt_pt_w8a8;
@@ -393,14 +411,14 @@ struct ftq_metal_moe_part {
     uint32_t n_row_rates_per_slot;
     ftq_moe_class_desc weight_class;
     size_t shared_signs_in_off, shared_signs_out_off;
-    ftq_metal_internal::Buffer blob_buf, slots_buf, slot_valid_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool, lut_i8_pool;
+    ftq_metal_internal::Buffer blob_buf, slots_buf, slot_valid_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool, lut_e2m1_pool, lut_i8_pool;
     ftq_metal_internal::Buffer pt_sidecar_pool, pt_sidecar_row_scales_pool;
     mutable std::mutex pt_fp16_mu;
     std::vector<uint8_t> pt_slot_fp16_safe;  /* per-slot fp16_safe for dynamic PT parts (guarded by pt_fp16_mu) */
     std::vector<uint8_t> pt_slot_valid_host; /* per-slot valid mirror for dynamic PT parts (guarded by pt_fp16_mu) */
     ftq_metal_internal::Pipeline moe_gemv_uniform, moe_gemv_uniform_norot,
                                  moe_gemv_uniform_norot_r4_s4, moe_gemv_uniform_norot_r4_s8, moe_grouped_mma_uniform,
-                                 moe_grouped_tensor_uniform, moe_grouped_w8a8_tensor_uniform;
+                                 moe_grouped_tensor_uniform, moe_grouped_fp4_tensor_uniform, moe_grouped_w8a8_tensor_uniform;
 };
 
 struct ftq_metal_moe_table {
@@ -576,24 +594,25 @@ static constexpr uint32_t kMaxW8A8K = ftq_metal_internal::kMaxMetalW8A8K;
 
 /* Read-only view of a dense ftq_metal_tensor. */
 struct TensorView {
-    id<MTLBuffer> payload, tile_row_rates, scales, lut_half2, lut_i8, in_signs, out_signs;
+    id<MTLBuffer> payload, tile_row_rates, scales, lut_half2, lut_e2m1, lut_i8, in_signs, out_signs;
     size_t payload_offset_bytes, in_signs_offset, out_signs_offset;
     ftq_format fmt;
     uint32_t pr, pc, lut_entries;
     bool fp16_mma_safe;
     bool w8a8_eligible;
     bool is_pt;
+    bool is_e2m1;
 };
 
 /* Read-only view of an ftq_metal_moe_table. */
 struct MoeTableView {
-    id<MTLBuffer> blob, slots, slot_valid, row_rates_pool, scales_pool, lut_half2_pool, lut_i8_pool;
+    id<MTLBuffer> blob, slots, slot_valid, row_rates_pool, scales_pool, lut_half2_pool, lut_e2m1_pool, lut_i8_pool;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
     bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out;
     size_t shared_signs_in_off, shared_signs_out_off;
     bool all_fp16_mma_safe, all_w8a8_eligible;
     bool is_pt;
-    bool single_builtin_lut;
+    bool single_builtin_lut, single_unique_lut, all_e2m1;
     uint8_t builtin_lut_kind;
     uint16_t builtin_lut_id, builtin_lut_version;
     bool uniform_rate;          /* all slots share (nc, fine_bits, LUT entries) and none is variable-rate */
@@ -624,7 +643,7 @@ enum class CtxPipe : uint32_t {
 };
 
 /* kShaderCore + kShaderGemmMoe form the main library source (contiguous, no separator). */
-enum class ShaderPart : uint32_t { common = 0, core, gemm_moe, tensor };
+enum class ShaderPart : uint32_t { common = 0, core, gemm_moe, tensor, tensor_fp4 };
 
 FTQ_METAL_BRIDGE_API id<MTLDevice> ctx_device(const ftq_metal_ctx *c);
 /* Ctx-owned object whose lifetime matches the context (anchor for lazily attached state). */
@@ -632,6 +651,7 @@ FTQ_METAL_BRIDGE_API id ctx_lifetime_anchor(const ftq_metal_ctx *c);
 FTQ_METAL_BRIDGE_API id ctx_get_epilogue_state(const ftq_metal_ctx *c);
 FTQ_METAL_BRIDGE_API void ctx_set_epilogue_state(const ftq_metal_ctx *c, id state);
 FTQ_METAL_BRIDGE_API bool ctx_has_tensor_ops(const ftq_metal_ctx *c);
+FTQ_METAL_BRIDGE_API bool ctx_has_fp4_tensor_ops(const ftq_metal_ctx *c);
 FTQ_METAL_BRIDGE_API id<MTLComputePipelineState> ctx_pipeline(const ftq_metal_ctx *c, CtxPipe which);
 /* Returns false when w is NULL or not owned by c. */
 FTQ_METAL_BRIDGE_API bool tensor_view(const ftq_metal_ctx *c, const ftq_metal_tensor *w, TensorView *out);

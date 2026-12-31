@@ -71,7 +71,10 @@ void resolve_lut_for_checks(const ftq_format &fmt, const void *custom_lut, ftq_i
 ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
                                     const ftq_blob_layout &layout, ftq_vulkan_buffer blob_buf,
                                     const void *custom_lut, const ftq_row_meta *row_meta) {
-    if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
+        ftq_internal::is_lut_e2m1(layout.fmt.lut_kind)) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
     t->owner = ctx;
     t->fmt = layout.fmt;
     t->pr = ftq_internal::padded_rows_for(layout.fmt);
@@ -294,7 +297,10 @@ ftq_status vulkan_tensor_bind_impl(void *ctx_impl, const ftq_weight_bind_desc *d
             return FTQ_ERROR_INVALID_ARG;
         }
         const ftq_tensor *host_tensor = desc->host_tensor;
-        if ((host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
+        if ((host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
+            ftq_internal::is_lut_e2m1(host_tensor->fmt.lut_kind)) {
+            return FTQ_ERROR_UNSUPPORTED;
+        }
         FTQ_VK_RETURN_IF_ERR(ftq_tensor_validate(host_tensor));
 
         uint64_t blob_bytes = 0u;
@@ -308,7 +314,10 @@ ftq_status vulkan_tensor_bind_impl(void *ctx_impl, const ftq_weight_bind_desc *d
         FTQ_VK_RETURN_IF_ERR(ftq_blob_write(host_tensor, blob.get(), blob_bytes, &written));
         ftq_blob_layout layout{};
         FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(blob.get(), written, &layout));
-        if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
+        if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
+        ftq_internal::is_lut_e2m1(layout.fmt.lut_kind)) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
 
         ftq_vulkan_tensor *t = new (std::nothrow) ftq_vulkan_tensor();
         if (!t) return FTQ_ERROR_OUT_OF_MEMORY;
@@ -358,7 +367,10 @@ ftq_status vulkan_tensor_bind_impl(void *ctx_impl, const ftq_weight_bind_desc *d
 
     ftq_blob_layout layout{};
     FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(desc->host_hdr64, blob_buf.size, &layout));
-    if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
+        ftq_internal::is_lut_e2m1(layout.fmt.lut_kind)) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
 
     SsboBinding dummy_check{};
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, blob_buf, layout.blob_bytes, 8u, &dummy_check));

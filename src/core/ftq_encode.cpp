@@ -142,6 +142,8 @@ static bool fit_custom_quantile_lut(const float *stored_weights, uint32_t rows_v
                 std::memcpy(lut_out, ftq_builtin_lut_int8_512(), ftq_lut_byte_size(lut_kind));
             else if (lut_kind == FTQ_LUT_FP16_512)
                 std::memcpy(lut_out, ftq_builtin_lut_fp16_512(), ftq_lut_byte_size(lut_kind));
+            else if (lut_kind == FTQ_LUT_E2M1_1024)
+                std::memcpy(lut_out, ftq_builtin_lut_e2m1_1024(), ftq_lut_byte_size(lut_kind));
             else
                 std::memcpy(lut_out, ftq_builtin_lut_fp16_1024(), ftq_lut_byte_size(lut_kind));
         }
@@ -163,7 +165,25 @@ static bool fit_custom_quantile_lut(const float *stored_weights, uint32_t rows_v
     out_lut.shift   = (M == FTQ_LUT_FIB1024) ? 21u : 22u;
     out_lut.mask    = M - 1u;
 
-    if (ftq_internal::is_lut_int8(lut_kind)) {
+    if (ftq_internal::is_lut_e2m1(lut_kind)) {
+        float raw_a[FTQ_LUT_MAX_ENTRIES], raw_b[FTQ_LUT_MAX_ENTRIES];
+        float mx = 0.0f;
+        for (uint32_t m = 0; m < M; m++) {
+            raw_a[m] = q_at(((double)m + 0.5) / (double)M);
+            raw_b[m] = q_at(std::fmod((double)m * phi + 0.5 / (double)M, 1.0));
+            if (raw_a[m] > mx) mx = raw_a[m];
+            if (raw_b[m] > mx) mx = raw_b[m];
+        }
+        float inv_q = mx > 0.0f ? (1.5f / mx) : 0.0f;
+        uint8_t *p = static_cast<uint8_t *>(lut_out);
+        for (uint32_t m = 0; m < M; m++) {
+            uint8_t ca = ftq_internal::snap_to_e2m1_dyadic_code(raw_a[m] * inv_q);
+            uint8_t cb = ftq_internal::snap_to_e2m1_dyadic_code(raw_b[m] * inv_q);
+            if (p) p[m] = (uint8_t)(ca | (cb << 4u));
+            out_lut.a[m] = ftq_internal::kE2M1DyadicLevelsF32[ca];
+            out_lut.b[m] = ftq_internal::kE2M1DyadicLevelsF32[cb];
+        }
+    } else if (ftq_internal::is_lut_int8(lut_kind)) {
         float raw_a[FTQ_LUT_MAX_ENTRIES], raw_b[FTQ_LUT_MAX_ENTRIES];
         float mx = 0.0f;
         for (uint32_t m = 0; m < M; m++) {
@@ -1127,7 +1147,10 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     if (!opts.fit_custom_lut && (fmt->flags & FTQ_FLAG_CUSTOM_LUT)) {
         if (!out->lut_out || out->lut_cap < sz.lut_bytes) return FTQ_ERROR_BUFFER_TOO_SMALL;
         uint32_t M = ftq_internal::lut_entry_count(fmt->lut_kind);
-        if (ftq_internal::is_lut_int8(fmt->lut_kind)) {
+        if (ftq_internal::is_lut_e2m1(fmt->lut_kind)) {
+            const uint8_t *p = static_cast<const uint8_t *>(out->lut_out);
+            for (uint32_t i = 0; i < M; i++) if ((p[i] & 0x88u) != 0u) return FTQ_ERROR_INVALID_ARG;
+        } else if (ftq_internal::is_lut_int8(fmt->lut_kind)) {
             const int8_t *p = static_cast<const int8_t *>(out->lut_out);
             for (uint32_t i = 0; i < 2u * M; i++) if (p[i] < 0) return FTQ_ERROR_INVALID_ARG;
         } else {
@@ -1344,7 +1367,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, builtin_lut, lut_f32);
     }
 
-    const bool use_i8_lut = ftq_internal::is_lut_int8(fmt->lut_kind);
+    const bool use_i8_lut = ftq_internal::is_lut_dyadic_i8_grid(fmt->lut_kind);
     build_state_table(lut_f32, use_i8_lut, *st_tab);
 
     uint64_t acc_off = 0;

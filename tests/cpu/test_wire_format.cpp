@@ -474,6 +474,329 @@ int ftq_test_cpu_wire(void) {
                                 &bad_vtable, (void *)1, &bad_ctx) == FTQ_ERROR_ABI_MISMATCH,
           "mismatch internal_abi rejected");
 
+    /* 7. Native Packed E2M1 FP4 LUT (1024-byte FTQ_LUT_E2M1_1024) wire, built-in IDs, custom/fit & malformed rejection */
+    {
+        CHECK(ftq_lut_byte_size(FTQ_LUT_E2M1_1024) == 1024u, "FTQ_LUT_E2M1_1024 byte size == 1024");
+        CHECK(ftq_builtin_lut_e2m1_1024() != nullptr, "ftq_builtin_lut_e2m1_1024 non-null");
+        const uint16_t e2m1_ids[] = {
+            FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_ID_E2M1_S150, FTQ_LUT_ID_E2M1_R165,
+            FTQ_LUT_ID_E2M1_P1_ROT, FTQ_LUT_ID_E2M1_P1_UNROT
+        };
+        for (uint16_t lid : e2m1_ids) {
+            const auto *p = static_cast<const uint8_t *>(
+                ftq_builtin_lut_resolve(FTQ_LUT_E2M1_1024, lid, FTQ_LUT_VER_V1));
+            CHECK(p != nullptr, "ftq_builtin_lut_resolve E2M1 built-in ID");
+            bool sign_clean = true;
+            for (size_t i = 0; i < 1024u; ++i) {
+                if ((p[i] & 0x88u) != 0u) sign_clean = false;
+            }
+            CHECK(sign_clean, "E2M1 built-in LUT has zero sign bits");
+            CHECK(ftq_builtin_lut_resolve(FTQ_LUT_INT8_1024,
+                                          (lid == FTQ_LUT_ID_GAUSS_FIB) ? 99u : lid,
+                                          FTQ_LUT_VER_V1) == nullptr,
+                  "E2M1-specific lut_id rejected on INT8");
+        }
+
+        const uint32_t er = 33u, ec = 50u;
+        std::vector<float> ew(size_t(er) * ec), ex(ec), ey(er), edec(size_t(er) * ec);
+        for (size_t i = 0; i < ew.size(); ++i) ew[i] = std::sin(float(i) * 0.13f) * 0.8f;
+        for (size_t i = 0; i < ex.size(); ++i) ex[i] = std::cos(float(i) * 0.17f);
+
+        for (uint16_t lid : e2m1_ids) {
+            ftq_format ef{};
+            ftq_format_init(&ef, er, ec, (lid == FTQ_LUT_ID_E2M1_P1_ROT) ? 20u : 16u);
+            ef.flags = (lid == FTQ_LUT_ID_E2M1_P1_ROT || lid == FTQ_LUT_ID_E2M1_R165) ? FTQ_FLAG_ROT_BOTH_128 : 0u;
+            ef.lut_kind = FTQ_LUT_E2M1_1024;
+            ef.lut_id = lid;
+            ef.lut_version = FTQ_LUT_VER_V1;
+            ftq_buffer_sizes esz{};
+            CHECK(ftq_encode_sizes(&ef, nullptr, &esz) == FTQ_OK && esz.lut_bytes == 1024u,
+                  "builtin E2M1 encode_sizes lut_bytes == 1024");
+            std::vector<uint8_t> epay(esz.payload_bytes), esc(esz.scales_bytes);
+            std::vector<uint8_t> esi(esz.signs_in_bytes ? esz.signs_in_bytes : 1u);
+            std::vector<uint8_t> eso(esz.signs_out_bytes ? esz.signs_out_bytes : 1u);
+            ftq_encode_opts eopts{};
+            ftq_encode_opts_init(&eopts);
+            eopts.quality = FTQ_QUALITY_FAST;
+            eopts.refine_iters = 2u;
+            size_t ws_b = 0, ws_a = 0;
+            CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &ef, &eopts, 1u, &ws_b, &ws_a) == FTQ_OK, "E2M1 ws_size");
+            std::vector<uint8_t> ws_vec(ws_b + 64u);
+            void *ws_p = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(ws_vec.data()) + 63u) & ~uintptr_t(63u));
+            ftq_exec eexec{}; eexec.ws = ws_p; eexec.ws_bytes = ws_b; eexec.n_workers = 1u;
+            ftq_encode_out eout{};
+            eout.payload = epay.data(); eout.payload_cap = epay.size();
+            eout.scales = esc.data(); eout.scales_cap = esc.size();
+            eout.signs_in = esz.signs_in_bytes ? esi.data() : nullptr; eout.signs_in_cap = esz.signs_in_bytes;
+            eout.signs_out = esz.signs_out_bytes ? eso.data() : nullptr; eout.signs_out_cap = esz.signs_out_bytes;
+            CHECK(ftq_encode_f32(&ef, &eopts, ew.data(), ptrdiff_t(ec * sizeof(float)), &eout, &eexec) == FTQ_OK,
+                  "encode E2M1 builtin");
+
+            ftq_tensor etv{};
+            etv.fmt = ef;
+            etv.payload = epay.data(); etv.payload_bytes = eout.payload_bytes;
+            etv.scales = esc.data(); etv.scales_bytes = eout.scales_bytes;
+            etv.lut = ftq_builtin_lut_resolve(ef.lut_kind, ef.lut_id, ef.lut_version);
+            etv.signs_in = esz.signs_in_bytes ? esi.data() : nullptr;
+            etv.signs_out = esz.signs_out_bytes ? eso.data() : nullptr;
+            uint64_t bsz = 0, wr = 0;
+            CHECK(ftq_blob_size(&etv, &bsz) == FTQ_OK, "E2M1 blob_size");
+            std::vector<uint8_t> eblob(bsz);
+            CHECK(ftq_blob_write(&etv, eblob.data(), bsz, &wr) == FTQ_OK, "E2M1 blob_write");
+            ftq_blob_layout eblay{};
+            CHECK(ftq_blob_parse_header(eblob.data(), wr, &eblay) == FTQ_OK && eblay.lut_bytes == 0u,
+                  "builtin E2M1 wire blob omits LUT section (lut_bytes == 0)");
+            ftq_tensor ert{};
+            CHECK(ftq_blob_read(eblob.data(), wr, &ert) == FTQ_OK && ert.fmt.lut_id == lid, "E2M1 blob_read CRC");
+
+            ftq_weight_bind_desc ebd{}; ftq_weight_bind_desc_init(&ebd);
+            ebd.blob = ftq_buf_ptr(eblob.data(), wr);
+            ebd.flags = FTQ_BIND_VERIFY_CRC;
+            ftq_weight *ew_h = nullptr;
+            CHECK(ftq_weight_bind(ctx, &ebd, &ew_h) == FTQ_OK, "CPU bind E2M1");
+            ftq_decode_op dop{}; ftq_decode_op_init(&dop);
+            dop.dst_dtype = FTQ_DTYPE_F32;
+            dop.dst = ftq_buf_ptr(edec.data(), edec.size() * sizeof(float));
+            dop.dst_row_stride_bytes = uint64_t(ec) * sizeof(float);
+            CHECK(ftq_decode(ctx, nullptr, ew_h, &dop) == FTQ_OK, "CPU decode E2M1");
+            ftq_linear_op lop{}; ftq_linear_op_init(&lop);
+            lop.batch = 1u; lop.x_dtype = FTQ_DTYPE_F32; lop.y_dtype = FTQ_DTYPE_F32;
+            lop.x = ftq_buf_ptr(ex.data(), ex.size() * sizeof(float));
+            lop.y = ftq_buf_ptr(ey.data(), ey.size() * sizeof(float));
+            CHECK(ftq_linear(ctx, nullptr, ew_h, &lop) == FTQ_OK, "CPU linear E2M1");
+            for (uint32_t r = 0; r < er; ++r) {
+                double ref = 0.0;
+                for (uint32_t c = 0; c < ec; ++c) ref += double(edec[size_t(r) * ec + c]) * double(ex[c]);
+                CHECK(std::fabs(float(ref) - ey[r]) < 1e-4f, "CPU linear matches decoded E2M1 weights");
+            }
+            ftq_weight_destroy(ew_h);
+        }
+
+        /* Custom 1024B E2M1 LUT + fit_custom_lut=1 + malformed sign-nibble (0x88) rejection */
+        ftq_format cf{};
+        ftq_format_init(&cf, 16u, 32u, 24u);
+        cf.flags = FTQ_FLAG_CUSTOM_LUT;
+        cf.lut_kind = FTQ_LUT_E2M1_1024;
+        cf.lut_id = FTQ_LUT_ID_CUSTOM;
+        cf.lut_version = FTQ_LUT_VER_CUSTOM;
+        ftq_buffer_sizes csz{};
+        CHECK(ftq_encode_sizes(&cf, nullptr, &csz) == FTQ_OK && csz.lut_bytes == 1024u, "custom E2M1 lut_bytes == 1024");
+        std::vector<uint8_t> cpay(csz.payload_bytes), csc(csz.scales_bytes), clut(1024u, 0x21u);
+        ftq_encode_opts copts{}; ftq_encode_opts_init(&copts);
+        copts.quality = FTQ_QUALITY_FAST; copts.refine_iters = 1u; copts.fit_custom_lut = 1u;
+        size_t cws_b = 0, cws_a = 0;
+        CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &cf, &copts, 1u, &cws_b, &cws_a) == FTQ_OK, "custom E2M1 ws");
+        std::vector<uint8_t> cws(cws_b + 64u);
+        void *cws_p = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(cws.data()) + 63u) & ~uintptr_t(63u));
+        ftq_exec cexec{}; cexec.ws = cws_p; cexec.ws_bytes = cws_b; cexec.n_workers = 1u;
+        ftq_encode_out cout{};
+        cout.payload = cpay.data(); cout.payload_cap = cpay.size();
+        cout.scales = csc.data(); cout.scales_cap = csc.size();
+        cout.lut_out = clut.data(); cout.lut_cap = clut.size();
+        CHECK(ftq_encode_f32(&cf, &copts, ew.data(), 32 * ptrdiff_t(sizeof(float)), &cout, &cexec) == FTQ_OK,
+              "fit_custom_lut E2M1 encode");
+        if (cout.fitted_fine_delta > 0.0f) cf.fine_delta = cout.fitted_fine_delta;
+
+        /* Malformed sign bit in custom E2M1 LUT must be rejected on encode and blob_read/validate */
+        copts.fit_custom_lut = 0u;
+        std::vector<uint8_t> bad_lut = clut;
+        bad_lut[513] |= 0x08u;
+        cout.lut_out = bad_lut.data();
+        cout.lut_cap = 1024u;
+        CHECK(ftq_encode_f32(&cf, &copts, ew.data(), 32 * ptrdiff_t(sizeof(float)), &cout, &cexec) == FTQ_ERROR_INVALID_ARG,
+              "malformed E2M1 sign bit rejected on encode");
+
+        ftq_tensor ctv{};
+        ctv.fmt = cf;
+        ctv.payload = cpay.data(); ctv.payload_bytes = cout.payload_bytes;
+        ctv.scales = csc.data(); ctv.scales_bytes = cout.scales_bytes;
+        ctv.lut = clut.data();
+        uint64_t cbsz = 0, cwr = 0;
+        CHECK(ftq_blob_size(&ctv, &cbsz) == FTQ_OK, "custom E2M1 blob_size");
+        std::vector<uint8_t> cblob(cbsz);
+        CHECK(ftq_blob_write(&ctv, cblob.data(), cbsz, &cwr) == FTQ_OK, "custom E2M1 blob_write");
+        ftq_blob_layout clay{};
+        CHECK(ftq_blob_parse_header(cblob.data(), cwr, &clay) == FTQ_OK, "custom E2M1 blob_parse_header");
+        std::vector<uint8_t> corrupt_blob = cblob;
+        corrupt_blob[size_t(clay.lut_offset) + 777u] |= 0x80u;
+        ftq_tensor bad_tv{};
+        CHECK(ftq_blob_read_nocrc(corrupt_blob.data(), cwr, &bad_tv) == FTQ_ERROR_CORRUPT,
+              "corrupt E2M1 sign bit rejected by ftq_blob_read_nocrc");
+
+        /* Cross-backend E2M1 dispatch rejection for CUDA / Vulkan / WebGPU */
+        struct MockBackend {
+            int dummy = 7;
+            static void destroy_cb(void *) {}
+            static ftq_status info_cb(const void *, ftq_ctx_info *info) {
+                ftq_ctx_info_init(info);
+                return FTQ_OK;
+            }
+            static ftq_status warmup_cb(void *) { return FTQ_OK; }
+            static ftq_status bind_cb(void *c, const ftq_weight_bind_desc *, void **out, ftq_weight_info *wi) {
+                ftq_weight_info_init(wi);
+                *out = c;
+                return FTQ_OK;
+            }
+            static void wdestroy_cb(void *, void *) {}
+            static ftq_status tbl_create_cb(void *c, const ftq_moe_table_desc *d, void **out, ftq_moe_table_info *ti) {
+                ftq_moe_table_info_init(ti);
+                ti->n_slots = d->n_slots;
+                ti->n_parts = d->n_parts;
+                *out = c;
+                return FTQ_OK;
+            }
+            static ftq_status tbl_upd_cb(void *, void *, uint32_t, uint64_t, const ftq_slot_part_span *, uint32_t,
+                                         ftq_slot_update_report *, ftq_moe_table_info *) {
+                return FTQ_OK;
+            }
+            static void tbl_destroy_cb(void *, void *) {}
+            static ftq_status op_check_cb(const void *, const ftq_op_check_arg *, ftq_op_requirements *req) {
+                ftq_op_requirements_init(req);
+                req->supported = 1u;
+                return FTQ_OK;
+            }
+            static ftq_status linear_cb(void *, const ftq_cmd *, const ftq_weight *, const ftq_linear_op *) { return FTQ_OK; }
+            static ftq_status grouped_cb(void *, const ftq_cmd *, const ftq_moe_grouped_op *) { return FTQ_OK; }
+            static ftq_status rows_cb(void *, const ftq_cmd *, const ftq_weight *, const ftq_get_rows_op *) { return FTQ_OK; }
+            static ftq_status dec_cb(void *, const ftq_cmd *, const ftq_weight *, const ftq_decode_op *) { return FTQ_OK; }
+            static ftq_status fwht_cb(void *, const ftq_cmd *, const ftq_fwht128_op *) { return FTQ_OK; }
+        };
+
+        for (uint32_t bk : {uint32_t(FTQ_BACKEND_CUDA), uint32_t(FTQ_BACKEND_VULKAN), uint32_t(FTQ_BACKEND_WEBGPU)}) {
+            MockBackend mb{};
+            ftq_backend_vtable vt{};
+            vt.struct_size = uint32_t(sizeof(ftq_backend_vtable));
+            vt.internal_abi = FTQ_INTERNAL_VTABLE_ABI;
+            vt.build_id = FTQ_BUILD_ID_U64;
+            vt.backend = bk;
+            vt.supports_passthrough = 0u;
+            vt.ctx_destroy = MockBackend::destroy_cb;
+            vt.ctx_get_info = MockBackend::info_cb;
+            vt.ctx_warmup = MockBackend::warmup_cb;
+            vt.weight_bind = MockBackend::bind_cb;
+            vt.weight_destroy = MockBackend::wdestroy_cb;
+            vt.moe_table_create = MockBackend::tbl_create_cb;
+            vt.moe_table_update_slot = MockBackend::tbl_upd_cb;
+            vt.moe_table_destroy = MockBackend::tbl_destroy_cb;
+            vt.op_check = MockBackend::op_check_cb;
+            vt.linear = MockBackend::linear_cb;
+            vt.moe_grouped = MockBackend::grouped_cb;
+            vt.get_rows = MockBackend::rows_cb;
+            vt.decode = MockBackend::dec_cb;
+            vt.fwht128 = MockBackend::fwht_cb;
+
+            ftq_ctx *mctx = nullptr;
+            CHECK(ftq_internal_wrap_ctx(FTQ_INTERNAL_VTABLE_ABI, FTQ_BUILD_ID_U64, &vt, &mb, &mctx) == FTQ_OK,
+                  "wrap mock non-Metal GPU ctx");
+
+            /* Positive control: INT8 tensor bind allowed */
+            ftq_format ifmt{};
+            ftq_format_init(&ifmt, 16u, 16u, FTQ_BPW_2_000);
+            uint8_t dummy_pay[64]{}, dummy_sc[32]{};
+            ftq_tensor itv{};
+            itv.fmt = ifmt;
+            itv.payload = dummy_pay; itv.payload_bytes = sizeof(dummy_pay);
+            itv.scales = dummy_sc; itv.scales_bytes = sizeof(dummy_sc);
+            itv.lut = ftq_builtin_lut_int8_1024();
+            ftq_weight *iw = nullptr;
+            ftq_weight_bind_desc ibd{};
+            ftq_weight_bind_desc_init(&ibd);
+            ibd.flags = FTQ_BIND_FROM_HOST_TENSOR;
+            ibd.host_tensor = &itv;
+            CHECK(ftq_weight_bind(mctx, &ibd, &iw) == FTQ_OK && iw != nullptr, "INT8 allowed on mock GPU ctx");
+            ftq_weight_destroy(iw);
+
+            /* 1. FROM_HOST_TENSOR E2M1 -> UNSUPPORTED */
+            ftq_weight *ew_bad = nullptr;
+            ibd.host_tensor = &ctv;
+            CHECK(ftq_weight_bind(mctx, &ibd, &ew_bad) == FTQ_ERROR_UNSUPPORTED && ew_bad == nullptr,
+                  "E2M1 FROM_HOST_TENSOR rejected on non-Metal GPU ctx");
+
+            /* 2. FROM_SECTIONS E2M1 -> UNSUPPORTED */
+            ftq_sections sec{};
+            ftq_sections_init(&sec);
+            sec.payload = ftq_buf_slice(0x1000u, 0u, cout.payload_bytes);
+            sec.scales = ftq_buf_slice(0x2000u, 0u, cout.scales_bytes);
+            ftq_weight_bind_desc sbd{};
+            ftq_weight_bind_desc_init(&sbd);
+            sbd.flags = FTQ_BIND_FROM_SECTIONS;
+            sbd.fmt = &cf;
+            sbd.sections = &sec;
+            CHECK(ftq_weight_bind(mctx, &sbd, &ew_bad) == FTQ_ERROR_UNSUPPORTED && ew_bad == nullptr,
+                  "E2M1 FROM_SECTIONS rejected on non-Metal GPU ctx");
+
+            /* 3. Device blob with host_hdr64 E2M1 -> UNSUPPORTED */
+            ftq_weight_bind_desc bbd{};
+            ftq_weight_bind_desc_init(&bbd);
+            bbd.blob = ftq_buf_slice(0x1000u, 0u, cwr);
+            bbd.host_hdr64 = cblob.data();
+            CHECK(ftq_weight_bind(mctx, &bbd, &ew_bad) == FTQ_ERROR_UNSUPPORTED && ew_bad == nullptr,
+                  "E2M1 device blob host_hdr64 rejected on non-Metal GPU ctx");
+
+            /* 4. Static MoE table with E2M1 host_headers64 and cls -> UNSUPPORTED */
+            ftq_moe_class_desc ecls{};
+            CHECK(ftq_moe_class_desc_from_header(cblob.data(), &ecls) == FTQ_OK, "E2M1 moe_class_desc_from_header");
+            ftq_moe_part_desc pd{};
+            ftq_moe_part_desc_init(&pd);
+            pd.base = ftq_buf_slice(0x1000u, 0u, cwr);
+            ftq_moe_table_desc td{};
+            ftq_moe_table_desc_init(&td);
+            td.mode = FTQ_MOE_TABLE_STATIC;
+            td.n_slots = 1u;
+            td.n_parts = 1u;
+            td.parts = &pd;
+            td.host_headers64 = cblob.data();
+            ftq_moe_table *btbl = nullptr;
+            CHECK(ftq_moe_table_create(mctx, &td, &btbl) == FTQ_ERROR_UNSUPPORTED && btbl == nullptr,
+                  "E2M1 static MoE host_headers64 rejected on non-Metal GPU ctx");
+            td.host_headers64 = nullptr;
+            pd.cls = ecls;
+            CHECK(ftq_moe_table_create(mctx, &td, &btbl) == FTQ_ERROR_UNSUPPORTED && btbl == nullptr,
+                  "E2M1 MoE part cls rejected on non-Metal GPU ctx");
+
+            /* 5. Dynamic MoE update_slot with E2M1 hdr64 -> UNSUPPORTED */
+            uint64_t ibsz = 0, iwr = 0;
+            CHECK(ftq_blob_size(&itv, &ibsz) == FTQ_OK, "INT8 blob_size");
+            std::vector<uint8_t> iblob(ibsz);
+            CHECK(ftq_blob_write(&itv, iblob.data(), ibsz, &iwr) == FTQ_OK, "INT8 blob_write");
+            ftq_moe_class_desc icls{};
+            CHECK(ftq_moe_class_desc_from_header(iblob.data(), &icls) == FTQ_OK, "INT8 class_desc");
+            pd.cls = icls;
+            ftq_buf chunk = ftq_buf_slice(0x4000u, 0u, 65536u);
+            td.mode = FTQ_MOE_TABLE_DYNAMIC;
+            td.n_chunks = 1u;
+            td.chunks = &chunk;
+            CHECK(ftq_moe_table_create(mctx, &td, &btbl) == FTQ_OK && btbl != nullptr, "INT8 dyn MoE create");
+            ftq_slot_part_span sp{};
+            ftq_slot_part_span_init(&sp);
+            sp.chunk_index = 0u;
+            sp.max_blob_bytes = cwr;
+            sp.hdr64 = cblob.data();
+            CHECK(ftq_moe_table_update_slot(btbl, 0u, 1u, &sp, 1u, nullptr) == FTQ_ERROR_UNSUPPORTED,
+                  "E2M1 dyn MoE update_slot rejected on non-Metal GPU ctx");
+            ftq_moe_table_destroy(btbl);
+
+            /* 6. op_check(MOE_GROUPED) & ftq_moe_grouped with E2M1 weight_class -> UNSUPPORTED */
+            ftq_moe_grouped_op gop{};
+            ftq_moe_grouped_op_init(&gop);
+            gop.weight_class = ecls;
+            ftq_op_check_arg oarg{};
+            ftq_op_check_arg_init(&oarg, FTQ_OP_MOE_GROUPED);
+            oarg.op_desc = &gop;
+            ftq_op_requirements oreq{};
+            ftq_op_requirements_init(&oreq);
+            CHECK(ftq_op_check(mctx, &oarg, &oreq) == FTQ_OK &&
+                  oreq.supported == 0u && oreq.reject_reason == FTQ_ERROR_UNSUPPORTED,
+                  "E2M1 op_check(MOE_GROUPED) rejected on non-Metal GPU ctx");
+            ftq_cmd gcmd{};
+            ftq_cmd_init(&gcmd, bk);
+            CHECK(ftq_moe_grouped(mctx, &gcmd, &gop) == FTQ_ERROR_UNSUPPORTED,
+                  "E2M1 ftq_moe_grouped rejected on non-Metal GPU ctx");
+
+            ftq_ctx_destroy(mctx);
+        }
+    }
+
     ftq_moe_table_destroy(mtbl);
     ftq_weight_destroy(w_rb);
     ftq_ctx_destroy(ctx);

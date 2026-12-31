@@ -223,8 +223,372 @@ int ftq_test_metal_suite(void) {
                       "Metal FTQ_DECODE_PADDED bit-identical to CPU");
                 ftq_weight_destroy(mt);
             }
+
+            /* Native Packed E2M1 FP4 LUT (1024-byte FTQ_LUT_E2M1_1024): built-in IDs, custom/fit, FP4 NAX matmul2d,
+             * Dense M=1..128 + SwiGLU + F16 I/O + W8A8 + Static (dedup & multi-custom-LUT) & Dynamic MoE + Weighted-Reduce */
+            {
+                ftq_ctx *cctx = nullptr;
+                CHECK(ftq_ctx_create_cpu(nullptr, &cctx) == FTQ_OK && cctx != nullptr, "cpu ctx for E2M1 parity");
+
+                const uint16_t e2m1_lids[] = {
+                    FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_ID_E2M1_S150, FTQ_LUT_ID_E2M1_R165,
+                    FTQ_LUT_ID_E2M1_P1_ROT, FTQ_LUT_ID_E2M1_P1_UNROT
+                };
+                const uint16_t e2m1_rates[] = { 8u, 16u, 20u, 23u, 24u, 32u, 48u, 64u };
+                for (size_t idx = 0; idx < sizeof(e2m1_rates) / sizeof(e2m1_rates[0]); ++idx) {
+                    const uint16_t q3 = e2m1_rates[idx];
+                    const uint16_t lid = e2m1_lids[idx % 5u];
+                    const uint32_t flg = (idx == 1u) ? FTQ_FLAG_ROT_IN_128
+                                       : (idx == 2u) ? FTQ_FLAG_ROT_OUT_128
+                                       : (idx == 3u || idx == 5u) ? FTQ_FLAG_ROT_BOTH_128 : 0u;
+                    /* Exercise pc % 32 == 0 (FP4 NAX matmul2d) and pc % 32 != 0 (odd 19/48-col fallback) */
+                    const uint32_t mR = (idx == 0u) ? 50u : ((idx == 4u) ? 17u : R);
+                    const uint32_t mC = (idx == 0u) ? 48u : ((idx == 4u) ? 19u : C);
+
+                    ftq_format fmt{};
+                    ftq_format_init(&fmt, mR, mC, q3);
+                    fmt.flags = flg;
+                    fmt.lut_kind = FTQ_LUT_E2M1_1024;
+                    fmt.lut_id = lid;
+                    fmt.lut_version = FTQ_LUT_VER_V1;
+                    ftq_buffer_sizes sz{};
+                    CHECK(ftq_encode_sizes(&fmt, nullptr, &sz) == FTQ_OK, "E2M1 metal encode_sizes");
+                    std::vector<uint8_t> pay(sz.payload_bytes), sc(sz.scales_bytes);
+                    std::vector<uint8_t> si(sz.signs_in_bytes ? sz.signs_in_bytes : 1u);
+                    std::vector<uint8_t> so(sz.signs_out_bytes ? sz.signs_out_bytes : 1u);
+                    ftq_encode_opts opts{}; ftq_encode_opts_init(&opts);
+                    opts.quality = FTQ_QUALITY_FAST; opts.refine_iters = 2u;
+                    size_t ws_b = 0, ws_a = 0;
+                    CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &fmt, &opts, 4u, &ws_b, &ws_a) == FTQ_OK, "E2M1 ws");
+                    std::vector<uint8_t> ws_v(ws_b + 64u);
+                    void *ws_p = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(ws_v.data()) + 63u) & ~uintptr_t(63u));
+                    ftq_exec ex_cfg{};
+                    ex_cfg.ws = ws_p; ex_cfg.ws_bytes = ws_b;
+                    ex_cfg.pfor = ftq_pool_parallel_for; ex_cfg.pfor_ctx = pool.raw(); ex_cfg.n_workers = 4u;
+                    ftq_encode_out eout{};
+                    eout.payload = pay.data(); eout.payload_cap = pay.size();
+                    eout.scales = sc.data(); eout.scales_cap = sc.size();
+                    eout.signs_in = sz.signs_in_bytes ? si.data() : nullptr; eout.signs_in_cap = sz.signs_in_bytes;
+                    eout.signs_out = sz.signs_out_bytes ? so.data() : nullptr; eout.signs_out_cap = sz.signs_out_bytes;
+                    CHECK(ftq_encode_f32(&fmt, &opts, W.data(), ptrdiff_t(mC * sizeof(float)), &eout, &ex_cfg) == FTQ_OK,
+                          "E2M1 encode");
+                    if (eout.fitted_fine_delta > 0.0f) fmt.fine_delta = eout.fitted_fine_delta;
+
+                    ftq_tensor tv{};
+                    tv.fmt = fmt;
+                    tv.payload = pay.data(); tv.payload_bytes = eout.payload_bytes;
+                    tv.scales = sc.data(); tv.scales_bytes = eout.scales_bytes;
+                    tv.lut = ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version);
+                    tv.signs_in = sz.signs_in_bytes ? si.data() : nullptr;
+                    tv.signs_out = sz.signs_out_bytes ? so.data() : nullptr;
+                    uint64_t bsz = 0, wr = 0;
+                    CHECK(ftq_blob_size(&tv, &bsz) == FTQ_OK, "E2M1 blob_size");
+                    std::vector<uint8_t> blob(bsz);
+                    CHECK(ftq_blob_write(&tv, blob.data(), bsz, &wr) == FTQ_OK, "E2M1 blob_write");
+
+                    ftq_weight_bind_desc cbd{}; ftq_weight_bind_desc_init(&cbd);
+                    cbd.blob = ftq_buf_ptr(blob.data(), wr);
+                    cbd.flags = FTQ_BIND_VERIFY_CRC | FTQ_BIND_COPY;
+                    ftq_weight *cw = nullptr, *mw = nullptr;
+                    CHECK(ftq_weight_bind(cctx, &cbd, &cw) == FTQ_OK, "CPU bind E2M1 blob");
+
+                    ftq_buf m_blob{};
+                    CHECK(ftq_metal_test::alloc_shared_buf(mctx, size_t(wr), blob.data(), &m_blob) == FTQ_OK,
+                          "Metal E2M1 blob buf");
+                    ftq_weight_bind_desc mbd{}; ftq_weight_bind_desc_init(&mbd);
+                    mbd.blob = m_blob;
+                    mbd.flags = FTQ_BIND_VERIFY_CRC | FTQ_BIND_COPY;
+                    CHECK(ftq_weight_bind(mctx, &mbd, &mw) == FTQ_OK, "Metal bind E2M1 blob");
+                    ftq_metal_test::free_shared_buf(m_blob);
+
+                    /* Stored decode & dequant_i8 bit-exact parity */
+                    std::vector<float> cd_f32(size_t(mR) * mC), md_f32(size_t(mR) * mC);
+                    CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cd_f32.data(), ptrdiff_t(mC * sizeof(float)),
+                                                   FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu dec E2M1");
+                    CHECK(metal_decode_f32_sync(mctx, mw, md_f32.data(), FTQ_DECODE_KEEP_ROTATED) == FTQ_OK, "mtl dec E2M1");
+                    CHECK(std::memcmp(cd_f32.data(), md_f32.data(), cd_f32.size() * sizeof(float)) == 0,
+                          "Metal E2M1 KEEP_ROTATED decode bit-identical to CPU");
+
+                    std::vector<int8_t> cq8(size_t(mR) * mC), mq8(size_t(mR) * mC);
+                    std::vector<float> csc(mR), msc(mR);
+                    CHECK(ftq_test::cpu_dequant_i8(&tv, 0, 0, cq8.data(), ptrdiff_t(mC), csc.data(),
+                                                   FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu dq_i8 E2M1");
+                    CHECK(metal_dequant_i8_sync(mctx, mw, mq8.data(), msc.data()) == FTQ_OK, "mtl dq_i8 E2M1");
+                    CHECK(std::memcmp(cq8.data(), mq8.data(), cq8.size()) == 0,
+                          "Metal E2M1 dequant_i8 bit-identical to CPU");
+                    for (uint32_t r = 0; r < mR; ++r) {
+                        CHECK(std::fabs(csc[r] - msc[r]) <= 1e-6f * (1.0f + std::fabs(csc[r])),
+                              "Metal E2M1 dequant_i8 scale matches CPU");
+                    }
+
+                    /* Dense M=1, M=8, M=64 (strict F32, ALLOW_FP16 / FP4 NAX matmul2d, ALLOW_W8A8, and Packed SwiGLU) */
+                    for (uint32_t batch : { 1u, 8u, 64u }) {
+                        std::vector<float> bx_h(size_t(batch) * mC);
+                        for (size_t i = 0; i < bx_h.size(); ++i) bx_h[i] = x[i % x.size()];
+                        for (uint32_t pflg : { 0u, uint32_t(FTQ_PREC_ALLOW_FP16),
+                                               uint32_t(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8) }) {
+                            std::vector<float> cy(size_t(batch) * mR, 0.0f), my(size_t(batch) * mR, 0.0f);
+                            ftq_linear_op cop{}; ftq_linear_op_init(&cop);
+                            cop.batch = batch; cop.x_dtype = FTQ_DTYPE_F32; cop.y_dtype = FTQ_DTYPE_F32;
+                            cop.prec_flags = pflg;
+                            cop.x = ftq_buf_ptr(bx_h.data(), bx_h.size() * sizeof(float));
+                            cop.y = ftq_buf_ptr(cy.data(), cy.size() * sizeof(float));
+                            CHECK(ftq_linear(cctx, nullptr, cw, &cop) == FTQ_OK, "CPU E2M1 linear");
+                            CHECK(ftq_metal_test::sync_linear_f32(mctx, mw, nullptr, batch, bx_h.data(), my.data(),
+                                                                  pflg, nullptr) == FTQ_OK, "Metal E2M1 linear");
+                            double err2 = 0.0, nrm2 = 0.0;
+                            for (size_t i = 0; i < cy.size(); ++i) {
+                                double d = double(cy[i]) - double(my[i]);
+                                err2 += d * d; nrm2 += double(cy[i]) * double(cy[i]);
+                            }
+                            const double tol = (pflg & FTQ_PREC_ALLOW_W8A8) ? 2e-2 : ((pflg & FTQ_PREC_ALLOW_FP16) ? 2e-3 : 1e-4);
+                            CHECK(std::sqrt(err2 / (nrm2 + 1e-30)) < tol, "Metal E2M1 linear matches CPU");
+                        }
+
+                        if ((mR % 32u) == 0u) {
+                            const uint32_t out_r = mR / 2u;
+                            std::vector<float> cy_g(size_t(batch) * out_r, 0.0f), my_g(size_t(batch) * out_r, 0.0f);
+                            ftq_epilogue epi{}; ftq_epilogue_init(&epi);
+                            epi.flags = FTQ_EPI_PACKED_GATE_UP;
+                            epi.glu_op = FTQ_GLU_SWIGLU;
+                            ftq_linear_op cop{}; ftq_linear_op_init(&cop);
+                            cop.batch = batch; cop.x_dtype = FTQ_DTYPE_F32; cop.y_dtype = FTQ_DTYPE_F32;
+                            cop.prec_flags = FTQ_PREC_ALLOW_FP16;
+                            cop.x = ftq_buf_ptr(bx_h.data(), bx_h.size() * sizeof(float));
+                            cop.y = ftq_buf_ptr(cy_g.data(), cy_g.size() * sizeof(float));
+                            cop.epilogue = &epi;
+                            CHECK(ftq_linear(cctx, nullptr, cw, &cop) == FTQ_OK, "CPU E2M1 packed SwiGLU");
+                            CHECK(ftq_metal_test::sync_linear_f32(mctx, mw, nullptr, batch, bx_h.data(), my_g.data(),
+                                                                  FTQ_PREC_ALLOW_FP16, &epi) == FTQ_OK,
+                                  "Metal E2M1 packed SwiGLU");
+                            double err2 = 0.0, nrm2 = 0.0;
+                            for (size_t i = 0; i < cy_g.size(); ++i) {
+                                double d = double(cy_g[i]) - double(my_g[i]);
+                                err2 += d * d; nrm2 += double(cy_g[i]) * double(cy_g[i]);
+                            }
+                            CHECK(std::sqrt(err2 / (nrm2 + 1e-30)) < 3e-3, "Metal E2M1 packed SwiGLU matches CPU");
+                        }
+                    }
+
+                    /* F16 I/O GEMV (gemv_f16_fast when unrotated & aligned) */
+                    if (flg == 0u && (mR % 16u) == 0u && (mC % 16u) == 0u) {
+                        std::vector<uint16_t> x16(mC, 0x3C00u), y16_s(mR, 0u), y16_f(mR, 0u);
+                        CHECK(metal_gemv_f16_sync(mctx, mw, x16.data(), y16_s.data(), 0u) == FTQ_OK, "E2M1 gemv_f16 strict");
+                        CHECK(metal_gemv_f16_sync(mctx, mw, x16.data(), y16_f.data(), FTQ_PREC_ALLOW_FP16) == FTQ_OK,
+                              "E2M1 gemv_f16 fast");
+                        for (uint32_t r = 0; r < mR; ++r) {
+                            CHECK((y16_f[r] & 0x7C00u) != 0x7C00u &&
+                                  std::abs(int(y16_s[r]) - int(y16_f[r])) <= 4,
+                                  "E2M1 gemv_f16_fast matches strict F32 accum");
+                        }
+                    }
+
+                    ftq_weight_destroy(mw);
+
+                    /* Also verify opt-in Metal 4.1 FP4 NAX matmul2d (FTQ_METAL_FP4_TENSOR=1) & 1 KB CLUT SWAR (FTQ_METAL_E2M1_CLUT=1) */
+                    if (idx == 3u) {
+                        setenv("FTQ_METAL_FP4_TENSOR", "1", 1);
+                        setenv("FTQ_METAL_E2M1_CLUT", "1", 1);
+                        ftq_buf m_blob2{};
+                        CHECK(ftq_metal_test::alloc_shared_buf(mctx, size_t(wr), blob.data(), &m_blob2) == FTQ_OK,
+                              "Metal E2M1 opt blob buf");
+                        ftq_weight_bind_desc mbd2{}; ftq_weight_bind_desc_init(&mbd2);
+                        mbd2.blob = m_blob2;
+                        mbd2.flags = FTQ_BIND_VERIFY_CRC | FTQ_BIND_COPY;
+                        ftq_weight *mw2 = nullptr;
+                        CHECK(ftq_weight_bind(mctx, &mbd2, &mw2) == FTQ_OK, "Metal bind E2M1 opt");
+                        ftq_metal_test::free_shared_buf(m_blob2);
+                        for (uint32_t batch : { 1u, 64u }) {
+                            std::vector<float> bx_h(size_t(batch) * mC);
+                            for (size_t i = 0; i < bx_h.size(); ++i) bx_h[i] = x[i % x.size()];
+                            std::vector<float> cy(size_t(batch) * mR, 0.0f), my(size_t(batch) * mR, 0.0f);
+                            ftq_linear_op cop{}; ftq_linear_op_init(&cop);
+                            cop.batch = batch; cop.x_dtype = FTQ_DTYPE_F32; cop.y_dtype = FTQ_DTYPE_F32;
+                            cop.prec_flags = FTQ_PREC_ALLOW_FP16;
+                            cop.x = ftq_buf_ptr(bx_h.data(), bx_h.size() * sizeof(float));
+                            cop.y = ftq_buf_ptr(cy.data(), cy.size() * sizeof(float));
+                            CHECK(ftq_linear(cctx, nullptr, cw, &cop) == FTQ_OK, "CPU E2M1 opt ref");
+                            CHECK(ftq_metal_test::sync_linear_f32(mctx, mw2, nullptr, batch, bx_h.data(), my.data(),
+                                                                  FTQ_PREC_ALLOW_FP16, nullptr) == FTQ_OK,
+                                  "Metal E2M1 FP4 NAX + CLUT SWAR");
+                            double err2 = 0.0, nrm2 = 0.0;
+                            for (size_t i = 0; i < cy.size(); ++i) {
+                                double d = double(cy[i]) - double(my[i]);
+                                err2 += d * d; nrm2 += double(cy[i]) * double(cy[i]);
+                            }
+                            CHECK(std::sqrt(err2 / (nrm2 + 1e-30)) < 2e-3, "Metal E2M1 FP4 NAX + CLUT matches CPU");
+                        }
+                        ftq_weight_destroy(mw2);
+                        unsetenv("FTQ_METAL_FP4_TENSOR");
+                        unsetenv("FTQ_METAL_E2M1_CLUT");
+                    }
+
+                    ftq_weight_destroy(cw);
+                }
+
+                /* Static MoE E2M1 tests: (A) E=64 shared custom 1024B LUT deduplication + WEIGHTED_REDUCE,
+                 * and (B) E=8 distinct per-expert custom 1024B LUTs across T=1, T=32 (tile_m=32), T=96 (tile_m=64) */
+                for (int distinct_luts : { 0, 1 }) {
+                    const uint32_t E = distinct_luts ? 8u : 64u;
+                    const uint32_t mr = 64u, mc = 128u;
+                    const uint16_t mq3 = distinct_luts ? 20u : 32u; /* 2.5 bpw (fb=0 FP4 tensor) & 4.0 bpw (fb=2 w_reduce dedup!) */
+                    std::vector<uint8_t> packed_blobs;
+                    std::vector<uint8_t> hdrs64(size_t(E) * 64u);
+                    const auto *base_s150 = static_cast<const uint8_t *>(
+                        ftq_builtin_lut_resolve(FTQ_LUT_E2M1_1024, FTQ_LUT_ID_E2M1_S150, FTQ_LUT_VER_V1));
+                    for (uint32_t e = 0; e < E; ++e) {
+                        std::vector<uint8_t> cust(base_s150, base_s150 + 1024u);
+                        if (distinct_luts) {
+                            for (size_t i = 0; i < 1024u; ++i) {
+                                uint8_t ca = uint8_t((cust[i] + e) & 7u);
+                                uint8_t cb = uint8_t((((cust[i] >> 4u) & 7u) + 2u * e) & 7u);
+                                cust[i] = uint8_t(ca | (cb << 4u));
+                            }
+                        }
+                        std::vector<float> we(size_t(mr) * mc);
+                        for (size_t i = 0; i < we.size(); ++i) we[i] = W[(i + e * 37u) % W.size()];
+                        ftq_format ef{}; ftq_format_init(&ef, mr, mc, mq3);
+                        ef.flags = FTQ_FLAG_CUSTOM_LUT;
+                        ef.lut_kind = FTQ_LUT_E2M1_1024;
+                        ef.lut_id = FTQ_LUT_ID_CUSTOM;
+                        ef.lut_version = FTQ_LUT_VER_CUSTOM;
+                        ftq_buffer_sizes esz{};
+                        CHECK(ftq_encode_sizes(&ef, nullptr, &esz) == FTQ_OK, "MoE E2M1 encode_sizes");
+                        std::vector<uint8_t> epay(esz.payload_bytes), esc(esz.scales_bytes);
+                        ftq_encode_opts eopts{}; ftq_encode_opts_init(&eopts);
+                        eopts.quality = FTQ_QUALITY_FAST; eopts.refine_iters = 1u;
+                        size_t wsb = 0, wsa = 0;
+                        CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &ef, &eopts, 1u, &wsb, &wsa) == FTQ_OK, "MoE E2M1 ws");
+                        std::vector<uint8_t> wsv(wsb + 64u);
+                        void *wsp = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(wsv.data()) + 63u) & ~uintptr_t(63u));
+                        ftq_exec eex{}; eex.ws = wsp; eex.ws_bytes = wsb; eex.n_workers = 1u;
+                        ftq_encode_out eo{};
+                        eo.payload = epay.data(); eo.payload_cap = epay.size();
+                        eo.scales = esc.data(); eo.scales_cap = esc.size();
+                        eo.lut_out = cust.data(); eo.lut_cap = 1024u;
+                        CHECK(ftq_encode_f32(&ef, &eopts, we.data(), ptrdiff_t(mc * sizeof(float)), &eo, &eex) == FTQ_OK,
+                              "MoE E2M1 encode");
+                        if (eo.fitted_fine_delta > 0.0f) ef.fine_delta = eo.fitted_fine_delta;
+                        ftq_tensor etv{};
+                        etv.fmt = ef;
+                        etv.payload = epay.data(); etv.payload_bytes = eo.payload_bytes;
+                        etv.scales = esc.data(); etv.scales_bytes = eo.scales_bytes;
+                        etv.lut = cust.data();
+                        uint64_t bsz = 0, wr = 0;
+                        CHECK(ftq_blob_size(&etv, &bsz) == FTQ_OK, "MoE E2M1 blob_size");
+                        std::vector<uint8_t> eb(bsz);
+                        CHECK(ftq_blob_write(&etv, eb.data(), bsz, &wr) == FTQ_OK, "MoE E2M1 blob_write");
+                        std::memcpy(hdrs64.data() + size_t(e) * 64u, eb.data(), 64u);
+                        packed_blobs.insert(packed_blobs.end(), eb.begin(), eb.end());
+                    }
+
+                    ftq_moe_part_desc cpd{}; ftq_moe_part_desc_init(&cpd);
+                    cpd.base = ftq_buf_ptr(packed_blobs.data(), packed_blobs.size());
+                    ftq_moe_table_desc ctd{}; ftq_moe_table_desc_init(&ctd);
+                    ctd.mode = FTQ_MOE_TABLE_STATIC; ctd.n_slots = E; ctd.n_parts = 1u; ctd.parts = &cpd;
+                    ctd.host_headers64 = hdrs64.data();
+                    ftq_moe_table *ctbl = nullptr;
+                    CHECK(ftq_moe_table_create(cctx, &ctd, &ctbl) == FTQ_OK, "CPU MoE table E2M1");
+
+                    ftq_buf g_blob{};
+                    CHECK(ftq_metal_test::alloc_shared_buf(mctx, packed_blobs.size(), packed_blobs.data(), &g_blob) == FTQ_OK,
+                          "Metal MoE blob buf");
+                    ftq_moe_part_desc mpd{}; ftq_moe_part_desc_init(&mpd);
+                    mpd.base = g_blob;
+                    ftq_moe_table_desc mtd{}; ftq_moe_table_desc_init(&mtd);
+                    mtd.mode = FTQ_MOE_TABLE_STATIC; mtd.n_slots = E; mtd.n_parts = 1u; mtd.parts = &mpd;
+                    mtd.host_headers64 = hdrs64.data();
+                    ftq_moe_table *mtbl = nullptr;
+                    CHECK(ftq_moe_table_create(mctx, &mtd, &mtbl) == FTQ_OK, "Metal MoE table E2M1");
+
+                    for (uint32_t nt : { 1u, 32u, 96u }) {
+                        const uint32_t tk = 4u;
+                        std::vector<int32_t> ids(size_t(nt) * tk);
+                        std::vector<float> probs(size_t(nt) * tk);
+                        std::vector<float> mx_in(size_t(nt) * mc);
+                        for (uint32_t t = 0; t < nt; ++t) {
+                            for (uint32_t k = 0; k < tk; ++k) {
+                                ids[size_t(t) * tk + k] = int32_t((t * 3u + k) % E);
+                                probs[size_t(t) * tk + k] = 0.25f;
+                            }
+                            for (uint32_t c = 0; c < mc; ++c) mx_in[size_t(t) * mc + c] = x[(t * 17u + c) % x.size()];
+                        }
+
+                        /* (1) SLOTS + Packed SwiGLU */
+                        for (int swiglu : { 0, 1 }) {
+                            const uint32_t out_r = swiglu ? (mr / 2u) : mr;
+                            std::vector<float> cy(size_t(nt) * tk * out_r, 0.0f), my(size_t(nt) * tk * out_r, 0.0f);
+                            ftq_epilogue epi{}; ftq_epilogue_init(&epi);
+                            if (swiglu) { epi.flags = FTQ_EPI_PACKED_GATE_UP; epi.glu_op = FTQ_GLU_SWIGLU; }
+                            ftq_moe_routed_op cop{}; ftq_moe_routed_op_init(&cop);
+                            cop.n_tokens = nt; cop.top_k = tk; cop.n_x_slots = 1u;
+                            cop.x_dtype = FTQ_DTYPE_F32; cop.y_dtype = FTQ_DTYPE_F32;
+                            cop.prec_flags = FTQ_PREC_ALLOW_FP16;
+                            cop.output_mode = FTQ_MOE_OUT_SLOTS;
+                            cop.ids = ftq_buf_ptr(ids.data(), ids.size() * sizeof(int32_t));
+                            cop.x = ftq_buf_ptr(mx_in.data(), mx_in.size() * sizeof(float));
+                            cop.y = ftq_buf_ptr(cy.data(), cy.size() * sizeof(float));
+                            cop.epilogue = swiglu ? &epi : nullptr;
+                            CHECK(ftq_moe_routed(cctx, nullptr, ftq_proj(ctbl, 0u), &cop) == FTQ_OK, "CPU MoE E2M1");
+                            CHECK(ftq_metal_test::sync_moe_routed_f32(
+                                      mctx, ftq_proj(mtbl, 0u), ftq_proj(nullptr, 0u), nt, tk, 1u,
+                                      ids.data(), mx_in.data(), nullptr, my.data(),
+                                      FTQ_MOE_OUT_SLOTS, FTQ_PREC_ALLOW_FP16, swiglu ? &epi : nullptr) == FTQ_OK,
+                                  "Metal MoE E2M1");
+                            double err2 = 0.0, nrm2 = 0.0;
+                            for (size_t i = 0; i < cy.size(); ++i) {
+                                double d = double(cy[i]) - double(my[i]);
+                                err2 += d * d; nrm2 += double(cy[i]) * double(cy[i]);
+                            }
+                            CHECK(std::sqrt(err2 / (nrm2 + 1e-30)) < 3e-3, "Metal MoE E2M1 matches CPU");
+                        }
+
+                        /* (2) WEIGHTED_REDUCE (verifies custom LUT deduplication on E=64 fb=2 AND distinct LUTs on E=8 fb=0!) */
+                        if (nt <= 8u) {
+                            std::vector<float> mx_tk(size_t(nt) * tk * mc);
+                            for (uint32_t t = 0; t < nt; ++t) {
+                                for (uint32_t k = 0; k < tk; ++k) {
+                                    std::memcpy(&mx_tk[(size_t(t) * tk + k) * mc], &mx_in[size_t(t) * mc], mc * sizeof(float));
+                                }
+                            }
+                            std::vector<float> cy_r(size_t(nt) * mr, 0.0f), my_r(size_t(nt) * mr, 0.0f);
+                            ftq_moe_routed_op cop{}; ftq_moe_routed_op_init(&cop);
+                            cop.n_tokens = nt; cop.top_k = tk; cop.n_x_slots = tk;
+                            cop.x_dtype = FTQ_DTYPE_F32; cop.y_dtype = FTQ_DTYPE_F32;
+                            cop.prec_flags = FTQ_PREC_ALLOW_FP16;
+                            cop.output_mode = FTQ_MOE_OUT_WEIGHTED_REDUCE;
+                            cop.ids = ftq_buf_ptr(ids.data(), ids.size() * sizeof(int32_t));
+                            cop.x = ftq_buf_ptr(mx_tk.data(), mx_tk.size() * sizeof(float));
+                            cop.probs = ftq_buf_ptr(probs.data(), probs.size() * sizeof(float));
+                            cop.y = ftq_buf_ptr(cy_r.data(), cy_r.size() * sizeof(float));
+                            CHECK(ftq_moe_routed(cctx, nullptr, ftq_proj(ctbl, 0u), &cop) == FTQ_OK, "CPU MoE E2M1 w_reduce");
+                            CHECK(ftq_metal_test::sync_moe_routed_f32(
+                                      mctx, ftq_proj(mtbl, 0u), ftq_proj(nullptr, 0u), nt, tk, tk,
+                                      ids.data(), mx_tk.data(), probs.data(), my_r.data(),
+                                      FTQ_MOE_OUT_WEIGHTED_REDUCE, FTQ_PREC_ALLOW_FP16, nullptr) == FTQ_OK,
+                                  "Metal MoE E2M1 w_reduce");
+                            double err2 = 0.0, nrm2 = 0.0;
+                            for (size_t i = 0; i < cy_r.size(); ++i) {
+                                double d = double(cy_r[i]) - double(my_r[i]);
+                                err2 += d * d; nrm2 += double(cy_r[i]) * double(cy_r[i]);
+                            }
+                            CHECK(std::sqrt(err2 / (nrm2 + 1e-30)) < 1e-3, "Metal MoE E2M1 weighted_reduce matches CPU");
+                        }
+                    }
+
+                    ftq_moe_table_destroy(mtbl);
+                    ftq_metal_test::free_shared_buf(g_blob);
+                    ftq_moe_table_destroy(ctbl);
+                }
+
+                ftq_ctx_destroy(cctx);
+                printf("[PASS] Native Packed E2M1 FP4 LUT (1024 B) Metal & CPU parity (FP4 NAX matmul2d, SWAR CLUT, MoE dedup & multi-LUT)\n");
+            }
             ftq_ctx_destroy(mctx);
             printf("[PASS] 6. Metal GPU bit-exact decode (incl. PADDED), dequant_i8 (4-LUT + 17x19 + off-grid + mixed var-rate), FP32 & overflow-safe FP16 GEMV verified\n");
+            if (const char *sec = std::getenv("FTQ_METAL_SECTION")) {
+                if (std::strcmp(sec, "6") == 0) return 0;
+            }
         }
         extern int ftq_test_metal_interop(void);
         CHECK(ftq_test_metal_interop() == 0, "Metal zero-copy & async MTLCommandBuffer interop");

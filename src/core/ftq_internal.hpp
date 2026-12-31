@@ -227,13 +227,13 @@ static inline ftq_status compute_section_sizes(const ftq_format &fmt, const uint
     return FTQ_OK;
 }
 
-/* Shared across CPU, CUDA, and Metal: true iff a tile-row using an INT8 LUT has
- * fine_bits == 0 or an effective fine_delta aligned to an even 2^-6 grid step
- * (bounds fine_delta <= 256.0f so integer products cannot overflow). An eligible
- * tile-row can still trigger per-row absmax requantization if any code exceeds [-127, 127]. */
+/* Shared across CPU, CUDA, and Metal: true iff a tile-row using a 1/64 dyadic-grid LUT
+ * (INT8 or Packed E2M1 at 0.25*E2M1 = [0..96]/64) has fine_bits == 0 or an effective fine_delta
+ * aligned to an even 2^-6 grid step (bounds fine_delta <= 256.0f so integer products cannot overflow). */
 static inline bool is_tile_row_i8_grid_eligible(uint8_t lut_kind, uint8_t fine_bits,
                                                 float fine_delta, int *out_half_step = nullptr) {
-    if (lut_kind != FTQ_LUT_INT8_1024 && lut_kind != FTQ_LUT_INT8_512) return false;
+    if (lut_kind != FTQ_LUT_INT8_1024 && lut_kind != FTQ_LUT_INT8_512 &&
+        lut_kind != FTQ_LUT_E2M1_1024) return false;
     if (fine_bits == 0u) {
         if (out_half_step) *out_half_step = 0;
         return true;
@@ -492,13 +492,42 @@ static inline void ftq_pack_fine_row16(const uint8_t in_u[16], uint32_t row, uin
 /* Exact dyadic scaling constant for INT8 LUT modes: q_i8 * (1/64) is 100% lossless in IEEE FP16. */
 static constexpr float FTQ_INT8_DYADIC_SCALE = 1.0f / 64.0f;
 
+static constexpr float    kE2M1DyadicLevelsF32[8] = {0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.75f, 1.0f, 1.5f};
+static constexpr uint16_t kE2M1DyadicLevelsF16[8] = {0x0000u, 0x3000u, 0x3400u, 0x3600u, 0x3800u, 0x3A00u, 0x3C00u, 0x3E00u};
+static constexpr int8_t   kE2M1DyadicLevelsI8[8]  = {0, 8, 16, 24, 32, 48, 64, 96};
+
+static inline uint8_t snap_to_e2m1_dyadic_code(float x) {
+    if (!(x > 0.0625f)) return 0u;
+    if (x < 0.1875f) return 1u;
+    if (x < 0.3125f) return 2u;
+    if (x < 0.4375f) return 3u;
+    if (x < 0.6250f) return 4u;
+    if (x < 0.8750f) return 5u;
+    if (x < 1.2500f) return 6u;
+    return 7u;
+}
+
 static inline bool is_lut_int8(uint8_t lut_kind) {
     return lut_kind == FTQ_LUT_INT8_1024 || lut_kind == FTQ_LUT_INT8_512;
 }
 
+static inline bool is_lut_e2m1(uint8_t lut_kind) {
+    return lut_kind == FTQ_LUT_E2M1_1024;
+}
+
+static inline bool is_lut_1byte_aligned(uint8_t lut_kind) {
+    return is_lut_int8(lut_kind) || is_lut_e2m1(lut_kind);
+}
+
+static inline bool is_lut_dyadic_i8_grid(uint8_t lut_kind) {
+    return is_lut_int8(lut_kind) || is_lut_e2m1(lut_kind);
+}
+
 static inline uint32_t lut_entry_count(uint8_t lut_kind) {
-    if (lut_kind == FTQ_LUT_INT8_1024 || lut_kind == FTQ_LUT_FP16_1024) return FTQ_LUT_FIB1024;
-    if (lut_kind == FTQ_LUT_INT8_512  || lut_kind == FTQ_LUT_FP16_512)  return FTQ_LUT_FIB512;
+    if (lut_kind == FTQ_LUT_INT8_1024 || lut_kind == FTQ_LUT_FP16_1024 || lut_kind == FTQ_LUT_E2M1_1024)
+        return FTQ_LUT_FIB1024;
+    if (lut_kind == FTQ_LUT_INT8_512  || lut_kind == FTQ_LUT_FP16_512)
+        return FTQ_LUT_FIB512;
     return 0u;
 }
 
@@ -508,13 +537,24 @@ enum class I8GridClass : uint8_t {
     grid_may_overflow = 2u,
 };
 
-/* Return max absolute magnitude in an INT8 LUT; conservatively returns 127 if non-INT8 or unresolvable. */
+/* Return max absolute magnitude on the 1/64 INT8 dyadic grid; conservatively returns 127 if off-grid or unresolvable. */
 static inline uint32_t max_lut_abs_i8_from_raw(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
                                                const void *custom_lut) {
-    if (!is_lut_int8(lut_kind)) return 127u;
+    if (!is_lut_dyadic_i8_grid(lut_kind)) return 127u;
     const uint32_t M = lut_entry_count(lut_kind);
-    const void *src = custom_lut ? custom_lut : ftq_builtin_lut_resolve(lut_kind, lut_id, lut_version);
+    const void *src = custom_lut ? custom_lut : ftq_builtin_lut_resolve(lut_kind, (uint16_t)lut_id, (uint16_t)lut_version);
     if (!src || M == 0u) return 127u;
+    if (is_lut_e2m1(lut_kind)) {
+        const uint8_t *p = static_cast<const uint8_t *>(src);
+        uint32_t mx = 0u;
+        for (uint32_t m = 0; m < M; m++) {
+            uint32_t v0 = (uint32_t)kE2M1DyadicLevelsI8[p[m] & 7u];
+            uint32_t v1 = (uint32_t)kE2M1DyadicLevelsI8[(p[m] >> 4u) & 7u];
+            if (v0 > mx) mx = v0;
+            if (v1 > mx) mx = v1;
+        }
+        return mx;
+    }
     const int8_t *p = static_cast<const int8_t *>(src);
     uint32_t mx = 0u;
     for (uint32_t i = 0; i < 2u * M; i++) {
@@ -556,7 +596,9 @@ static inline void populate_lut_ab(PairLutF32 &lut) {
 
 /* Resolve PairLutF32 (CPU/SIMD/GPU), exact INT8 LUT (single-pass dequant_i8), or packed half2 (Metal/CUDA).
  * Implemented inline using public ftq_builtin_lut_resolve() so GPU backends link cleanly against libftq shared. */
-static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_ptr, PairLutF32 &out) {
+static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_ptr, PairLutF32 &out,
+                                            uint16_t lut_id = FTQ_LUT_ID_GAUSS_FIB,
+                                            uint16_t lut_version = FTQ_LUT_VER_V1) {
 #ifdef FTQ_TEST_COUNTERS
     ftq_test_add(FTQ_TEST_LUT, 1);
 #endif
@@ -565,8 +607,17 @@ static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_pt
     out.entries = M;
     out.shift   = (M == FTQ_LUT_FIB1024) ? 21u : 22u;
     out.mask    = (M > 0u) ? (M - 1u) : 0u;
-    const void *src = lut_ptr ? lut_ptr : ftq_builtin_lut_resolve(lut_kind, FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1);
+    const void *src = lut_ptr ? lut_ptr : ftq_builtin_lut_resolve(lut_kind, lut_id, lut_version);
     if (!src || M == 0u) return;
+    if (is_lut_e2m1(lut_kind)) {
+        const uint8_t *p = static_cast<const uint8_t *>(src);
+        for (uint32_t m = 0; m < M; m++) {
+            out.a[m] = kE2M1DyadicLevelsF32[p[m] & 7u];
+            out.b[m] = kE2M1DyadicLevelsF32[(p[m] >> 4u) & 7u];
+        }
+        populate_lut_ab(out);
+        return;
+    }
     if (is_lut_int8(lut_kind)) {
         const int8_t *p = static_cast<const int8_t *>(src);
         for (uint32_t m = 0; m < M; m++) {
@@ -586,37 +637,58 @@ static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_pt
     populate_lut_ab(out);
 }
 
-// The four canonical v1 tables are immutable across contexts and experts.
-inline const PairLutF32 *builtin_pair_lut(uint8_t kind) {
+// Built-in v1 tables are immutable across contexts and experts.
+inline const PairLutF32 *builtin_pair_lut(uint8_t kind, uint16_t lut_id = FTQ_LUT_ID_GAUSS_FIB,
+                                          uint16_t lut_version = FTQ_LUT_VER_V1) {
     struct Tables {
-        PairLutF32 values[FTQ_LUT_FP16_512 + 1u];
+        PairLutF32 gauss[FTQ_LUT_E2M1_1024 + 1u];
+        PairLutF32 e2m1_s150;
+        PairLutF32 e2m1_r165;
+        PairLutF32 e2m1_p1_rot;
+        PairLutF32 e2m1_p1_unrot;
         Tables() {
-            for (uint8_t k = 0; k <= FTQ_LUT_FP16_512; ++k)
-                resolve_lut_f32_from_raw(k, nullptr, values[k]);
+            for (uint8_t k = 0; k <= FTQ_LUT_E2M1_1024; ++k)
+                resolve_lut_f32_from_raw(k, nullptr, gauss[k], FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1);
+            resolve_lut_f32_from_raw(FTQ_LUT_E2M1_1024, nullptr, e2m1_s150, FTQ_LUT_ID_E2M1_S150, FTQ_LUT_VER_V1);
+            resolve_lut_f32_from_raw(FTQ_LUT_E2M1_1024, nullptr, e2m1_r165, FTQ_LUT_ID_E2M1_R165, FTQ_LUT_VER_V1);
+            resolve_lut_f32_from_raw(FTQ_LUT_E2M1_1024, nullptr, e2m1_p1_rot, FTQ_LUT_ID_E2M1_P1_ROT, FTQ_LUT_VER_V1);
+            resolve_lut_f32_from_raw(FTQ_LUT_E2M1_1024, nullptr, e2m1_p1_unrot, FTQ_LUT_ID_E2M1_P1_UNROT, FTQ_LUT_VER_V1);
         }
     };
     static const Tables tables;
-    return kind <= FTQ_LUT_FP16_512 ? &tables.values[kind] : nullptr;
+    if (lut_version != FTQ_LUT_VER_V1) return nullptr;
+    if (lut_id == FTQ_LUT_ID_GAUSS_FIB) {
+        return kind <= FTQ_LUT_E2M1_1024 ? &tables.gauss[kind] : nullptr;
+    }
+    if (kind == FTQ_LUT_E2M1_1024) {
+        if (lut_id == FTQ_LUT_ID_E2M1_S150) return &tables.e2m1_s150;
+        if (lut_id == FTQ_LUT_ID_E2M1_R165) return &tables.e2m1_r165;
+        if (lut_id == FTQ_LUT_ID_E2M1_P1_ROT) return &tables.e2m1_p1_rot;
+        if (lut_id == FTQ_LUT_ID_E2M1_P1_UNROT) return &tables.e2m1_p1_unrot;
+    }
+    return nullptr;
 }
 
 static inline void resolve_lut_f32(const ftq_tensor *t, PairLutF32 &out_lut) {
     // Validation checks byte equality even for bindings with a private LUT copy.
     if (!(t->fmt.flags & FTQ_FLAG_CUSTOM_LUT)) {
-        if (const auto *lut = builtin_pair_lut(t->fmt.lut_kind)) {
+        if (const auto *lut = builtin_pair_lut(t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version)) {
             out_lut = *lut;
             return;
         }
     }
-    resolve_lut_f32_from_raw(t->fmt.lut_kind, t->lut, out_lut);
+    resolve_lut_f32_from_raw(t->fmt.lut_kind, t->lut, out_lut, t->fmt.lut_id, t->fmt.lut_version);
 }
 
 void resolve_lut_i8(const ftq_tensor *t, int8_t out_a[FTQ_LUT_MAX_ENTRIES],
                     int8_t out_b[FTQ_LUT_MAX_ENTRIES], uint32_t *out_shift, uint32_t *out_mask);
 
 static inline void resolve_lut_half2_u32(uint8_t lut_kind, const void *lut_ptr,
-                                         uint32_t out_h2[FTQ_LUT_MAX_ENTRIES], uint32_t *out_entries) {
+                                         uint32_t out_h2[FTQ_LUT_MAX_ENTRIES], uint32_t *out_entries,
+                                         uint16_t lut_id = FTQ_LUT_ID_GAUSS_FIB,
+                                         uint16_t lut_version = FTQ_LUT_VER_V1) {
     const uint32_t M = lut_entry_count(lut_kind);
-    const void *src = lut_ptr ? lut_ptr : ftq_builtin_lut_resolve(lut_kind, FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1);
+    const void *src = lut_ptr ? lut_ptr : ftq_builtin_lut_resolve(lut_kind, lut_id, lut_version);
     if (!src || M == 0u) {
         if (out_entries) *out_entries = 0u;
         return;
@@ -624,6 +696,16 @@ static inline void resolve_lut_half2_u32(uint8_t lut_kind, const void *lut_ptr,
 #ifdef FTQ_TEST_COUNTERS
     ftq_test_add(FTQ_TEST_LUT, 1);
 #endif
+    if (is_lut_e2m1(lut_kind)) {
+        const uint8_t *p = static_cast<const uint8_t *>(src);
+        for (uint32_t m = 0; m < M; m++) {
+            uint16_t ha = kE2M1DyadicLevelsF16[p[m] & 7u];
+            uint16_t hb = kE2M1DyadicLevelsF16[(p[m] >> 4u) & 7u];
+            out_h2[m] = (uint32_t)ha | ((uint32_t)hb << 16);
+        }
+        if (out_entries) *out_entries = M;
+        return;
+    }
     if (is_lut_int8(lut_kind)) {
         const int8_t *p = static_cast<const int8_t *>(src);
         for (uint32_t m = 0; m < M; m++) {

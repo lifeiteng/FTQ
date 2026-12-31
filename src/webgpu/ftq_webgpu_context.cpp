@@ -652,7 +652,10 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
     }
 
     const ftq_tensor *host_tensor = desc->host_tensor;
-    if ((host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
+        ftq_internal::is_lut_e2m1(host_tensor->fmt.lut_kind)) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
     ftq_status st = ftq_tensor_validate(host_tensor);
     if (st != FTQ_OK) return st;
 

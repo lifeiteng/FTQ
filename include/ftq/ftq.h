@@ -918,6 +918,7 @@ FTQ_API const int8_t   *ftq_builtin_lut_int8_1024(void);
 FTQ_API const int8_t   *ftq_builtin_lut_int8_512(void);
 FTQ_API const uint16_t *ftq_builtin_lut_fp16_1024(void);
 FTQ_API const uint16_t *ftq_builtin_lut_fp16_512(void);
+FTQ_API const uint8_t  *ftq_builtin_lut_e2m1_1024(void);
 FTQ_API const void     *ftq_builtin_lut_resolve(uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version);
 FTQ_API float           ftq_builtin_lut_int8_scale(void);
 FTQ_API size_t          ftq_lut_byte_size(uint8_t lut_kind);
