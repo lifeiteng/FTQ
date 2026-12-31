@@ -19,6 +19,7 @@ jobs:
           python-version: '3.11'
       - run: python tests/check_hot_paths.py
       - run: python tests/check_llama_parity.py
+      - run: python tests/check_llama_parity.py --self-test
       - run: |
           cmake -S . -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_STATIC=OFF \
             -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_TESTS=ON

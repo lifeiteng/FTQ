@@ -3,6 +3,7 @@
 
 Standalone mode (inside FTQ):
     python3 tests/check_llama_parity.py
+    python3 tests/check_llama_parity.py --self-test
 
 Cross-repo mode (checks header classification + llama.cpp backend wiring + tests):
     python3 tests/check_llama_parity.py ../llama.cpp
@@ -14,16 +15,17 @@ import argparse
 from pathlib import Path
 import re
 import sys
+import tempfile
 
 ALL_BACKENDS = ("cpu", "metal", "cuda", "vulkan")
 GPU_BACKENDS = ("metal", "cuda", "vulkan")
 
-# Every public symbol matched by HEADER_SPECS must appear in exactly one of
+# Every public symbol matched by HEADER_FILES must appear in exactly one of
 # REQUIRED_IN_BACKENDS or EXEMPT_SYMBOLS. Adding a new public FTQ API/flag/op
 # fails this check until it is either wired into llama.cpp or explicitly
 # exempted with a rationale.
 REQUIRED_IN_BACKENDS: dict[str, set[str]] = {
-    # Core precision, flags, weight lifecycle, and dense/row ops (all 4 backends)
+    # Core precision, flags, weight lifecycle, diagnostics, and dense/row ops (all 4 backends)
     "FTQ_PREC_F32": set(ALL_BACKENDS),
     "FTQ_FLAG_ROT_OUT_128": set(ALL_BACKENDS),
     "FTQ_FLAG_ROW_TILE": set(ALL_BACKENDS),
@@ -33,6 +35,8 @@ REQUIRED_IN_BACKENDS: dict[str, set[str]] = {
     "ftq_linear": set(ALL_BACKENDS),
     "ftq_get_rows": set(ALL_BACKENDS),
     "ftq_decode": set(ALL_BACKENDS),
+    "ftq_strerror": set(ALL_BACKENDS),
+    "ftq_blob_parse_header_bounded": set(ALL_BACKENDS),
     # GPU epilogue / precision / MoE APIs (Metal, CUDA, Vulkan)
     "FTQ_GLU_NONE": set(GPU_BACKENDS),
     "FTQ_GLU_SWIGLU": set(GPU_BACKENDS),
@@ -49,7 +53,8 @@ REQUIRED_IN_BACKENDS: dict[str, set[str]] = {
     "ftq_moe_table_get_info": set(GPU_BACKENDS),
     "ftq_moe_table_destroy": set(GPU_BACKENDS),
     "ftq_moe_routed": set(GPU_BACKENDS),
-    # Backend-specific interop APIs
+    # Backend-specific context & scratch interop APIs
+    "ftq_ctx_create_cpu": {"cpu", "vulkan"},
     "ftq_ctx_create_cuda": {"cuda"},
     "ftq_ctx_create_metal": {"metal"},
     "ftq_ctx_create_vulkan_with_device": {"vulkan"},
@@ -59,15 +64,15 @@ REQUIRED_IN_BACKENDS: dict[str, set[str]] = {
     "ftq_vk_encoder_set_scratch": {"vulkan"},
     "ftq_vk_encoder_end": {"vulkan"},
     "ftq_vk_encoder_retire": {"vulkan"},
+    "FTQ_OP_LINEAR": {"vulkan"},
+    "FTQ_OP_MOE_ROUTED": {"vulkan"},
+    "FTQ_OP_DECODE": {"vulkan"},
+    "ftq_op_check": {"vulkan"},
 }
 
 EXEMPT_SYMBOLS: dict[str, str] = {
-    # Scratch-query op codes (used by Vulkan dynamic scratch sizing; CPU/Metal/CUDA manage scratch directly)
-    "FTQ_OP_LINEAR": "scratch-query op code; only Vulkan calls ftq_op_check",
-    "FTQ_OP_MOE_ROUTED": "scratch-query op code; only Vulkan calls ftq_op_check",
-    "FTQ_OP_GET_ROWS": "scratch-query op code; only Vulkan calls ftq_op_check",
-    "FTQ_OP_DECODE": "scratch-query op code; only Vulkan calls ftq_op_check",
-    "ftq_op_check": "dynamic scratch-size query; only Vulkan uses it directly",
+    # Scratch-query op code not queried by llama.cpp
+    "FTQ_OP_GET_ROWS": "scratch-query op code not queried by llama.cpp backends",
     # Unmapped / internal / offline ops
     "FTQ_OP_MOE_GROUPED": "grouped MoE batch API not mapped to a ggml op",
     "ftq_moe_grouped": "grouped MoE batch API not mapped to a ggml op",
@@ -87,19 +92,23 @@ EXEMPT_SYMBOLS: dict[str, str] = {
     "FTQ_FLAG_CUSTOM_LUT": "handled transparently inside FTQ bind/kernels",
     "FTQ_FLAG_PASSTHROUGH": "handled transparently inside FTQ bind/kernels",
     # Backend-specific context lifecycle / optional warmup
-    "ftq_ctx_create_cpu": "backend-specific context creation (used by CPU and Vulkan host fallback)",
     "ftq_ctx_destroy": "backend-specific context teardown",
     "ftq_ctx_get_info": "backend-specific capability query",
     "ftq_ctx_warmup": "optional warmup helper",
     # Dynamic MoE eviction APIs (llama.cpp uses static MoE tables)
     "ftq_moe_table_update_slot": "dynamic MoE eviction API; llama.cpp uses static MoE tables",
     "ftq_moe_table_evict_slot": "dynamic MoE eviction API; llama.cpp uses static MoE tables",
-    # Offline blob/format/FFI view/thread-pool helpers
+    # Offline blob/format/FFI view/builtin-LUT/thread-pool helpers
     "ftq_cpu_get_rows_view": "host FFI view helper",
     "ftq_cpu_decode_view": "host FFI view helper",
     "ftq_cpu_linear_view": "host FFI view helper",
     "ftq_workspace_size": "offline workspace sizing helper",
     "ftq_builtin_lut_int8_scale": "offline/FFI LUT helper",
+    "ftq_builtin_lut_int8_1024": "offline/FFI builtin LUT helper",
+    "ftq_builtin_lut_int8_512": "offline/FFI builtin LUT helper",
+    "ftq_builtin_lut_fp16_1024": "offline/FFI builtin LUT helper",
+    "ftq_builtin_lut_fp16_512": "offline/FFI builtin LUT helper",
+    "ftq_builtin_lut_resolve": "offline/FFI builtin LUT resolver",
     "ftq_lut_byte_size": "offline/FFI LUT helper",
     "ftq_tensor_validate": "offline validation helper (FTQ validates on bind)",
     "ftq_tensor_from_sections": "offline tensor constructor",
@@ -110,6 +119,20 @@ EXEMPT_SYMBOLS: dict[str, str] = {
     "ftq_pool_create": "CPU thread-pool lifecycle helper",
     "ftq_pool_destroy": "CPU thread-pool lifecycle helper",
     "ftq_pool_parallel_for": "CPU thread-pool dispatch helper",
+    # ftq_format.h metadata/inspection/encoding helpers
+    "ftq_abi_version": "library version query (header macro FTQ_ABI_VERSION is checked)",
+    "ftq_version_string": "library version query helper",
+    "ftq_cpu_features": "standalone CPU feature query helper",
+    "ftq_format_init": "offline format descriptor initializer",
+    "ftq_rate_info": "offline rate-table inspection helper",
+    "ftq_pt_class_validate": "offline PT class validation helper",
+    "ftq_format_validate": "offline format validation helper",
+    "ftq_encode_sizes": "offline encoding size helper",
+    "ftq_blob_parse_header": "unbounded header parser (backends use ftq_blob_parse_header_bounded)",
+    "ftq_moe_class_desc_from_header": "offline MoE class descriptor helper",
+    "ftq_inspect_blob": "offline blob inspection helper",
+    "ftq_inspect_span": "offline span inspection helper",
+    "ftq_inspect_bundle": "offline bundle inspection helper",
     # Standalone host/mmap interop helpers (llama.cpp owns backend device and buffer handles)
     "ftq_metal_device": "standalone Metal helper; llama.cpp owns MTLDevice",
     "ftq_metal_buffer_from_mmap_file": "standalone Metal mmap helper; llama.cpp owns MTLBuffer",
@@ -118,33 +141,27 @@ EXEMPT_SYMBOLS: dict[str, str] = {
     "ftq_ctx_create_vulkan": "standalone Vulkan context creator; llama.cpp passes external device",
     "ftq_ctx_create_vulkan_by_uuid": "standalone Vulkan context creator; llama.cpp passes external device",
     "ftq_vulkan_get_device_info": "standalone Vulkan device info query",
+    # WebGPU backend is outside llama.cpp's 4-backend scope (CPU/Metal/CUDA/Vulkan)
+    "ftq_ctx_create_webgpu": "WebGPU backend outside llama.cpp 4-backend scope",
+    "ftq_ctx_create_webgpu_selected": "WebGPU backend outside llama.cpp 4-backend scope",
+    "ftq_ctx_create_webgpu_with_device": "WebGPU backend outside llama.cpp 4-backend scope",
+    "ftq_webgpu_device": "WebGPU backend outside llama.cpp 4-backend scope",
+    "ftq_webgpu_queue": "WebGPU backend outside llama.cpp 4-backend scope",
+    "ftq_webgpu_features": "WebGPU backend outside llama.cpp 4-backend scope",
 }
 
-HEADER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "include/ftq/ftq.h",
-        (
-            r"^#define\s+(FTQ_(?:OP|GLU|PREC|MOE_OUT)_\w+)\b",
-            r"^FTQ_API\s+\w+\s*\*?\s*(ftq_\w+)\s*\(",
-        ),
-    ),
-    (
-        "include/ftq/ftq_format.h",
-        (r"^#define\s+(FTQ_FLAG_\w+)\b",),
-    ),
-    (
-        "include/ftq/ftq_cuda.h",
-        (r"^FTQ_CUDA_API\s+\w+\s*\*?\s*(ftq_\w+)\s*\(",),
-    ),
-    (
-        "include/ftq/ftq_metal.h",
-        (r"^FTQ_METAL_API\s+\w+\s*\*?\s*(ftq_\w+)\s*\(",),
-    ),
-    (
-        "include/ftq/ftq_vulkan.h",
-        (r"^FTQ_VULKAN_API\s+\w+\s*\*?\s*(ftq_\w+)\s*\(",),
-    ),
+HEADER_FILES: tuple[str, ...] = (
+    "include/ftq/ftq.h",
+    "include/ftq/ftq_format.h",
+    "include/ftq/ftq_cuda.h",
+    "include/ftq/ftq_metal.h",
+    "include/ftq/ftq_vulkan.h",
+    "include/ftq/ftq_webgpu.h",
 )
+
+MACRO_RE = re.compile(r"^\s*#\s*define\s+(FTQ_(?:OP|GLU|PREC|MOE_OUT|FLAG)_\w+)\b", re.M)
+API_DECL_RE = re.compile(r"^\s*FTQ(?:_(?:CUDA|METAL|VULKAN|WEBGPU))?_API\b([^;]+);", re.M)
+FN_NAME_RE = re.compile(r"\b(ftq_\w+)\s*\(")
 
 LLAMA_BACKEND_FILES: dict[str, tuple[str, ...]] = {
     "cpu": ("ggml/src/ggml-cpu/ftq.cpp",),
@@ -173,70 +190,109 @@ GGML_REQUIRED_IN_BACKENDS: dict[str, set[str]] = {
     "GGML_PREC_F32": set(GPU_BACKENDS),
 }
 
-REQUIRED_TEST_MARKERS: tuple[str, ...] = (
+REQUIRED_TEST_CALLS: tuple[str, ...] = (
     "test_get_rows",
     "test_gpu_f32_prec_contract",
-    "VIEW+SITU",
-    "VIEW+SWIGLU_SPLIT",
     "test_vk_ftq_fusion_contracts",
 )
+
+REQUIRED_TEST_LABELS: tuple[str, ...] = (
+    "VIEW+SITU",
+    "VIEW+SWIGLU_SPLIT",
+)
+
+_LINE_SPLICE_RE = re.compile(r"\\\r?\n")
+_KEEP_STR_COMMENT_RE = re.compile(
+    r'("(?:\\.|[^"\\])*")|(\'(?:\\.|[^\'\\])*\')|(//[^\n]*|/\*[\s\S]*?\*/)'
+)
+_CODE_ONLY_RE = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+)
+
+
+def strip_cpp_comments(text: str) -> str:
+    folded = _LINE_SPLICE_RE.sub("", text)
+    return _KEEP_STR_COMMENT_RE.sub(lambda m: m.group(1) or m.group(2) or " ", folded)
+
+
+def strip_cpp_code_only(text: str) -> str:
+    folded = _LINE_SPLICE_RE.sub("", text)
+    return _CODE_ONLY_RE.sub(" ", folded)
 
 
 def extract_public_symbols(ftq_root: Path) -> tuple[set[str], list[str]]:
     symbols: set[str] = set()
     errors: list[str] = []
-    for rel_path, patterns in HEADER_SPECS:
+    for rel_path in HEADER_FILES:
         header = ftq_root / rel_path
         if not header.is_file():
             errors.append(f"Missing FTQ header: {header}")
             continue
-        text = header.read_text(encoding="utf-8")
-        for pat in patterns:
-            for match in re.finditer(pat, text, re.M):
-                symbols.add(match.group(1))
+        clean = strip_cpp_comments(header.read_text(encoding="utf-8"))
+        for match in MACRO_RE.finditer(clean):
+            symbols.add(match.group(1))
+        for match in API_DECL_RE.finditer(clean):
+            decl = match.group(1)
+            fn_match = FN_NAME_RE.search(decl)
+            if not fn_match:
+                errors.append(f"Unparseable FTQ API declaration in {rel_path}: {match.group(0).strip()}")
+                continue
+            symbols.add(fn_match.group(1))
     return symbols, errors
 
 
-def check_classification(symbols: set[str]) -> list[str]:
+def check_classification(
+    symbols: set[str],
+    required_map: dict[str, set[str]] = REQUIRED_IN_BACKENDS,
+    exempt_map: dict[str, str] = EXEMPT_SYMBOLS,
+) -> list[str]:
     errors: list[str] = []
-    overlap = sorted(REQUIRED_IN_BACKENDS.keys() & EXEMPT_SYMBOLS.keys())
+    overlap = sorted(required_map.keys() & exempt_map.keys())
     if overlap:
         errors.append(f"Symbols in both REQUIRED_IN_BACKENDS and EXEMPT_SYMBOLS: {', '.join(overlap)}")
 
-    for sym, reason in sorted(EXEMPT_SYMBOLS.items()):
+    for sym, backends in sorted(required_map.items()):
+        if not backends:
+            errors.append(f"Empty backend set in REQUIRED_IN_BACKENDS for {sym}")
+        invalid = sorted(backends - set(ALL_BACKENDS))
+        if invalid:
+            errors.append(f"Unknown backends for {sym}: {', '.join(invalid)}")
+
+    for sym, reason in sorted(exempt_map.items()):
         if not reason.strip():
             errors.append(f"Empty exemption rationale for {sym}")
 
-    classified = REQUIRED_IN_BACKENDS.keys() | EXEMPT_SYMBOLS.keys()
+    classified = required_map.keys() | exempt_map.keys()
     unclassified = sorted(symbols - classified)
     stale = sorted(classified - symbols)
 
-    if unclassified:
-        for sym in unclassified:
-            errors.append(
-                f"Unclassified public FTQ symbol: {sym} "
-                f"(add to REQUIRED_IN_BACKENDS or EXEMPT_SYMBOLS in tests/check_llama_parity.py)"
-            )
-    if stale:
-        for sym in stale:
-            errors.append(
-                f"Stale symbol in tests/check_llama_parity.py not found in headers: {sym}"
-            )
+    for sym in unclassified:
+        errors.append(
+            f"Unclassified public FTQ symbol: {sym} "
+            f"(add to REQUIRED_IN_BACKENDS or EXEMPT_SYMBOLS in tests/check_llama_parity.py)"
+        )
+    for sym in stale:
+        errors.append(
+            f"Stale symbol in tests/check_llama_parity.py not found in headers: {sym}"
+        )
     return errors
 
 
-_COMMENT_RE = re.compile(
-    r'("(?:\\.|[^"\\])*")|(\'(?:\\.|[^\'\\])*\')|(//[^\n]*|/\*[\s\S]*?\*/)'
-)
+_DELETER_APIS = frozenset({"ftq_weight_destroy", "ftq_moe_table_destroy"})
+_STR_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
 
-def strip_cpp_comments(text: str) -> str:
-    return _COMMENT_RE.sub(lambda m: m.group(1) or m.group(2) or " ", text)
+def _symbol_present(sym: str, code: str) -> bool:
+    if sym in _DELETER_APIS:
+        return re.search(rf"\b{re.escape(sym)}\b", code) is not None
+    if sym.startswith("ftq_"):
+        return re.search(rf"\b{re.escape(sym)}\s*\(", code) is not None
+    return re.search(rf"\b{re.escape(sym)}\b", code) is not None
 
 
 def check_llama_repo(llama_root: Path) -> list[str]:
     errors: list[str] = []
-    backend_text: dict[str, str] = {}
+    backend_code: dict[str, str] = {}
     for backend, rel_paths in LLAMA_BACKEND_FILES.items():
         chunks: list[str] = []
         for rel_path in rel_paths:
@@ -244,31 +300,91 @@ def check_llama_repo(llama_root: Path) -> list[str]:
             if not path.is_file():
                 errors.append(f"Missing llama.cpp backend file: {path}")
                 continue
-            chunks.append(strip_cpp_comments(path.read_text(encoding="utf-8", errors="replace")))
-        backend_text[backend] = "\n".join(chunks)
+            chunks.append(strip_cpp_code_only(path.read_text(encoding="utf-8", errors="replace")))
+        backend_code[backend] = "\n".join(chunks)
 
     for sym, backends in sorted(REQUIRED_IN_BACKENDS.items()):
-        pat = re.compile(rf"\b{re.escape(sym)}\b")
         for backend in sorted(backends):
-            if not pat.search(backend_text.get(backend, "")):
+            if not _symbol_present(sym, backend_code.get(backend, "")):
                 errors.append(f"Missing FTQ symbol {sym} in llama.cpp backend '{backend}'")
 
     for sym, backends in sorted(GGML_REQUIRED_IN_BACKENDS.items()):
-        pat = re.compile(rf"\b{re.escape(sym)}\b")
         for backend in sorted(backends):
-            if not pat.search(backend_text.get(backend, "")):
+            if not _symbol_present(sym, backend_code.get(backend, "")):
                 errors.append(f"Missing ggml invariant {sym} in llama.cpp backend '{backend}'")
 
     test_file = llama_root / "tests/test-ftq.cpp"
     if not test_file.is_file():
         errors.append(f"Missing llama.cpp FTQ test file: {test_file}")
     else:
-        test_text = test_file.read_text(encoding="utf-8", errors="replace")
-        for marker in REQUIRED_TEST_MARKERS:
-            if marker not in test_text:
-                errors.append(f"Missing parity test marker '{marker}' in tests/test-ftq.cpp")
+        raw_test = test_file.read_text(encoding="utf-8", errors="replace")
+        test_code = strip_cpp_code_only(raw_test)
+        test_no_comments = strip_cpp_comments(raw_test)
+        test_strings = [m.group(0) for m in _STR_LITERAL_RE.finditer(test_no_comments)]
+        for fn in REQUIRED_TEST_CALLS:
+            if re.search(rf"\b{re.escape(fn)}\s*\(", test_code) is None:
+                errors.append(f"Missing parity test call '{fn}(' in tests/test-ftq.cpp")
+        for label in REQUIRED_TEST_LABELS:
+            if not any(label in lit for lit in test_strings):
+                errors.append(f"Missing parity test label '\"{label}\"' in tests/test-ftq.cpp")
 
     return errors
+
+
+def _run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="ftq_parity_selftest_") as td:
+        tmp = Path(td)
+        hdr_dir = tmp / "ftq" / "include" / "ftq"
+        hdr_dir.mkdir(parents=True)
+        for rel_path in HEADER_FILES:
+            (tmp / "ftq" / rel_path).write_text("", encoding="utf-8")
+
+        # 1. Unclassified const-qualified API in ftq.h must fail
+        (hdr_dir / "ftq.h").write_text("  FTQ_API const char *ftq_fake_const_api(void);\n", encoding="utf-8")
+        syms, errs = extract_public_symbols(tmp / "ftq")
+        assert not errs, f"unexpected parse errors: {errs}"
+        assert "ftq_fake_const_api" in syms, f"const API missed: {syms}"
+        cls_errs = check_classification(syms)
+        assert any("ftq_fake_const_api" in e for e in cls_errs), f"unclassified const API passed: {cls_errs}"
+
+        # 2. Unclassified API in ftq_format.h must fail
+        (hdr_dir / "ftq.h").write_text("", encoding="utf-8")
+        (hdr_dir / "ftq_format.h").write_text("FTQ_API void ftq_fake_fmt_api(void);\n", encoding="utf-8")
+        syms, errs = extract_public_symbols(tmp / "ftq")
+        assert not errs and "ftq_fake_fmt_api" in syms, f"ftq_format API missed: {syms} {errs}"
+        cls_errs = check_classification(syms)
+        assert any("ftq_fake_fmt_api" in e for e in cls_errs), f"unclassified fmt API passed: {cls_errs}"
+
+        # 3. String literal and line-spliced comment must NOT satisfy backend checks
+        llama_dir = tmp / "llama"
+        for rel_paths in LLAMA_BACKEND_FILES.values():
+            for rel_path in rel_paths:
+                p = llama_dir / rel_path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+        (llama_dir / "ggml/src/ggml-metal/ggml-metal-ftq.mm").write_text(
+            'const char *s = "ftq_get_rows failed";\n// removed \\\nftq_get_rows();\n',
+            encoding="utf-8",
+        )
+        # 4. Commented-out test calls & labels must NOT satisfy test checks
+        test_path = llama_dir / "tests/test-ftq.cpp"
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        test_path.write_text(
+            '// test_get_rows();\n// "VIEW+SITU"\n// test_gpu_f32_prec_contract();\n'
+            '// "VIEW+SWIGLU_SPLIT"\n// test_vk_ftq_fusion_contracts();\n',
+            encoding="utf-8",
+        )
+        l_errs = check_llama_repo(llama_dir)
+        assert any("ftq_get_rows" in e and "'metal'" in e for e in l_errs), f"string/splice bypass: {l_errs}"
+        assert any("test_get_rows(" in e for e in l_errs), f"commented test call passed: {l_errs}"
+        assert any('"VIEW+SITU"' in e for e in l_errs), f"commented test label passed: {l_errs}"
+
+        # 5. Empty backend set must fail
+        e_errs = check_classification({"ftq_x"}, required_map={"ftq_x": set()}, exempt_map={})
+        assert any("Empty backend set" in e for e in e_errs), f"empty backend set passed: {e_errs}"
+
+    print("check_llama_parity.py --self-test OK (5/5 negative invariants enforced)")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -285,7 +401,15 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parents[1],
         help="Path to FTQ checkout (defaults to parent of tests/).",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in negative invariant checks and exit.",
+    )
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        return _run_self_test()
 
     ftq_root = args.ftq_root.resolve()
     symbols, errors = extract_public_symbols(ftq_root)
