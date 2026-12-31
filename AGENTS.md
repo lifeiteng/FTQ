@@ -1,14 +1,14 @@
 # AGENTS.md — FTQ
 
 FTQ is a trellis-coded weight quantization library (1.000–8.000 bpw in 0.125 steps) with a C11 core,
-CPU SIMD (NEON / AVX2 / AVX-512), Apple Metal, and NVIDIA CUDA backends. This file lists invariants
+CPU SIMD (NEON / AVX2 / AVX-512), Apple Metal, NVIDIA CUDA, and Vulkan backends. This file lists invariants
 and footguns that are not obvious from the code. Format and API details live in `docs/`.
 
 ## Repo map
-- `include/ftq/` — public C11 ABI: `ftq.h` (core), `ftq_cuda.h`, `ftq_metal.h`.
+- `include/ftq/` — public C11 ABI: `ftq.h` (core), `ftq_format.h`, `ftq_cuda.h`, `ftq_metal.h`, `ftq_vulkan.h`, `ftq_webgpu.h`.
 - `src/core/` — encoder/decoder, rate tables, FWHT, thread pool. `src/simd/{neon,avx2,avx512}/` — per-ISA TUs.
-- `src/metal/` — Objective-C++ host code with embedded MSL. `src/cuda/` — CUDA C++17 kernels (`ftq_cuda_internal.cuh` holds shared device helpers).
-- `tests/{cpu,cuda,metal,common}/`, `tests/test_metal_interop.mm`, `tests/test_ftq.cpp` — CTest suites.
+- `src/metal/` — Objective-C++ host code with embedded MSL. `src/cuda/` — CUDA C++17 kernels (`ftq_cuda_internal.cuh` holds shared device helpers). `src/vulkan/` — Vulkan compute backend.
+- `tests/{cpu,cuda,metal,vulkan,common}/`, `tests/test_metal_interop.mm`, `tests/test_ftq.cpp`, `tests/check_llama_parity.py` — CTest suites and downstream parity gate.
 - `bindings/python/`, `bindings/rust/` — FFI consumers of the public ABI.
 - `benchmarks/` — GGUF comparison harness, blob prep, chart generation. `tools/ftq_cli.cpp` — CLI.
 - `docs/ARCHITECTURE.md`, `docs/API.md`, `docs/FORMAT.md` — design, API, and on-disk format references.
@@ -37,6 +37,8 @@ ctest --preset linux-x64-cuda-full
 - Never renumber or repurpose a constant, reorder or resize a struct (`ftq_*_desc` layouts are size-checked via `struct_size`), or rename or remove an exported function such as `ftq_cuda_gemm_i8_device`. Renames break binary compatibility even when layouts are unchanged. After any header change, check `bindings/python`, `bindings/rust`, and downstream link targets.
 - Unknown or inapplicable flag bits must return `FTQ_ERROR_UNSUPPORTED`. Non-zero descriptor tail bytes are rejected.
 - Symbols are hidden by default (`*_VISIBILITY_PRESET hidden`). Keep internal ObjC classes (e.g. `FTQEpilogueState`) and C++ helpers hidden, so `libftq_metal` / `libftq_cuda` never re-export core `ftq_*` symbols.
+- Every public `FTQ_OP_*`, `FTQ_GLU_*`, `FTQ_PREC_*`, `FTQ_MOE_OUT_*`, `FTQ_FLAG_*`, and `FTQ_API` / `FTQ_{CUDA,METAL,VULKAN}_API` symbol must be classified in `tests/check_llama_parity.py` (`REQUIRED_IN_BACKENDS` or `EXEMPT_SYMBOLS` with a concise rationale).
+- When adding or changing an inference op, GLU activation, precision contract, layout flag, or MoE/epilogue feature, wire all applicable `../llama.cpp` backends (**CPU, Metal, CUDA, Vulkan**) and enforce parity in `llama.cpp/tests/test-ftq.cpp` (no silent GPU `[SKIP]` or `fused=0`). Run `python3 tests/check_llama_parity.py` and `python3 tests/check_llama_parity.py ../llama.cpp` before committing.
 
 ## Rate ladder & test-matrix coverage
 - Valid rates are `rate_q3 = 8..64`, decomposed by `ftq_rate_info()`. `nc` is even, from 16 to 46:
@@ -83,5 +85,6 @@ ctest --preset linux-x64-cuda-full
 - Validate untrusted blobs, layout, scales and LUTs at load or bind. Reuse an immutable bound weight for its owner’s lifetime. Borrowed mutable views must still check the accessed data on every call. Never cache by address alone or skip validation to reduce counters.
 - Keep context creation, full scans, LUT expansion, binds, MoE table construction and weight transfers out of resident execution. Count work at the primitive that actually performs it, including fallback paths. Exclude changing inputs and output transfers from weight counters.
 - For new operators, backends or bindings, add a cold positive control, numeric checks and 100 warm repetitions. Vary row IDs and table size at fixed request size, and expert count at fixed top-k. Test writes, destruction, address reuse and bounded eviction where applicable. Keep malformed-input tests.
-- Reproduce regressions before changing code. Use an isolated test build with `-DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_TESTS=ON`. Run `python3 tests/check_hot_paths.py`, `test_ftq_work`, the affected backend suite and binding checks in `.github/workflows/ftq-work.yml`. The injected revalidation must fail for the expected reason. Keep counters off in release builds and out of the public ABI.
-- For shared changes also run the llama.cpp fork’s `test-ftq-work` and `test-ftq` against this checkout. Report hardware skips explicitly. Measure throughput separately on matching hardware, model and settings.
+- Reproduce regressions before changing code. Use an isolated test build with `-DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_TESTS=ON`. Run `python3 tests/check_hot_paths.py`, `python3 tests/check_llama_parity.py`, `test_ftq_work`, the affected backend suite and binding checks in `.github/workflows/ftq-work.yml`. The injected revalidation must fail for the expected reason. Keep counters off in release builds and out of the public ABI.
+- For shared changes also run `python3 tests/check_llama_parity.py ../llama.cpp` and the llama.cpp fork’s `test-ftq-work` and `test-ftq` against this checkout. Report hardware skips explicitly. Measure throughput separately on matching hardware, model and settings.
+- `CLAUDE.md` is a symlink to `AGENTS.md`; maintain instructions only in `AGENTS.md`.
