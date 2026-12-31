@@ -196,6 +196,8 @@ REQUIRED_TEST_CALLS: tuple[str, ...] = (
     "test_get_rows",
     "test_gpu_f32_prec_contract",
     "test_vk_ftq_fusion_contracts",
+    "test_ftq_fused_situ",
+    "test_ftq_fused_view_glu",
 )
 
 REQUIRED_TEST_LABELS: tuple[str, ...] = (
@@ -206,7 +208,11 @@ REQUIRED_TEST_LABELS: tuple[str, ...] = (
 _LINE_SPLICE_RE = re.compile(r"\\\r?\n")
 _DELETER_APIS = frozenset({"ftq_weight_destroy", "ftq_moe_table_destroy"})
 _STR_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
-_VK_DEVICE_GET_ROWS_RE = re.compile(r"\bftq_get_rows\s*\(\s*(?!cpu_ctx\b)\w+")
+_VK_DEVICE_API_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ftq_get_rows(fctx, ...)", re.compile(r"\bftq_get_rows\s*\(\s*fctx\s*,")),
+    ("ftq_decode(fctx, ...)", re.compile(r"\bftq_decode\s*\(\s*fctx\s*,")),
+    ("ftq_weight_bind(ds->ftq_ctx_handle, ...)", re.compile(r"\bftq_weight_bind\s*\(\s*ds->ftq_ctx_handle\s*,")),
+)
 
 
 def scan_cpp(text: str, strip_strings: bool) -> str:
@@ -374,7 +380,7 @@ def _symbol_present(sym: str, code: str) -> bool:
 
 
 def _has_test_call(fn: str, test_code: str) -> bool:
-    def_re = re.compile(rf"\b(?:static\s+)?(?:bool|void|int)\s+{re.escape(fn)}\s*\(")
+    def_re = re.compile(rf"\b(?:static\s+)?(?:bool|void|int|auto)\s+{re.escape(fn)}\s*\(")
     stripped = def_re.sub(" ", test_code)
     return re.search(rf"\b{re.escape(fn)}\s*\(", stripped) is not None
 
@@ -400,10 +406,12 @@ def check_llama_repo(llama_root: Path) -> list[str]:
             if not _symbol_present(sym, backend_code.get(backend, "")):
                 errors.append(f"Missing FTQ symbol {sym} in llama.cpp backend '{backend}'")
 
-    # Ensure Vulkan retains a device-side ftq_get_rows call (not only cpu_ctx fallback).
+    # Ensure Vulkan retains device-side calls (not only host/CPU fallback contexts).
     vk_ftq_code = file_code.get("ggml/src/ggml-vulkan/ggml-vulkan-ftq.cpp", "")
-    if vk_ftq_code and _VK_DEVICE_GET_ROWS_RE.search(vk_ftq_code) is None:
-        errors.append("Missing device-side ftq_get_rows(fctx, ...) call in ggml/src/ggml-vulkan/ggml-vulkan-ftq.cpp")
+    if vk_ftq_code:
+        for label, pat in _VK_DEVICE_API_PATTERNS:
+            if pat.search(vk_ftq_code) is None:
+                errors.append(f"Missing device-side {label} call in ggml/src/ggml-vulkan/ggml-vulkan-ftq.cpp")
 
     for sym, backends in sorted(GGML_REQUIRED_IN_BACKENDS.items()):
         for backend in sorted(backends):
@@ -483,26 +491,33 @@ def _run_self_test() -> int:
             '// removed \\\nftq_get_rows();\n',
             encoding="utf-8",
         )
-        # 5. Vulkan host fallback alone (cpu_ctx) must NOT satisfy device-side ftq_get_rows
+        # 5. Vulkan host fallback alone (get_host_cpu_ctx() / cpu_ctx / host_ctx) must NOT satisfy device-side calls
         (llama_dir / "ggml/src/ggml-vulkan/ggml-vulkan-ftq.cpp").write_text(
-            "ftq_get_rows(cpu_ctx, &cpu_cmd, host_w, &gop);\n",
+            "ftq_get_rows(get_host_cpu_ctx(), &cpu_cmd, host_w, &gop);\n"
+            "ftq_decode(cpu_ctx, &cpu_cmd, host_w, &dop);\n"
+            "ftq_weight_bind(host_ctx, &bd, &raw);\n",
             encoding="utf-8",
         )
-        # 6. Function definitions alone (and commented labels) must NOT satisfy test calls
+        # 6. Function definitions alone (including auto trailing return, and commented labels) must NOT satisfy test calls
         test_path = llama_dir / "tests/test-ftq.cpp"
         test_path.parent.mkdir(parents=True, exist_ok=True)
         test_path.write_text(
-            'static bool test_get_rows(int x) { return x == 0; }\n'
+            'static auto test_get_rows(int x) -> bool { return x == 0; }\n'
             '// "VIEW+SITU"\n'
             'static bool test_gpu_f32_prec_contract(int x) { return x == 0; }\n'
             '// "VIEW+SWIGLU_SPLIT"\n'
-            'static bool test_vk_ftq_fusion_contracts(int x) { return x == 0; }\n',
+            'static bool test_vk_ftq_fusion_contracts(int x) { return x == 0; }\n'
+            'static bool test_ftq_fused_situ(int x) { return x == 0; }\n'
+            'static bool test_ftq_fused_view_glu(int x) { return x == 0; }\n',
             encoding="utf-8",
         )
         l_errs = check_llama_repo(llama_dir)
         expect(any("ftq_get_rows" in e and "'metal'" in e for e in l_errs), f"string/raw/splice bypass: {l_errs}")
-        expect(any("device-side ftq_get_rows" in e for e in l_errs), f"vulkan cpu_ctx masked device path: {l_errs}")
-        expect(any("test_get_rows(" in e for e in l_errs), f"test definition satisfied call check: {l_errs}")
+        expect(any("device-side ftq_get_rows(fctx, ...)" in e for e in l_errs), f"vulkan host get_rows masked device path: {l_errs}")
+        expect(any("device-side ftq_decode(fctx, ...)" in e for e in l_errs), f"vulkan host decode masked device path: {l_errs}")
+        expect(any("device-side ftq_weight_bind(ds->ftq_ctx_handle, ...)" in e for e in l_errs), f"vulkan host bind masked device path: {l_errs}")
+        expect(any("test_get_rows(" in e for e in l_errs), f"auto test definition satisfied call check: {l_errs}")
+        expect(any("test_ftq_fused_situ(" in e for e in l_errs), f"test_ftq_fused_situ definition satisfied call check: {l_errs}")
         expect(any('"VIEW+SITU"' in e for e in l_errs), f"commented test label passed: {l_errs}")
 
         # 7. Empty backend set must fail
