@@ -8,7 +8,7 @@ using namespace ftq_cuda_test;
 
 // Compare the new per-warp planes with the original GEMV under capture.
 // Capture disables the eager-only split pool, fixing the summation order.
-static int verify_ada_gemv(ftq_ctx *ctx, cudaStream_t stream) {
+static int verify_dual_fwht_gemv(ftq_ctx *ctx, cudaStream_t stream) {
     cudaDeviceProp prop{};
     CCHECK(cudaGetDeviceProperties(&prop, 0) == cudaSuccess, "gemv properties");
     struct Shape { unsigned rows, cols; };
@@ -20,7 +20,7 @@ static int verify_ada_gemv(ftq_ctx *ctx, cudaStream_t stream) {
             ftq_format_init(&fmt, n, k, rate);
             fmt.flags = FTQ_FLAG_ROT_BOTH_128;
             fmt.lut_kind = rate == 24 ? FTQ_LUT_INT8_1024 : FTQ_LUT_FP16_1024;
-            if (!ftq_cuda_internal::is_ada_dual_fwht(prop.major, prop.minor, prop.multiProcessorCount,
+            if (!ftq_cuda_internal::supports_dual_fwht_splitk(prop.major, prop.minor, prop.multiProcessorCount,
                                                        prop.l2CacheSize, fmt)) continue;
             auto st = make_synth_tensor(n, k, rate, fmt.lut_kind, 0.f, -1, 341u + rate);
             std::vector<uint8_t> in(k / 8), out(n / 8);
@@ -116,7 +116,7 @@ int ftq_test_cuda_gemm_matrix(void) {
     cudaStream_t stream = nullptr;
     CCHECK(cudaStreamCreate(&stream) == cudaSuccess, "reg stream");
 
-    if (verify_ada_gemv(ctx, stream) != 0) return 1;
+    if (verify_dual_fwht_gemv(ctx, stream) != 0) return 1;
 
     auto run_dq_i8_dev = [&](const ftq_weight *w, int8_t *d_q8, ptrdiff_t stride_b,
                              float *d_sc, uint32_t dflags, cudaStream_t s) {
@@ -495,7 +495,7 @@ int ftq_test_cuda_gemm_matrix(void) {
             return 0;
         };
 
-        // Hit the Ada Split-K dispatch at the production shape, including a partial panel.
+        // Hit the dual-rotation Split-K dispatch at the production shape, including a partial panel.
         cudaDeviceProp prop{};
         CCHECK(cudaGetDeviceProperties(&prop, 0) == cudaSuccess, "gemm_f16 device properties");
         struct SplitCase { unsigned rows, cols, q3, batch; bool plain = false; };

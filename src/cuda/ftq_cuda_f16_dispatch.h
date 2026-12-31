@@ -8,10 +8,12 @@
 
 namespace ftq_cuda_internal {
 
-constexpr bool is_ada_dual_fwht(
+constexpr bool supports_dual_fwht_splitk(
     int major, int minor, unsigned sm_count, int l2_bytes, const ftq_format &fmt) {
     const bool lut1024 = fmt.lut_kind == FTQ_LUT_INT8_1024 || fmt.lut_kind == FTQ_LUT_FP16_1024;
-    return major == 8 && minor == 9 && sm_count == 128u && l2_bytes == 72 * 1024 * 1024 &&
+    const bool ada = major == 8 && minor == 9 && sm_count == 128u && l2_bytes == (72 << 20);
+    const bool blackwell = major == 12 && minor == 0 && sm_count == 188u && l2_bytes == (128 << 20);
+    return (ada || blackwell) &&
            fmt.flags == FTQ_FLAG_ROT_BOTH_128 && lut1024 &&
            (fmt.rate_q3 == 24u || fmt.rate_q3 == 32u);
 }
@@ -19,8 +21,8 @@ constexpr bool is_ada_dual_fwht(
 constexpr bool prefer_generic_dual_fwht_f16(
     int major, int minor, unsigned sm_count, int l2_bytes,
     const ftq_format &fmt, uint32_t batch) {
-    return batch > 64u && batch <= 128u && fmt.rows == 4096u && fmt.cols == 2560u &&
-           is_ada_dual_fwht(major, minor, sm_count, l2_bytes, fmt);
+    return major == 8 && batch > 64u && batch <= 128u && fmt.rows == 4096u && fmt.cols == 2560u &&
+           supports_dual_fwht_splitk(major, minor, sm_count, l2_bytes, fmt);
 }
 
 template<unsigned K, unsigned S, unsigned BM, unsigned W>
@@ -90,7 +92,7 @@ constexpr auto visit_fwht_tile(unsigned rows, unsigned cols, unsigned m, Visitor
 constexpr unsigned dual_fwht_splits(
     int major, int minor, unsigned sm_count, int l2_bytes,
     const ftq_format &fmt, uint32_t batch) {
-    if (batch < 16 || batch > 512 || !is_ada_dual_fwht(major, minor, sm_count, l2_bytes, fmt)) return 0;
+    if (batch < 16 || batch > 512 || !supports_dual_fwht_splitk(major, minor, sm_count, l2_bytes, fmt)) return 0;
     return visit_fwht_tile(fmt.rows, fmt.cols, batch, [](auto layout) {
         if constexpr (std::is_same_v<decltype(layout), std::nullptr_t>) return 0u;
         else return layout.splits;

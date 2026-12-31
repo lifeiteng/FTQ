@@ -14,7 +14,7 @@ inline size_t gemv_splitk_bytes(const ::ftq_cuda_ctx *ctx, const ftq_format &fmt
     const auto planes = plain_gemv_planes(ctx->prop.major, ctx->prop.minor, ctx->sm_count,
                                          ctx->prop.l2CacheSize, fmt);
     if (planes) return size_t(fmt.rows) * planes * sizeof(float);
-    if (!is_ada_dual_fwht(ctx->prop.major, ctx->prop.minor, ctx->sm_count, ctx->prop.l2CacheSize, fmt))
+    if (!supports_dual_fwht_splitk(ctx->prop.major, ctx->prop.minor, ctx->sm_count, ctx->prop.l2CacheSize, fmt))
         return 0;
     if (fmt.cols == 2560 && (fmt.rows == 1024 || fmt.rows == 4096 || fmt.rows == 9728))
         return size_t(fmt.rows) * (fmt.rows == 9728 ? 8 : 16) * sizeof(float);

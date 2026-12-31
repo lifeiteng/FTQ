@@ -105,6 +105,31 @@ constexpr bool splitk_boundary() {
 }
 static_assert(splitk_boundary());
 
+constexpr bool blackwell_splitk_boundary() {
+    using ftq_cuda_internal::dual_fwht_splits;
+    constexpr int l2 = 128 << 20;
+    ftq_format fmt{};
+    fmt.flags = FTQ_FLAG_ROT_BOTH_128;
+    fmt.lut_kind = FTQ_LUT_INT8_1024;
+    fmt.rows = 4096;
+    fmt.cols = 2560;
+    for (unsigned rate = 8; rate <= 64; ++rate) {
+        fmt.rate_q3 = rate;
+        for (unsigned m : {1u, 15u, 16u, 64u, 128u, 512u, 513u}) {
+            const bool expected = (rate == 24 || rate == 32) && m >= 16 && m <= 512;
+            if (bool(dual_fwht_splits(12, 0, 188, l2, fmt, m)) != expected) return false;
+        }
+    }
+    fmt.rate_q3 = 32;
+    if (dual_fwht_splits(12, 0, 170, l2, fmt, 128) ||
+        dual_fwht_splits(12, 0, 188, l2 / 2, fmt, 128) ||
+        dual_fwht_splits(12, 1, 188, l2, fmt, 128) ||
+        ftq_cuda_internal::prefer_generic_dual_fwht_f16(12, 0, 188, l2, fmt, 128)) return false;
+    fmt.flags |= FTQ_FLAG_VAR_RATE;
+    return !dual_fwht_splits(12, 0, 188, l2, fmt, 128);
+}
+static_assert(blackwell_splitk_boundary());
+
 constexpr bool plain_splitk_boundary() {
     using ftq_cuda_internal::plain_f16_splits;
     constexpr int l2 = 72 << 20;
