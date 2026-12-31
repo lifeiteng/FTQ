@@ -1605,11 +1605,14 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
                            tensor_is_w8a8_eligible(w) && (k_pad32 <= 1048576u);
 
     if (want_w8a8) {
+        const bool use_fused_rot = (w->signs_in_ptr != nullptr) &&
+                                   prefer_fused_rot128_to_i8(w->pc, batch, ctx->sm_count);
+        const bool need_packed_rot = (w->signs_in_ptr != nullptr) && !use_fused_rot;
         size_t qx_aligned = 0, xsc_aligned = 0, packed_aligned = 0, out_aligned = 0, total_bytes = 0;
         const bool need_f32_out = (w->signs_out_ptr != nullptr) || overlap;
         if (!mul_align256_size(size_t(batch), size_t(k_pad32), 1u, &qx_aligned) ||
             !mul_align256_size(size_t(batch), 1u, sizeof(float), &xsc_aligned) ||
-            (w->signs_in_ptr && !mul_align256_size(size_t(batch), size_t(w->pc), sizeof(float), &packed_aligned)) ||
+            (need_packed_rot && !mul_align256_size(size_t(batch), size_t(w->pc), sizeof(float), &packed_aligned)) ||
             (need_f32_out && !mul_align256_size(size_t(batch), size_t(w->pr), sizeof(float), &out_aligned)) ||
             !ftq_internal::safe_add_size(qx_aligned, xsc_aligned, &total_bytes) ||
             !ftq_internal::safe_add_size(total_bytes, packed_aligned, &total_bytes) ||
@@ -1626,11 +1629,16 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
         float *out = out_aligned ? reinterpret_cast<float *>(cursor) : nullptr;
 
         if (w->signs_in_ptr) {
-            size_t in_bpr = size_t(w->pc / 128u);
-            FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre_batch(
-                d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, stream));
-            FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
-                packed_f32, ptrdiff_t(w->pc), w->pc, k_pad32, batch, q_x, x_scales, stream));
+            if (use_fused_rot) {
+                FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_i8_rows(
+                    d_x, ld_x, w->fmt.cols, w->pc, k_pad32, batch, w->signs_in_ptr, q_x, x_scales, stream));
+            } else {
+                size_t in_bpr = size_t(w->pc / 128u);
+                FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre_batch(
+                    d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, stream));
+                FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
+                    packed_f32, ptrdiff_t(w->pc), w->pc, k_pad32, batch, q_x, x_scales, stream));
+            }
         } else {
             FTQ_RETURN_IF_ERROR(launch_quantize_f16_to_i8_rows(
                 d_x, ld_x, w->fmt.cols, k_pad32, batch, q_x, x_scales, stream));
@@ -1903,10 +1911,13 @@ ftq_status cuda_gemm_f32_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
     const bool need_f32_out = (w->signs_out_ptr != nullptr) || overlap;
 
     if (want_w8a8) {
+        const bool use_fused_rot = (w->signs_in_ptr != nullptr) &&
+                                   prefer_fused_rot128_to_i8(w->pc, batch, ctx->sm_count);
+        const bool need_packed_rot = (w->signs_in_ptr != nullptr) && !use_fused_rot;
         size_t qx_aligned = 0, xsc_aligned = 0, packed_aligned = 0, out_aligned = 0, total_bytes = 0;
         if (!mul_align256_size(size_t(batch), size_t(k_pad32), 1u, &qx_aligned) ||
             !mul_align256_size(size_t(batch), 1u, sizeof(float), &xsc_aligned) ||
-            (w->signs_in_ptr && !mul_align256_size(size_t(batch), size_t(w->pc), sizeof(float), &packed_aligned)) ||
+            (need_packed_rot && !mul_align256_size(size_t(batch), size_t(w->pc), sizeof(float), &packed_aligned)) ||
             (need_f32_out && !mul_align256_size(size_t(batch), size_t(w->pr), sizeof(float), &out_aligned)) ||
             !ftq_internal::safe_add_size(qx_aligned, xsc_aligned, &total_bytes) ||
             !ftq_internal::safe_add_size(total_bytes, packed_aligned, &total_bytes) ||
@@ -1923,11 +1934,16 @@ ftq_status cuda_gemm_f32_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
         float *out = out_aligned ? reinterpret_cast<float *>(cursor) : nullptr;
 
         if (w->signs_in_ptr) {
-            size_t in_bpr = size_t(w->pc / 128u);
-            FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f32(
-                d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, nullptr, stream));
-            FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
-                packed_f32, ptrdiff_t(w->pc), w->pc, k_pad32, batch, q_x, x_scales, stream));
+            if (use_fused_rot) {
+                FTQ_RETURN_IF_ERROR(launch_fwht_f32_to_i8_rows(
+                    d_x, ld_x, w->fmt.cols, w->pc, k_pad32, batch, w->signs_in_ptr, q_x, x_scales, stream));
+            } else {
+                size_t in_bpr = size_t(w->pc / 128u);
+                FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f32(
+                    d_x, ld_x, w->fmt.cols, packed_f32, batch, in_bpr, w->signs_in_ptr, nullptr, stream));
+                FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
+                    packed_f32, ptrdiff_t(w->pc), w->pc, k_pad32, batch, q_x, x_scales, stream));
+            }
         } else {
             FTQ_RETURN_IF_ERROR(launch_quantize_f32_to_i8_rows(
                 d_x, ld_x, w->fmt.cols, k_pad32, batch, q_x, x_scales, stream));

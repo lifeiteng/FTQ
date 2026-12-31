@@ -1831,6 +1831,132 @@ int ftq_test_cuda_gemm_f32(void) {
         }
     }
 
+    /* 9c. Parity checks for fused FWHT-128+INT8 quantize (Item 2) & fused dense prefill GLU (Item 1) */
+    {
+        ftq::ThreadPool pool(4);
+        ftq_encode_opts eo = fast_test_encode_opts();
+        std::mt19937 rng9c(9093u);
+        std::normal_distribution<float> nd9c(0.0f, 0.5f);
+
+        auto bind_enc = [&](const std::vector<float> &hw, uint32_t R, uint32_t C,
+                            uint32_t rate_q3, uint32_t flags, uint8_t lut_kind,
+                            ftq::OwnedTensor &out_t, ftq_weight **out_w) -> int {
+            ftq_encode_opts e = eo;
+            out_t = ftq::encode_f32(hw.data(), R, C, uint16_t(rate_q3), flags, FTQ_QUALITY_FAST, &pool, &e, lut_kind, FTQ_SCALE_FP32);
+            const ftq_tensor tv = out_t.view();
+            CCHECK(bind_host_tensor(ctx, &tv, out_w) == FTQ_OK, "9c bind_enc");
+            return 0;
+        };
+
+        /* 9c-1: Fused FWHT-128 + INT8 quantize vs CPU reference across 2-pass, SMEM fused, and recompute fused */
+        {
+            const uint32_t Ks[] = {128u, 384u, 1152u, 2560u, 4096u, 8192u, 12288u};
+            const uint32_t Bs[] = {6u, 64u, 260u};
+            const uint32_t R = 64u;
+            for (uint32_t K : Ks) {
+                const uint32_t ld_x = K + 7u;
+                std::vector<float> hw(size_t(R) * K);
+                for (float &v : hw) v = nd9c(rng9c);
+                ftq::OwnedTensor tw_obj; ftq_weight *cw = nullptr;
+                if (bind_enc(hw, R, K, 32u, FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, tw_obj, &cw) != 0) return 1;
+                const ftq_tensor tv = tw_obj.view();
+
+                for (uint32_t B : Bs) {
+                    std::vector<float> hx(size_t(B) * ld_x, 0.0f);
+                    for (uint32_t m = 0u; m < B; ++m) {
+                        float *row = hx.data() + size_t(m) * ld_x;
+                        if (m == 0u) {
+                            for (uint32_t c = 0u; c < K; ++c) row[c] = nd9c(rng9c);
+                        } else if (m == 1u) {
+                            /* zero row */
+                        } else if (m == 2u) {
+                            /* tiny-amax row (normal input > 2^-126 so FWHT butterfly avoids -ftz=1; amax < 2^-116 tests f64 scale path) */
+                            const float tiny = std::ldexp(1.0f, -124);
+                            for (uint32_t c = 0u; c < K; ++c) row[c] = tiny * ((c & 1u) ? -1.0f : 1.0f);
+                        } else if (m == 3u) {
+                            /* NaN row */
+                            for (uint32_t c = 0u; c < K; ++c) row[c] = nd9c(rng9c);
+                            row[K / 2u] = std::numeric_limits<float>::quiet_NaN();
+                        } else {
+                            for (uint32_t c = 0u; c < K; ++c) row[c] = 3.0f * nd9c(rng9c);
+                        }
+                    }
+                    std::vector<uint16_t> hxh(hx.size());
+                    for (size_t i = 0; i < hx.size(); ++i) hxh[i] = f32_to_f16(hx[i]);
+
+                    float *dxf = nullptr, *dyf = nullptr;
+                    uint16_t *dxh = nullptr, *dyh = nullptr;
+                    CCHECK(cudaMalloc(&dxf, hx.size() * sizeof(float)) == cudaSuccess, "9c-1 malloc dxf");
+                    CCHECK(cudaMalloc(&dxh, hxh.size() * sizeof(uint16_t)) == cudaSuccess, "9c-1 malloc dxh");
+                    CCHECK(cudaMalloc(&dyf, size_t(B) * R * sizeof(float)) == cudaSuccess, "9c-1 malloc dyf");
+                    CCHECK(cudaMalloc(&dyh, size_t(B) * R * sizeof(uint16_t)) == cudaSuccess, "9c-1 malloc dyh");
+                    CCHECK(cudaMemcpyAsync(dxf, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "9c-1 h2d f");
+                    CCHECK(cudaMemcpyAsync(dxh, hxh.data(), hxh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "9c-1 h2d h");
+
+                    CCHECK(cuda_linear_device(ctx, stream, cw, B, dxf, FTQ_DTYPE_F32, ptrdiff_t(ld_x * sizeof(float)),
+                                              dyf, FTQ_DTYPE_F32, 0, FTQ_PREC_ALLOW_W8A8) == FTQ_OK, "9c-1 w8a8 f32");
+                    CCHECK(cuda_linear_device(ctx, stream, cw, B, dxh, FTQ_DTYPE_F16, ptrdiff_t(ld_x * sizeof(uint16_t)),
+                                              dyh, FTQ_DTYPE_F16, 0, FTQ_PREC_ALLOW_W8A8) == FTQ_OK, "9c-1 w8a8 f16");
+
+                    std::vector<float> yf(size_t(B) * R);
+                    std::vector<uint16_t> yh(size_t(B) * R);
+                    CCHECK(cudaMemcpyAsync(yf.data(), dyf, yf.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9c-1 d2h yf");
+                    CCHECK(cudaMemcpyAsync(yh.data(), dyh, yh.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9c-1 d2h yh");
+                    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9c-1 sync");
+
+                    const uint32_t sample_rows[] = {0u, 1u, 2u, 3u, B - 1u};
+                    std::vector<float> ref_f(R), ref_h(R), xh_f32(K);
+                    for (uint32_t m : sample_rows) {
+                        const float *yf_row = yf.data() + size_t(m) * R;
+                        const uint16_t *yh_row = yh.data() + size_t(m) * R;
+                        if (m == 3u) {
+                            for (uint32_t r = 0u; r < R; ++r) {
+                                CCHECK(std::isnan(yf_row[r]), "9c-1 f32 nan row");
+                                CCHECK(std::isnan(f16_to_f32(yh_row[r])), "9c-1 f16 nan row");
+                            }
+                        } else if (m == 1u) {
+                            for (uint32_t r = 0u; r < R; ++r) {
+                                CCHECK(yf_row[r] == 0.0f, "9c-1 f32 zero row");
+                                CCHECK(f16_to_f32(yh_row[r]) == 0.0f, "9c-1 f16 zero row");
+                            }
+                        } else if (m == 2u) {
+                            float max_abs_f = 0.0f;
+                            for (uint32_t r = 0u; r < R; ++r) {
+                                CCHECK(std::isfinite(yf_row[r]), "9c-1 f32 tiny finite");
+                                CCHECK(std::isfinite(f16_to_f32(yh_row[r])), "9c-1 f16 tiny finite");
+                                max_abs_f = std::max(max_abs_f, std::fabs(yf_row[r]));
+                            }
+                            CCHECK(max_abs_f > 0.0f, "9c-1 f32 tiny row no FTZ collapse");
+                        } else {
+                            CCHECK(ftq_test::cpu_gemv_f32(&tv, hx.data() + size_t(m) * ld_x, ref_f.data(), nullptr) == FTQ_OK, "9c-1 cpu ref f32");
+                            for (uint32_t c = 0u; c < K; ++c) xh_f32[c] = f16_to_f32(hxh[size_t(m) * ld_x + c]);
+                            CCHECK(ftq_test::cpu_gemv_f32(&tv, xh_f32.data(), ref_h.data(), nullptr) == FTQ_OK, "9c-1 cpu ref f16");
+
+                            double ef2 = 0.0, nf2 = 0.0, eh2 = 0.0, nh2 = 0.0;
+                            for (uint32_t r = 0u; r < R; ++r) {
+                                CCHECK(std::isfinite(yf_row[r]) && std::isfinite(f16_to_f32(yh_row[r])), "9c-1 normal finite");
+                                const double df = double(yf_row[r]) - double(ref_f[r]);
+                                ef2 += df * df; nf2 += double(ref_f[r]) * double(ref_f[r]);
+                                const double dh = double(f16_to_f32(yh_row[r])) - double(ref_h[r]);
+                                eh2 += dh * dh; nh2 += double(ref_h[r]) * double(ref_h[r]);
+                            }
+                            const double rel_f = std::sqrt(ef2 / std::max(nf2, 1e-30));
+                            const double rel_h = std::sqrt(eh2 / std::max(nh2, 1e-30));
+                            if (rel_f > 3e-2 || rel_h > 3e-2) {
+                                std::fprintf(stderr, "FAIL 9c-1 K=%u B=%u m=%u: rel_f=%.6e rel_h=%.6e (tol=3e-2)\n",
+                                             K, B, m, rel_f, rel_h);
+                                return 1;
+                            }
+                        }
+                    }
+                    cudaFree(dyh); cudaFree(dyf); cudaFree(dxh); cudaFree(dxf);
+                }
+                ftq_weight_destroy(cw);
+            }
+            std::printf("[PASS] 9c-1. Fused FWHT-128 + INT8 quantize vs CPU ref (K=128..12288, B=6/64/260, F32/F16, NaN/zero/tiny)\n");
+        }
+    }
+
     cudaStreamDestroy(stream);
     ftq_ctx_destroy(ctx);
     std::printf("[PASS] 9a. Stage 2 dense ftq_linear & epilogue verified\n");

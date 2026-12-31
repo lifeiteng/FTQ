@@ -100,6 +100,145 @@ __global__ void quantize_f32_to_i8_rows(
     quantize_rows_to_i8_impl<float>(x, ld_x, valid_cols, k_pad32, batch, q_x, x_scales);
 }
 
+// Single-pass fused zero-pad + pre-sign + FWHT-128 + per-row symmetric INT8 quantization.
+// UseSmem=true caches rotated FP32 values in dynamic shared memory (pc <= 8192);
+// UseSmem=false recomputes the warp-shuffle FWHT from L2 on Pass 2 to avoid DRAM round-trips.
+template<class X, bool UseSmem>
+__global__ void __launch_bounds__(256) fwht_rot128_to_i8_rows_kernel(
+    const X *x, ptrdiff_t ld_x, unsigned valid_cols, unsigned pc, unsigned k_pad32,
+    uint32_t batch, const uint8_t *signs, int8_t *q_x, float *x_scales) {
+    extern __shared__ float sm_rot[];
+    __shared__ unsigned sm_warp_mx_bits[WARPS];
+    __shared__ int sm_warp_nan[WARPS];
+    __shared__ float sm_mx;
+    __shared__ int sm_has_nan;
+    alignas(4) __shared__ int8_t sm_q[WARPS][128];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const size_t blocks_per_row = size_t(pc / 128u);
+
+    auto read_x = [](X v) -> float {
+        if constexpr (std::is_same<X, uint16_t>::value) return read_value(v);
+        else return v;
+    };
+
+    auto run_fwht_block = [&](const X *x_row, size_t sb, float (&a)[4]) {
+        const size_t col_base = sb * 128u;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const unsigned i = lane + 32u * unsigned(k);
+            const size_t col = col_base + i;
+            float v = (col < size_t(valid_cols)) ? read_x(x_row[col]) : 0.0f;
+            if (signs && ((signs[sb * 16u + i / 8u] >> (i & 7u)) & 1u)) v = -v;
+            a[k] = v;
+        }
+        #pragma unroll
+        for (int d = 1; d <= 16; d *= 2) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float v = __shfl_xor_sync(full, a[k], d);
+                a[k] = (lane & unsigned(d)) ? v - a[k] : a[k] + v;
+            }
+        }
+        butterfly(a[0], a[1]);
+        butterfly(a[2], a[3]);
+        butterfly(a[0], a[2]);
+        butterfly(a[1], a[3]);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            a[k] *= 0.08838834764831844f;
+        }
+    };
+
+    for (uint64_t m = blockIdx.x; m < uint64_t(batch); m += gridDim.x) {
+        const X *x_row = x + ptrdiff_t(m) * ld_x;
+        unsigned local_mx_bits = 0u;
+        bool local_nan = false;
+
+        for (size_t sb = warp; sb < blocks_per_row; sb += WARPS) {
+            float a[4];
+            run_fwht_block(x_row, sb, a);
+            const size_t col_base = sb * 128u;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float v = a[k];
+                if (isnan(v)) local_nan = true;
+                else local_mx_bits = max_f32_abs_bits(local_mx_bits, v);
+                if constexpr (UseSmem) {
+                    sm_rot[col_base + lane + 32u * unsigned(k)] = v;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            local_mx_bits = max_u32_bits(local_mx_bits, __shfl_xor_sync(full, local_mx_bits, d));
+        }
+        const int warp_nan = __any_sync(full, local_nan) ? 1 : 0;
+        if (lane == 0u) {
+            sm_warp_mx_bits[warp] = local_mx_bits;
+            sm_warp_nan[warp] = warp_nan;
+        }
+        __syncthreads();
+
+        if (tid < 32u) {
+            unsigned mx_bits = (tid < WARPS) ? sm_warp_mx_bits[tid] : 0u;
+            int any_nan = (tid < WARPS) ? sm_warp_nan[tid] : 0;
+            #pragma unroll
+            for (int d = WARPS / 2; d > 0; d >>= 1) {
+                mx_bits = max_u32_bits(mx_bits, __shfl_xor_sync(full, mx_bits, d));
+                any_nan |= __shfl_xor_sync(full, any_nan, d);
+            }
+            if (tid == 0u) {
+                sm_has_nan = any_nan;
+                if (any_nan) {
+                    x_scales[m] = __uint_as_float(0x7fc00000u);
+                    sm_mx = 0.0f;
+                } else {
+                    const float mx = __uint_as_float(mx_bits);
+                    x_scales[m] = sym_i8_scale_from_amax(mx);
+                    sm_mx = mx;
+                }
+            }
+        }
+        __syncthreads();
+
+        const int has_nan = sm_has_nan;
+        const float amax = has_nan ? 0.0f : sm_mx;
+        int8_t *q_row = q_x + size_t(m) * size_t(k_pad32);
+
+        for (size_t sb = warp; sb < blocks_per_row; sb += WARPS) {
+            const size_t col_base = sb * 128u;
+            if (!has_nan) {
+                float a[4];
+                if constexpr (UseSmem) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        a[k] = sm_rot[col_base + lane + 32u * unsigned(k)];
+                    }
+                } else {
+                    run_fwht_block(x_row, sb, a);
+                }
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    sm_q[warp][lane + 32u * unsigned(k)] = quantize_sym_i8(a[k], amax);
+                }
+                __syncwarp();
+                const uint32_t *q_words = reinterpret_cast<const uint32_t *>(sm_q[warp]);
+                *reinterpret_cast<uint32_t *>(q_row + col_base + lane * 4u) = q_words[lane];
+            } else {
+                *reinterpret_cast<uint32_t *>(q_row + col_base + lane * 4u) = 0u;
+            }
+        }
+        for (size_t c4 = size_t(pc) + size_t(tid) * 4u; c4 < size_t(k_pad32); c4 += size_t(gemv_threads) * 4u) {
+            *reinterpret_cast<uint32_t *>(q_row + c4) = 0u;
+        }
+        __syncthreads();
+    }
+}
+
 
 // One warp per transform. In column mode the block index ranges over
 // (128-row band, column); in row mode sign blocks repeat for every row.
@@ -835,6 +974,34 @@ ftq_status launch_quantize_f32_to_i8_rows(const float *x, ptrdiff_t ld_x, unsign
                                           float *x_scales, cudaStream_t stream) {
     quantize_f32_to_i8_rows<<<grid(batch), gemv_threads, 0, stream>>>(
         x, ld_x, valid_cols, k_pad32, batch, q_x, x_scales);
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_fwht_f32_to_i8_rows(const float *x, ptrdiff_t ld_x, unsigned valid_cols,
+                                      unsigned pc, unsigned k_pad32, uint32_t batch,
+                                      const uint8_t *signs, int8_t *q_x, float *x_scales,
+                                      cudaStream_t stream) {
+    if (pc <= 8192u) {
+        fwht_rot128_to_i8_rows_kernel<float, true><<<grid(batch), gemv_threads, size_t(pc) * sizeof(float), stream>>>(
+            x, ld_x, valid_cols, pc, k_pad32, batch, signs, q_x, x_scales);
+    } else {
+        fwht_rot128_to_i8_rows_kernel<float, false><<<grid(batch), gemv_threads, 0u, stream>>>(
+            x, ld_x, valid_cols, pc, k_pad32, batch, signs, q_x, x_scales);
+    }
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_fwht_f16_to_i8_rows(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
+                                      unsigned pc, unsigned k_pad32, uint32_t batch,
+                                      const uint8_t *signs, int8_t *q_x, float *x_scales,
+                                      cudaStream_t stream) {
+    if (pc <= 8192u) {
+        fwht_rot128_to_i8_rows_kernel<uint16_t, true><<<grid(batch), gemv_threads, size_t(pc) * sizeof(float), stream>>>(
+            x, ld_x, valid_cols, pc, k_pad32, batch, signs, q_x, x_scales);
+    } else {
+        fwht_rot128_to_i8_rows_kernel<uint16_t, false><<<grid(batch), gemv_threads, 0u, stream>>>(
+            x, ld_x, valid_cols, pc, k_pad32, batch, signs, q_x, x_scales);
+    }
     return status(cudaGetLastError());
 }
 

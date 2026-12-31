@@ -2448,6 +2448,13 @@ inline bool moe_table_is_packed_glu_prefill_eligible(const ::ftq_cuda_moe_table 
            k_pad32 >= tbl->pc_max && k_pad32 <= kMaxMoEW8A8KPad32;
 }
 
+inline bool prefer_fused_rot128_to_i8(unsigned pc, uint32_t batch, unsigned sm_count) {
+    // 1-CTA-per-row fused FWHT+INT8 avoids packed_f32 DRAM traffic, but under-utilizes
+    // wide GPUs when batch << sm_count and pc >= 8192.
+    const unsigned min_wide_batch = (sm_count > 256u) ? sm_count : 256u;
+    return (pc <= 5120u && batch >= 64u) || (batch >= min_wide_batch);
+}
+
 /* Device-scope acq_rel atomic increment for Split-K partial-sum rendezvous across CTAs. */
 static __device__ __forceinline__ unsigned atomic_inc_acq_rel_gpu(uint32_t *addr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
@@ -2508,6 +2515,14 @@ ftq_status launch_quantize_f16_to_i8_rows(const uint16_t *x, ptrdiff_t ld_x, uns
 ftq_status launch_quantize_f32_to_i8_rows(const float *x, ptrdiff_t ld_x, unsigned valid_cols,
                                           unsigned k_pad32, uint32_t batch, int8_t *q_x,
                                           float *x_scales, cudaStream_t stream);
+ftq_status launch_fwht_f32_to_i8_rows(const float *x, ptrdiff_t ld_x, unsigned valid_cols,
+                                      unsigned pc, unsigned k_pad32, uint32_t batch,
+                                      const uint8_t *signs, int8_t *q_x, float *x_scales,
+                                      cudaStream_t stream);
+ftq_status launch_fwht_f16_to_i8_rows(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
+                                      unsigned pc, unsigned k_pad32, uint32_t batch,
+                                      const uint8_t *signs, int8_t *q_x, float *x_scales,
+                                      cudaStream_t stream);
 ftq_status launch_f32_to_f16_2d(const float *src, unsigned pc, unsigned rows, unsigned cols,
                                 uint16_t *dst, ptrdiff_t dst_stride_elems, cudaStream_t stream);
 ftq_status launch_fwht_f16_to_f32_pre(const uint16_t *x, unsigned valid_cols, float *dst_f32,
