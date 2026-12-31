@@ -1955,6 +1955,162 @@ int ftq_test_cuda_gemm_f32(void) {
             }
             std::printf("[PASS] 9c-1. Fused FWHT-128 + INT8 quantize vs CPU ref (K=128..12288, B=6/64/260, F32/F16, NaN/zero/tiny)\n");
         }
+
+        /* 9c-2: Fused Dense Prefill GLU vs CPU reference (W8A8 & FP16, packed/swapped/dual distinct fine_delta, rot, biases, rates, 6 GLU ops) */
+        {
+            auto check_glu_case = [&](ftq_weight *wt, ftq_weight *wt_g, const ftq_tensor &tv, const ftq_tensor *tv_g,
+                                      uint32_t M, uint32_t out_rows, uint32_t C, const ftq_epilogue &ep_base,
+                                      uint32_t prec_flags, double tol_vs_cpu, const char *tag) -> int {
+                const uint32_t ld_x = C + 4u;
+                const uint32_t ld_y = out_rows + 4u;
+                std::vector<float> hx(size_t(M) * ld_x, 0.0f);
+                std::vector<float> hb(size_t(M) * out_rows, 0.0f);
+                std::vector<float> hgb(size_t(M) * out_rows, 0.0f);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    for (uint32_t c = 0u; c < C; ++c) hx[size_t(m) * ld_x + c] = nd9c(rng9c);
+                    for (uint32_t r = 0u; r < out_rows; ++r) {
+                        hb[size_t(m) * out_rows + r] = 0.2f * nd9c(rng9c);
+                        hgb[size_t(m) * out_rows + r] = -0.2f * nd9c(rng9c);
+                    }
+                }
+                const void *cb_arg = (ep_base.bias_kind == FTQ_BIAS_NONE) ? nullptr : hb.data();
+                const void *cgb_arg = (ep_base.gate_bias_kind == FTQ_BIAS_NONE) ? nullptr : hgb.data();
+                std::vector<float> y_cpu(size_t(M) * ld_y, 0.0f);
+                CCHECK(ftq_test::cpu_gemm_f32_with_epilogue(&tv, tv_g, M, hx.data(), ptrdiff_t(ld_x * sizeof(float)),
+                                                            cb_arg, cgb_arg, &ep_base, y_cpu.data(),
+                                                            ptrdiff_t(ld_y * sizeof(float)), nullptr) == FTQ_OK, tag);
+
+                float *dx = nullptr, *db = nullptr, *dgb = nullptr, *dy = nullptr;
+                CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, tag);
+                CCHECK(cudaMalloc(&db, hb.size() * sizeof(float)) == cudaSuccess, tag);
+                CCHECK(cudaMalloc(&dgb, hgb.size() * sizeof(float)) == cudaSuccess, tag);
+                CCHECK(cudaMalloc(&dy, size_t(M) * ld_y * sizeof(float)) == cudaSuccess, tag);
+                CCHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, tag);
+                CCHECK(cudaMemcpyAsync(db, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, tag);
+                CCHECK(cudaMemcpyAsync(dgb, hgb.data(), hgb.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, tag);
+
+                const void *db_arg = (ep_base.bias_kind == FTQ_BIAS_NONE) ? nullptr : db;
+                const void *dgb_arg = (ep_base.gate_bias_kind == FTQ_BIAS_NONE) ? nullptr : dgb;
+                CCHECK(run_epi(ctx, wt, wt_g, M, dx, ptrdiff_t(ld_x * sizeof(float)), db_arg, dgb_arg, &ep_base,
+                               dy, ptrdiff_t(ld_y * sizeof(float)), prec_flags, stream) == FTQ_OK, tag);
+
+                std::vector<float> y_gpu(size_t(M) * ld_y);
+                CCHECK(cudaMemcpyAsync(y_gpu.data(), dy, y_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, tag);
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, tag);
+
+                double e2 = 0.0, n2 = 0.0;
+                for (uint32_t m = 0u; m < M; ++m) {
+                    for (uint32_t r = 0u; r < out_rows; ++r) {
+                        const float a = y_cpu[size_t(m) * ld_y + r];
+                        const float b = y_gpu[size_t(m) * ld_y + r];
+                        CCHECK(std::isfinite(b), tag);
+                        const double d = double(a) - double(b);
+                        e2 += d * d;
+                        n2 += double(a) * double(a);
+                    }
+                }
+                const double rel = std::sqrt(e2 / std::max(n2, 1e-30));
+                if (rel > tol_vs_cpu) {
+                    std::fprintf(stderr, "FAIL %s: M=%u pf=%u rel_err=%.6e > tol=%.6e\n", tag, M, prec_flags, rel, tol_vs_cpu);
+                    return 1;
+                }
+                cudaFree(dy); cudaFree(dgb); cudaFree(db); cudaFree(dx);
+                return 0;
+            };
+
+            const uint32_t C = 256u, out_r = 160u;
+            std::vector<float> hwu(size_t(out_r) * C), hwg(size_t(out_r) * C), hwp(size_t(2u * out_r) * C);
+            for (float &v : hwu) v = nd9c(rng9c);
+            for (float &v : hwg) v = 1.7f * nd9c(rng9c); /* distinct fine_delta vs up */
+            for (size_t i = 0; i < hwp.size(); ++i) hwp[i] = nd9c(rng9c);
+
+            const uint32_t pflags_list[2] = {FTQ_PREC_ALLOW_FP16, FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16};
+            const uint32_t bias_kinds[3] = {FTQ_BIAS_NONE, FTQ_BIAS_BCAST, FTQ_BIAS_FULL};
+
+            /* 4.0 bpw full matrix across batch sizes, rotations, packed/swapped/dual, and NONE/BCAST/FULL biases */
+            for (uint32_t rot : {0u, FTQ_FLAG_ROT_IN_128}) {
+                ftq::OwnedTensor tu, tg, tp; ftq_weight *cu = nullptr, *cg = nullptr, *cp = nullptr;
+                if (bind_enc(hwu, out_r, C, 32u, rot, FTQ_LUT_INT8_1024, tu, &cu) != 0) return 1;
+                if (bind_enc(hwg, out_r, C, 32u, rot, FTQ_LUT_INT8_1024, tg, &cg) != 0) return 1;
+                if (bind_enc(hwp, 2u * out_r, C, 32u, rot, FTQ_LUT_INT8_1024, tp, &cp) != 0) return 1;
+                const ftq_tensor tvu = tu.view(), tvg = tg.view(), tvp = tp.view();
+                for (uint32_t pf : pflags_list) {
+                    const double tol = (pf == FTQ_PREC_ALLOW_FP16) ? 5e-3 : 3e-2;
+                    for (uint32_t M : {16u, 48u, 64u, 96u, 128u, 260u}) {
+                        const uint32_t bk = bias_kinds[M % 3u];
+                        const uint32_t gbk = bias_kinds[(M + 1u) % 3u];
+                        ftq_epilogue ep{};
+                        ftq_epilogue_init(&ep);
+                        ep.glu_op = FTQ_GLU_SWIGLU;
+                        ep.bias_kind = bk;
+                        ep.gate_bias_kind = gbk;
+                        if (check_glu_case(cu, cg, tvu, &tvg, M, out_r, C, ep, pf, tol, "9c-2 dual glu") != 0) return 1;
+                        ep.flags = FTQ_EPI_PACKED_GATE_UP;
+                        if (check_glu_case(cp, nullptr, tvp, nullptr, M, out_r, C, ep, pf, tol, "9c-2 packed glu") != 0) return 1;
+                        ep.flags = FTQ_EPI_PACKED_GATE_UP | FTQ_EPI_PACKED_SWAPPED;
+                        ep.bias_kind = FTQ_BIAS_NONE;
+                        ep.gate_bias_kind = FTQ_BIAS_NONE;
+                        if (check_glu_case(cp, nullptr, tvp, nullptr, M, out_r, C, ep, pf, tol, "9c-2 packed swapped") != 0) return 1;
+                    }
+                }
+                ftq_weight_destroy(cp); ftq_weight_destroy(cg); ftq_weight_destroy(cu);
+            }
+
+            /* Rate sweep at M = 64 and 128 */
+            const uint32_t rates[] = {12u, 16u, 20u, 24u, 32u, 40u, 48u, 56u, 64u};
+            for (uint32_t rq3 : rates) {
+                const uint8_t lk = (rq3 >= 44u) ? FTQ_LUT_FP16_1024 : FTQ_LUT_INT8_1024;
+                for (uint32_t rot : {0u, FTQ_FLAG_ROT_IN_128}) {
+                    ftq::OwnedTensor tu, tg, tp; ftq_weight *cu = nullptr, *cg = nullptr, *cp = nullptr;
+                    if (bind_enc(hwu, out_r, C, rq3, rot, lk, tu, &cu) != 0) return 1;
+                    if (bind_enc(hwg, out_r, C, rq3, rot, lk, tg, &cg) != 0) return 1;
+                    if (bind_enc(hwp, 2u * out_r, C, rq3, rot, lk, tp, &cp) != 0) return 1;
+                    const ftq_tensor tvu = tu.view(), tvg = tg.view(), tvp = tp.view();
+                    for (uint32_t pf : pflags_list) {
+                        const double tol = (pf == FTQ_PREC_ALLOW_FP16) ? 5e-3 : 3e-2;
+                        for (uint32_t M : {64u, 128u}) {
+                            ftq_epilogue ep{};
+                            ftq_epilogue_init(&ep);
+                            ep.glu_op = FTQ_GLU_SWIGLU;
+                            ep.bias_kind = FTQ_BIAS_BCAST;
+                            ep.gate_bias_kind = FTQ_BIAS_FULL;
+                            if (check_glu_case(cu, cg, tvu, &tvg, M, out_r, C, ep, pf, tol, "9c-2 rate dual") != 0) return 1;
+                            ep.flags = FTQ_EPI_PACKED_GATE_UP;
+                            if (check_glu_case(cp, nullptr, tvp, nullptr, M, out_r, C, ep, pf, tol, "9c-2 rate packed") != 0) return 1;
+                        }
+                    }
+                    ftq_weight_destroy(cp); ftq_weight_destroy(cg); ftq_weight_destroy(cu);
+                }
+            }
+
+            /* Verify all 6 GLU ops at M=64 for W8A8 and FP16 */
+            {
+                ftq::OwnedTensor tp; ftq_weight *cp = nullptr;
+                if (bind_enc(hwp, 2u * out_r, C, 32u, 0u, FTQ_LUT_INT8_1024, tp, &cp) != 0) return 1;
+                const ftq_tensor tvp = tp.view();
+                for (uint32_t op : {FTQ_GLU_SWIGLU, FTQ_GLU_GEGLU, FTQ_GLU_GEGLU_ERF,
+                                    FTQ_GLU_SWIGLU_OAI, FTQ_GLU_SWIGLU_CLAMP, FTQ_GLU_SITU}) {
+                    ftq_epilogue ep{};
+                    ftq_epilogue_init(&ep);
+                    ep.glu_op = op;
+                    ep.flags = FTQ_EPI_PACKED_GATE_UP;
+                    if (op == FTQ_GLU_SITU || op == FTQ_GLU_SWIGLU_OAI) {
+                        ep.flags |= FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT;
+                        ep.glu_alpha = 1.5f;
+                        ep.glu_limit = 4.0f;
+                    } else if (op == FTQ_GLU_SWIGLU_CLAMP) {
+                        ep.flags |= FTQ_EPI_CUSTOM_LIMIT;
+                        ep.glu_limit = 4.0f;
+                    }
+                    ep.bias_kind = FTQ_BIAS_BCAST;
+                    ep.gate_bias_kind = FTQ_BIAS_BCAST;
+                    if (check_glu_case(cp, nullptr, tvp, nullptr, 64u, out_r, C, ep, FTQ_PREC_ALLOW_W8A8, 3e-2, "9c-2 all glu ops w8") != 0) return 1;
+                    if (check_glu_case(cp, nullptr, tvp, nullptr, 64u, out_r, C, ep, FTQ_PREC_ALLOW_FP16, 5e-3, "9c-2 all glu ops f16") != 0) return 1;
+                }
+                ftq_weight_destroy(cp);
+            }
+            std::printf("[PASS] 9c-2. Fused dense prefill GLU vs CPU ref (W8A8/FP16, packed/swapped/dual, biases, rates, 6 GLU ops)\n");
+        }
     }
 
     cudaStreamDestroy(stream);
