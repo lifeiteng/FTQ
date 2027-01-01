@@ -528,7 +528,13 @@ static __device__ __forceinline__ void write_w8a8_bn64_chunks(
 
 /* BN=64, BM=64, BK=64 (2x2 warps, 128 threads): high CTA residency for narrow/medium N prefill. */
 template<int NC_STATIC, int FB_STATIC>
+// Each CTA needs at least 24 KiB of shared memory. Ada can fit at most
+// four in 100 KiB. Targeting six instead spills accumulators to local memory.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+__global__ void __launch_bounds__(128, 4) gemm_w8a8_mma_bn64_bm64(
+#else
 __global__ void __launch_bounds__(128, 6) gemm_w8a8_mma_bn64_bm64(
+#endif
     Weights w, unsigned pr, uint32_t batch, const int8_t *q_x, size_t qx_row_stride_bytes,
     const float *x_scales, size_t x_scale_stride_elems,
     const float *x_scale_post, size_t x_scale_post_stride_elems,
