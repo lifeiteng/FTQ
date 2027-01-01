@@ -1840,6 +1840,149 @@ kernel void gemv_f32_rot_wide(device const uint *payload [[buffer(0)]], device c
                                                 rot_sgs, rot_tile_rows);
 }
 
+constant uint ffn_order [[function_constant(10)]];   // 1: load each chain's first tile at its start; 2: prefetch it in the previous chain
+constant bool ffn_same_in [[function_constant(12)]]; // Gate and Up share input signs
+constant uint ffn_sgs [[function_constant(13)]];     // 20 (8 rounds) or 32 (5 rounds)
+
+// Same operations as ep_fwht_post_apply_dense, which the library compiles with safe math.
+inline float4 exact_fwht128(float4 v, uint lane) {
+#pragma METAL fp math_mode(safe)
+    uint4 au = as_type<uint4>(v) & 0x7FFFFFFFu;
+    uint umax = simd_max(max(max(au.x, au.y), max(au.z, au.w)));
+    bool extreme = (umax > 0x78000000u && umax < 0x7F800000u);
+    bool tiny = (umax > 0u && umax < 0x05800000u);
+    if (extreme) {
+        v *= 0.00390625f;
+    } else if (tiny) {
+        v = float4(ldexp_pow2_f32(v.x, 64), ldexp_pow2_f32(v.y, 64), ldexp_pow2_f32(v.z, 64), ldexp_pow2_f32(v.w, 64));
+    }
+    for (ushort h = 1; h < 32; h <<= 1) {
+        float4 other = simd_shuffle_xor(v, h);
+        v = (lane & h) ? other - v : v + other;
+    }
+    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(v.xy + v.zw, v.xy - v.zw);
+    v *= (extreme ? (256.0f * 0.08838834764831844f) : 0.08838834764831844f);
+    if (tiny) {
+        v = float4(ldexp_pow2_f32(v.x, -64), ldexp_pow2_f32(v.y, -64), ldexp_pow2_f32(v.z, -64), ldexp_pow2_f32(v.w, -64));
+    }
+    return v;
+}
+
+inline float4 exact_swiglu(float4 g, float4 u, float4 sign_g, float4 sign_u) {
+#pragma METAL fp math_mode(safe)
+    g = g * sign_g + 0.0f; // the reference adds a zero bias, which turns -0 into +0
+    u = u * sign_u + 0.0f;
+    float4 y;
+    for (uint j = 0u; j < 4u; ++j) y[j] = (g[j] / (1.0f + precise::exp(-g[j]))) * u[j];
+    return y;
+}
+
+inline void exact_load_x(device const float *x, device const uchar *signs, threadgroup float *x_sm, uint sg, uint lane) {
+    if (sg >= tiles_per_row / 8u) return;
+    uint off = sg * 128u, i = off + lane;
+    float4 v(x[i], x[i + 32u], x[i + 64u], x[i + 96u]);
+    v = fwht128_step_f32(apply_fwht128_signs(v, signs, off, lane), lane);
+    for (uint q = 0u; q < 4u; ++q) x_sm[i + 32u * q] = v[q];
+}
+
+// One threadgroup owns 128 hidden rows: 16 tile rows (Up 0-7, Gate 8-15), each cut into the reference's ten K chains.
+// The 160 chains are spread over the SIMD groups and run in rounds. Chain contents and reduction order are unchanged.
+kernel void gemv_swiglu_rot(device const uint *pay_u [[buffer(0)]], device const TileRowRate *rr_u [[buffer(1)]],
+                      constant uint4 *lut [[buffer(2)]], device const float *sc_u [[buffer(3)]],
+                      device const float *x [[buffer(4)]], device const uchar *sin_u [[buffer(5)]],
+                      device const uchar *sout_u [[buffer(6)]], device const uint *pay_g [[buffer(7)]],
+                      device const TileRowRate *rr_g [[buffer(8)]], device const float *sc_g [[buffer(9)]],
+                      device const uchar *sin_g [[buffer(10)]], device const uchar *sout_g [[buffer(11)]],
+                      device float *h [[buffer(12)]], threadgroup float4 *x_sm4 [[threadgroup(0)]],
+                      uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[160][16];
+    threadgroup uint4 table[256];
+    threadgroup float act[256];
+    threadgroup float *x_sm = (threadgroup float *)x_sm4;
+    threadgroup const uint *lut_tg = (threadgroup const uint *)table;
+    const uint tid = 32u * sg + lane;
+    if (tid < 256u) table[tid] = lut[tid];
+
+    const uint splits = 10u, rounds = 160u / ffn_sgs, k_step = 2u * splits;
+    const uint r = lane & 15u, half_base = lane & 16u, prev_lane = half_base | ((r - 1u) & 15u);
+    const uint nc = static_nc, fb = static_fine_bits, stride = nc / 2u + 8u * fb;
+    RingRowPlan rp{};
+    if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+
+    uint job = sg, j = job / splits;
+    TileRowRate row = rr_u[group * 8u + j]; // at most 32 SGs, so the first round only holds Up rows 0-3
+    device const uint *base = pay_u + row.word_offset;
+    uint k = 2u * (job % splits) + (lane >> 4);
+    device const uint *cur_t = base + k * stride;
+    RawTileWords cur{};
+    load_tile_raw(cur_t, r, nc, fb, rp, cur);
+    exact_load_x(x, sin_u, x_sm, sg, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t = 0u; t < rounds; ++t) {
+        if (!ffn_same_in && 2u * t == rounds) { // 20 SGs only: rounds 0-3 are Up, 4-7 are Gate
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            exact_load_x(x, sin_g, x_sm, sg, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float delta = row.fine_delta;
+        const uint njob = job + ffn_sgs;
+        device const uint *nbase = base;
+        uint nk = 0u;
+        if (t + 1u < rounds) {
+            j = njob / splits;
+            row = j < 8u ? rr_u[group * 8u + j] : rr_g[group * 8u + j - 8u];
+            nbase = (j < 8u ? pay_u : pay_g) + row.word_offset;
+            nk = 2u * (njob % splits) + (lane >> 4);
+        }
+        GemvRowAcc ra = gemv_row_acc_zero();
+        for (; k < tiles_per_row; ) {
+            uint kn = k + k_step;
+            device const uint *nxt_t = base;
+            RawTileWords nxt{};
+            if (kn < tiles_per_row) {
+                nxt_t = base + kn * stride;
+                load_tile_raw(nxt_t, r, nc, fb, rp, nxt);
+            } else if (ffn_order == 2u && t + 1u < rounds) {
+                nxt_t = nbase + nk * stride;
+                load_tile_raw(nxt_t, r, nc, fb, rp, nxt);
+            }
+            threadgroup const float4 *xp = x_sm4 + 4u * k;
+            float4 xv[4] = {xp[0], xp[1], xp[2], xp[3]};
+            eval_tile_raw_acc_f32<false>(cur_t, cur, lut_tg, r, half_base, prev_lane, nc, fb, true, delta, rp,
+                                         lut_shift, lut_mask, nullptr, nullptr, xv, ra);
+            cur_t = nxt_t; cur = nxt; k = kn;
+        }
+        float acc = gemv_row_acc_finish(ra, fb, true, delta);
+        acc += simd_shuffle_xor(acc, 16u);
+        if (lane < 16u) partial[job][r] = acc;
+        job = njob; base = nbase; k = nk;
+        if (ffn_order != 2u && t + 1u < rounds) {
+            cur_t = base + k * stride;
+            load_tile_raw(cur_t, r, nc, fb, rp, cur);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < 16u && lane < 16u) {
+        float sum = 0.0f;
+        for (uint i = sg * splits; i < sg * splits + splits; ++i) sum += partial[i][r];
+        uint o = group * 128u + 16u * (sg & 7u) + r;
+        act[16u * sg + r] = sum * (sg < 8u ? sc_u[o] : sc_g[o]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0u) return;
+    float4 u(act[lane], act[lane + 32u], act[lane + 64u], act[lane + 96u]);
+    float4 g(act[lane + 128u], act[lane + 160u], act[lane + 192u], act[lane + 224u]);
+    u = exact_fwht128(u, lane);
+    g = exact_fwht128(g, lane);
+    float4 y = exact_swiglu(g, u, load_fwht128_signs(sout_g, group * 128u, lane),
+                            load_fwht128_signs(sout_u, group * 128u, lane));
+    for (uint q = 0u; q < 4u; ++q) h[group * 128u + lane + 32u * q] = y[q];
+}
+
+
 kernel void gemv_f32_opt_rot_in(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
                                 device const uint4 *lut_half2 [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
                                 device const float *x [[buffer(4)]], device const uchar *in_signs [[buffer(5)]],

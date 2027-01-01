@@ -157,7 +157,7 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
             CHECK(norm > 0 && err < 1e-8 * norm, "rotated decode relative L2");
             worst = std::max(worst, std::sqrt(err / norm));
         }
-        if (sweep && c.n == 9728) {
+        if (c.n == 9728) {
             // Independent gate payload and output rotation, with the same input signs as Up.
             ftq_tensor gate = tv;
             std::vector<uint32_t> gate_data(data.size());
@@ -175,6 +175,29 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
             const float *src = x.data() + c.k; // ref holds the last Up output.
             CHECK(ftq_metal_test::sync_linear_f32(ctx, w, wg, 1, src, single.data(),
                   FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16, &ep) == FTQ_OK, "rotated SwiGLU");
+            // Two-token decode retains the separate GEMVs and the safe-math epilogue.
+            // The single-token fusion must preserve both intermediate reduction trees.
+            ftq_ctx_info device{};
+            ftq_ctx_info_init(&device);
+            CHECK(ftq_ctx_get_info(ctx, &device) == FTQ_OK, "SwiGLU device");
+            if (std::strcmp(device.device_name, "Apple M5 Ultra") == 0) {
+                for (bool shared : {true, false}) {
+                    std::vector<uint8_t> gate_in(in);
+                    if (!shared) {
+                        ftq_weight_destroy(wg);
+                        gate_in[0] ^= 0xa5u;
+                        gate.signs_in = gate_in.data();
+                        CHECK(ftq_weight_bind(ctx, &bd, &wg) == FTQ_OK, "different Gate signs");
+                    }
+                    CHECK(ftq_metal_test::sync_linear_f32(ctx, w, wg, 2, x.data(), y.data(),
+                          FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16, &ep) == FTQ_OK, "SwiGLU reference");
+                    std::vector<float> actual(c.n);
+                    CHECK(ftq_metal_test::sync_linear_f32(ctx, w, wg, 1, src, actual.data(),
+                          FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16, &ep) == FTQ_OK, "SwiGLU single");
+                    CHECK(!std::memcmp(actual.data(), y.data() + c.n, c.n * sizeof(float)), "SwiGLU bit parity");
+                }
+                gate.signs_in = in.data();
+            }
             ftq_weight_destroy(wg);
             std::vector<float> g(c.n);
             CHECK(ftq_test::cpu_gemv_f32(&gate, src, g.data(), nullptr) == FTQ_OK, "gate CPU");

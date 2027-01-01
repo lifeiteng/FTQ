@@ -393,6 +393,27 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
             w->gemv_f32_opt_rot_in = wide;
             w->rot_tile_rows = rows;
             w->rot_threads = 32u * sgs;
+            if (n == 9728 && k == 2560) {
+                for (bool shared : {false, true}) {
+                    const bool low = w->fmt.rate_q3 < 48;
+                    const uint32_t groups = low && shared ? 32u : 20u;
+                    const uint32_t order = low && !shared ? 1u : 2u;
+                    NSNumber *ffn_key = @(rot_key.unsignedLongLongValue | (uint64_t(1 + shared) << 56));
+                    Pipeline ffn = c->rotGemvCache[ffn_key];
+                    if (!ffn) {
+                        MTLFunctionConstantValues *v = make_constants(false);
+                        [v setConstantValue:&order type:MTLDataTypeUInt atIndex:10];
+                        [v setConstantValue:&shared type:MTLDataTypeBool atIndex:12];
+                        [v setConstantValue:&groups type:MTLDataTypeUInt atIndex:13];
+                        ffn = pipeline(c, c->libraryFast, @"gemv_swiglu_rot", v);
+                        if (ffn) c->rotGemvCache[ffn_key] = ffn;
+                    }
+                    if (ffn && ffn.threadExecutionWidth == 32 && ffn.maxTotalThreadsPerThreadgroup >= 32u * groups &&
+                        ffn.staticThreadgroupMemoryLength + k * sizeof(float) <= c->device.maxThreadgroupMemoryLength) {
+                        w->rot_swiglu[shared] = ffn;
+                    }
+                }
+            }
         }
     }
     const uint32_t split_min_n = (c->gpuCores < 64u) ? 512u : 1024u;

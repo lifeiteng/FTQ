@@ -4179,6 +4179,40 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
             return FTQ_OK;
         }
 
+        // Keep the same ten reduction chains per tile as the standalone rotated GEMV.
+        if (batch == 1 && exec_mode != FTQ_EXEC_PREFILL && dual && glu_op == FTQ_GLU_SWIGLU &&
+            !any_pt && !xy_overlap && rb.kind == FTQ_BIAS_NONE && rgb.kind == FTQ_BIAS_NONE &&
+            w->rot_swiglu[same_rot] && w_gate->rot_swiglu[same_rot] &&
+            w->fmt.rate_q3 == w_gate->fmt.rate_q3 && w->lut_hash == w_gate->lut_hash) {
+            const auto *u = w;
+            const auto *g = w_gate;
+            auto p = w->rot_swiglu[same_rot];
+            const uint32_t groups = w->fmt.rate_q3 < 48 && same_rot ? 32u : 20u;
+            bool owned = false;
+            bool concurrent = false;
+            Encoder e = br::acquire_encoder(ctx, cmd, &owned, &concurrent);
+            if (!e) return FTQ_ERROR_BACKEND;
+            [e setComputePipelineState:p];
+            [e setBuffer:u->payload offset:u->payload_offset_bytes atIndex:0];
+            [e setBuffer:u->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:u->lutHalf2 offset:0 atIndex:2];
+            [e setBuffer:u->scales offset:0 atIndex:3];
+            [e setBuffer:bx offset:off_x atIndex:4];
+            [e setBuffer:u->inSigns offset:u->inSignsOffset atIndex:5];
+            [e setBuffer:u->outSigns offset:u->outSignsOffset atIndex:6];
+            [e setBuffer:g->payload offset:g->payload_offset_bytes atIndex:7];
+            [e setBuffer:g->tile_row_rates offset:0 atIndex:8];
+            [e setBuffer:g->scales offset:0 atIndex:9];
+            [e setBuffer:g->inSigns offset:g->inSignsOffset atIndex:10];
+            [e setBuffer:g->outSigns offset:g->outSignsOffset atIndex:11];
+            [e setBuffer:by offset:off_y atIndex:12];
+            [e setThreadgroupMemoryLength:cols * sizeof(float) atIndex:0];
+            [e dispatchThreadgroups:MTLSizeMake(out_rows / 128u, 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(32u * groups, 1u, 1u)];
+            if (owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
         /* Fused post-FWHT + epilogue path for rot_out dense ops (skips intermediate fwht128 crop + apply). */
         if (!any_pt && rot_out && packed_ok && pc_ok && (!is_packed || (out_rows % 128u) == 0u)) {
             const uint32_t ld_ru = wa.out_signs ? wa.pr : wa.fmt.rows;
