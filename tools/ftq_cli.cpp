@@ -14,7 +14,8 @@ static void usage() {
     printf("ftq-cli v%s — Flexible Trellis Quantization CLI\n", ftq_version_string());
     printf("Usage:\n");
     printf("  ftq-cli info                         Show CPU ISA and full 57-rate 1.0..8.0 bpw table\n");
-    printf("  ftq-cli bench <rows> <cols> <bpw> [--rot]   Encode/decode/GEMV quick benchmark on synthetic uniform weights\n");
+    printf("  ftq-cli bench <rows> <cols> <bpw> [--rot] [--e2m1] [--lut-id <id>] [--refine <n>]\n");
+    printf("                                       Encode/decode/GEMV quick benchmark on synthetic uniform weights\n");
 }
 
 int main(int argc, char **argv) {
@@ -41,8 +42,33 @@ int main(int argc, char **argv) {
                 return 1;
             }
             bool enable_rot = false;
+            bool use_e2m1 = false;
+            uint16_t explicit_lut_id = 0u;
+            int refine_override = -1;
             for (int ai = 5; ai < argc; ++ai) {
                 if (std::strcmp(argv[ai], "--rot") == 0) enable_rot = true;
+                else if (std::strcmp(argv[ai], "--e2m1") == 0) use_e2m1 = true;
+                else if (std::strcmp(argv[ai], "--lut-id") == 0 && ai + 1 < argc) {
+                    const char *arg = argv[++ai];
+                    char *end = nullptr;
+                    errno = 0;
+                    unsigned long v = std::strtoul(arg, &end, 10);
+                    if (errno != 0 || !end || *end != '\0' || arg[0] == '-' || v > 65535ul) {
+                        fprintf(stderr, "Invalid --lut-id: must be an integer in [0..65535]\n");
+                        return 1;
+                    }
+                    explicit_lut_id = (uint16_t)v;
+                } else if (std::strcmp(argv[ai], "--refine") == 0 && ai + 1 < argc) {
+                    const char *arg = argv[++ai];
+                    char *end = nullptr;
+                    errno = 0;
+                    long v = std::strtol(arg, &end, 10);
+                    if (errno != 0 || !end || *end != '\0' || v < 0l || v > 1024l) {
+                        fprintf(stderr, "Invalid --refine: must be an integer in [0..1024]\n");
+                        return 1;
+                    }
+                    refine_override = (int)v;
+                }
             }
             uint32_t R = (uint32_t)r_in;
             uint32_t C = (uint32_t)c_in;
@@ -54,8 +80,14 @@ int main(int argc, char **argv) {
                 s ^= s << 13; s ^= s >> 7; s ^= s << 17;
                 v = ((s >> 40) / 16777216.0f - 0.5f) * 2.0f;
             }
+            ftq_encode_opts opts{};
+            ftq_encode_opts_init(&opts);
+            opts.quality = FTQ_QUALITY_BALANCED;
+            if (refine_override >= 0) opts.refine_iters = (uint32_t)refine_override;
+            const uint8_t lkind = use_e2m1 ? FTQ_LUT_E2M1_1024 : FTQ_LUT_DEFAULT;
             auto t0 = std::chrono::steady_clock::now();
-            auto enc = ftq::encode_f32(W.data(), R, C, q3, enable_rot ? FTQ_FLAG_ROT_BOTH_128 : 0u, FTQ_QUALITY_BALANCED, &pool);
+            auto enc = ftq::encode_f32(W.data(), R, C, q3, enable_rot ? FTQ_FLAG_ROT_BOTH_128 : 0u,
+                                       FTQ_QUALITY_BALANCED, &pool, &opts, lkind, FTQ_SCALE_FP16, explicit_lut_id);
             auto t1 = std::chrono::steady_clock::now();
             auto tv = enc.view();
             auto ctx = ftq::Context::create_cpu(4u);
@@ -96,8 +128,8 @@ int main(int argc, char **argv) {
             double enc_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             double dec_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
             double gemv_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-            printf("FTQ %ux%u @ %.3f bpw (q3=%u): SNR = %.3f dB | payload = %zu B | enc=%.2f ms dec=%.2f ms gemv=%.2f ms (|y0-ref|=%.2e)\n",
-                   R, C, q3 / 8.0, q3, 10.0 * std::log10(sig / (err + 1e-30)),
+            printf("FTQ %ux%u @ %.3f bpw (q3=%u, lut_kind=%u, lut_id=%u): SNR = %.3f dB | payload = %zu B | enc=%.2f ms dec=%.2f ms gemv=%.2f ms (|y0-ref|=%.2e)\n",
+                   R, C, q3 / 8.0, q3, enc.fmt.lut_kind, enc.fmt.lut_id, 10.0 * std::log10(sig / (err + 1e-30)),
                    enc.payload.size(), enc_ms, dec_ms, gemv_ms, std::fabs(y_got - y_ref));
             return 0;
         }

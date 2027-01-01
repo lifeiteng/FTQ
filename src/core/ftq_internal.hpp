@@ -359,9 +359,11 @@ struct PairLutF32 {
     float    a[FTQ_LUT_MAX_ENTRIES];
     float    b[FTQ_LUT_MAX_ENTRIES];
     alignas(16) float ab[FTQ_LUT_MAX_ENTRIES * 2];
+    alignas(16) uint8_t e2m1_packed[FTQ_LUT_MAX_ENTRIES];
     uint32_t shift;    /* 21 for 1024 entries, 22 for 512 entries */
     uint32_t mask;     /* 1023 or 511 */
     uint32_t entries;  /* 1024 or 512 */
+    uint32_t is_e2m1;  /* 1 when e2m1_packed holds 1024 packed E2M1 pairs */
 };
 
 /* Extract 16-bit MSB-first state ending at `end_bit` (1-based) in a tail-biting ring of
@@ -611,6 +613,8 @@ static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_pt
     if (!src || M == 0u) return;
     if (is_lut_e2m1(lut_kind)) {
         const uint8_t *p = static_cast<const uint8_t *>(src);
+        std::memcpy(out.e2m1_packed, p, M);
+        out.is_e2m1 = 1u;
         for (uint32_t m = 0; m < M; m++) {
             out.a[m] = kE2M1DyadicLevelsF32[p[m] & 7u];
             out.b[m] = kE2M1DyadicLevelsF32[(p[m] >> 4u) & 7u];
@@ -646,6 +650,7 @@ inline const PairLutF32 *builtin_pair_lut(uint8_t kind, uint16_t lut_id = FTQ_LU
         PairLutF32 e2m1_r165;
         PairLutF32 e2m1_p1_rot;
         PairLutF32 e2m1_p1_unrot;
+        PairLutF32 e2m1_p1_rot_lo;
         Tables() {
             for (uint8_t k = 0; k <= FTQ_LUT_E2M1_1024; ++k)
                 resolve_lut_f32_from_raw(k, nullptr, gauss[k], FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1);
@@ -653,6 +658,7 @@ inline const PairLutF32 *builtin_pair_lut(uint8_t kind, uint16_t lut_id = FTQ_LU
             resolve_lut_f32_from_raw(FTQ_LUT_E2M1_1024, nullptr, e2m1_r165, FTQ_LUT_ID_E2M1_R165, FTQ_LUT_VER_V1);
             resolve_lut_f32_from_raw(FTQ_LUT_E2M1_1024, nullptr, e2m1_p1_rot, FTQ_LUT_ID_E2M1_P1_ROT, FTQ_LUT_VER_V1);
             resolve_lut_f32_from_raw(FTQ_LUT_E2M1_1024, nullptr, e2m1_p1_unrot, FTQ_LUT_ID_E2M1_P1_UNROT, FTQ_LUT_VER_V1);
+            resolve_lut_f32_from_raw(FTQ_LUT_E2M1_1024, nullptr, e2m1_p1_rot_lo, FTQ_LUT_ID_E2M1_P1_ROT_LO, FTQ_LUT_VER_V1);
         }
     };
     static const Tables tables;
@@ -665,6 +671,7 @@ inline const PairLutF32 *builtin_pair_lut(uint8_t kind, uint16_t lut_id = FTQ_LU
         if (lut_id == FTQ_LUT_ID_E2M1_R165) return &tables.e2m1_r165;
         if (lut_id == FTQ_LUT_ID_E2M1_P1_ROT) return &tables.e2m1_p1_rot;
         if (lut_id == FTQ_LUT_ID_E2M1_P1_UNROT) return &tables.e2m1_p1_unrot;
+        if (lut_id == FTQ_LUT_ID_E2M1_P1_ROT_LO) return &tables.e2m1_p1_rot_lo;
     }
     return nullptr;
 }
@@ -679,6 +686,15 @@ static inline void resolve_lut_f32(const ftq_tensor *t, PairLutF32 &out_lut) {
     }
     resolve_lut_f32_from_raw(t->fmt.lut_kind, t->lut, out_lut, t->fmt.lut_id, t->fmt.lut_version);
 }
+
+struct ResolvedI8Lut {
+    int8_t   a[FTQ_LUT_MAX_ENTRIES];
+    int8_t   b[FTQ_LUT_MAX_ENTRIES];
+    uint32_t shift;
+    uint32_t mask;
+    uint32_t max_abs;
+    uint32_t valid;
+};
 
 void resolve_lut_i8(const ftq_tensor *t, int8_t out_a[FTQ_LUT_MAX_ENTRIES],
                     int8_t out_b[FTQ_LUT_MAX_ENTRIES], uint32_t *out_shift, uint32_t *out_mask);
@@ -914,7 +930,8 @@ struct KernelTable {
                                      uint32_t i8_shift, uint32_t i8_mask,
                                      int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
                                      uint32_t valid_rows, uint32_t valid_cols,
-                                     uint16_t *out_absmax_mask);
+                                     uint16_t *out_absmax_mask,
+                                     const uint8_t *e2m1_packed);
     void (*quantize_row_absmax_i8)(const float *src, int8_t *dst, uint32_t cols, float *out_scale);
     void (*fwht128_cols_f32)(float *data, uint32_t n_row_blocks, uint32_t col_begin, uint32_t col_end,
                              size_t row_stride_floats, const uint8_t *packed_signs, int pre_sign);
@@ -1050,6 +1067,7 @@ static inline ftq_status exec_from_cmd(const ftq_cmd *cmd, ftq_exec *out) {
 struct CpuWeightData {
     ftq_tensor      tensor;
     const PairLutF32 *lut;
+    ResolvedI8Lut   i8_lut;
     uint32_t        padded_rows;
     uint32_t        padded_cols;
     uint32_t        caps;
@@ -1063,13 +1081,16 @@ ftq_status validate_gather_tensor(const ftq_tensor *t, const int32_t *ids, uint3
 ftq_status cpu_linear_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
                            const ftq_tensor *w_gate, const PairLutF32 *w_gate_lut,
                            const ftq_linear_op *op, const ftq_cmd *cmd,
-                           bool validate_tensors);
+                           bool validate_tensors,
+                           const ResolvedI8Lut *w_i8_lut = nullptr,
+                           const ResolvedI8Lut *w_gate_i8_lut = nullptr);
 ftq_status cpu_get_rows_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
                              const ftq_get_rows_op *op, const ftq_cmd *cmd,
                              bool validate_tensor);
 ftq_status cpu_decode_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
                            const ftq_decode_op *op, const ftq_cmd *cmd,
-                           bool validate_tensor);
+                           bool validate_tensor,
+                           const ResolvedI8Lut *w_i8_lut = nullptr);
 ftq_status cpu_fwht128_impl(const ftq_fwht128_op *op);
 ftq_status cpu_quantize_act_impl(const ftq_quantize_act_op *op);
 ftq_status cpu_op_check_impl(const ftq_op_check_arg *arg, ftq_op_requirements *out_req);

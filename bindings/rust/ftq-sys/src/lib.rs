@@ -73,11 +73,13 @@ pub const FTQ_FLAG_ROW_TILE: u32 = 1 << 4;
 pub const FTQ_FLAG_PASSTHROUGH: u32 = 1 << 5;
 pub const FTQ_HAS_ROW_TILE: u32 = 1;
 pub const FTQ_HAS_PASSTHROUGH: u32 = 1;
+pub const FTQ_HAS_PACKED_E2M1_LUT: u32 = 1;
 
 pub const FTQ_LUT_INT8_1024: u8 = 0;
 pub const FTQ_LUT_INT8_512: u8 = 1;
 pub const FTQ_LUT_FP16_1024: u8 = 2;
 pub const FTQ_LUT_FP16_512: u8 = 3;
+pub const FTQ_LUT_E2M1_1024: u8 = 4;
 pub const FTQ_LUT_DEFAULT: u8 = 0xFF;
 pub const FTQ_DEFAULT_REFINE_ITERS: u32 = 32;
 pub const FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3: u16 = 44;
@@ -92,9 +94,46 @@ pub const fn ftq_default_lut_kind(rate_q3: u16) -> u8 {
 
 pub const FTQ_LUT_ID_CUSTOM: u16 = 0;
 pub const FTQ_LUT_ID_GAUSS_FIB: u16 = 1;
+pub const FTQ_LUT_ID_E2M1_S150: u16 = 2;
+pub const FTQ_LUT_ID_E2M1_R165: u16 = 3;
+pub const FTQ_LUT_ID_E2M1_P1_ROT: u16 = 4;
+pub const FTQ_LUT_ID_E2M1_P1_UNROT: u16 = 5;
+pub const FTQ_LUT_ID_E2M1_P1_ROT_LO: u16 = 6;
 
 pub const FTQ_LUT_VER_CUSTOM: u16 = 0;
 pub const FTQ_LUT_VER_V1: u16 = 1;
+
+pub const fn ftq_default_lut_id(lut_kind: u8, flags: u32, rate_q3: u16) -> u16 {
+    if (flags & FTQ_FLAG_CUSTOM_LUT) != 0 {
+        return FTQ_LUT_ID_CUSTOM;
+    }
+    if lut_kind == FTQ_LUT_E2M1_1024 {
+        if (flags & (FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128)) != 0 {
+            return if rate_q3 > 0 && rate_q3 <= 18 {
+                FTQ_LUT_ID_E2M1_P1_ROT_LO
+            } else {
+                FTQ_LUT_ID_E2M1_P1_ROT
+            };
+        }
+        return FTQ_LUT_ID_E2M1_P1_UNROT;
+    }
+    FTQ_LUT_ID_GAUSS_FIB
+}
+
+#[inline]
+pub fn ftq_format_set_lut_kind(fmt: &mut ftq_format, lut_kind: u8) {
+    if (fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0 {
+        return;
+    }
+    fmt.lut_kind = lut_kind;
+    if (fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0 {
+        fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+        fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+    } else {
+        fmt.lut_id = ftq_default_lut_id(lut_kind, fmt.flags, fmt.rate_q3);
+        fmt.lut_version = FTQ_LUT_VER_V1;
+    }
+}
 
 pub const FTQ_SCALE_FP16: u8 = 0;
 pub const FTQ_SCALE_FP32: u8 = 1;
@@ -1475,8 +1514,26 @@ pub unsafe fn ftq_encode_opts_init(opts: *mut ftq_encode_opts) {
 }
 
 #[inline]
-pub fn ftq_format_is_passthrough(fmt: &ftq_format) -> bool {
+pub const fn ftq_format_is_passthrough(fmt: &ftq_format) -> bool {
     (fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0
+}
+
+#[inline]
+pub const fn ftq_format_resolve_lut(fmt: &mut ftq_format) {
+    if ftq_format_is_passthrough(fmt) {
+        return;
+    }
+    if (fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0 {
+        fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+        fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+        return;
+    }
+    if fmt.lut_id == FTQ_LUT_ID_CUSTOM {
+        fmt.lut_id = ftq_default_lut_id(fmt.lut_kind, fmt.flags, fmt.rate_q3);
+    }
+    if fmt.lut_version == FTQ_LUT_VER_CUSTOM {
+        fmt.lut_version = FTQ_LUT_VER_V1;
+    }
 }
 
 #[inline]
@@ -1746,6 +1803,7 @@ extern "C" {
     pub fn ftq_builtin_lut_int8_512() -> *const i8;
     pub fn ftq_builtin_lut_fp16_1024() -> *const u16;
     pub fn ftq_builtin_lut_fp16_512() -> *const u16;
+    pub fn ftq_builtin_lut_e2m1_1024() -> *const u8;
     pub fn ftq_builtin_lut_resolve(lut_kind: u8, lut_id: u16, lut_version: u16) -> *const c_void;
     pub fn ftq_builtin_lut_int8_scale() -> f32;
     pub fn ftq_lut_byte_size(lut_kind: u8) -> usize;
@@ -1851,5 +1909,76 @@ mod tests {
         assert_eq!(size_of::<ftq_row_meta>(), 16);
         assert_eq!(size_of::<ftq_moe_class_desc>(), 32);
         assert_eq!(size_of::<ftq_part_shape>(), 8);
+    }
+
+    #[test]
+    fn e2m1_lut_constants_and_resolution() {
+        assert_eq!(FTQ_HAS_PACKED_E2M1_LUT, 1);
+        assert_eq!(FTQ_LUT_E2M1_1024, 4);
+        assert_eq!(FTQ_LUT_ID_E2M1_S150, 2);
+        assert_eq!(FTQ_LUT_ID_E2M1_R165, 3);
+        assert_eq!(FTQ_LUT_ID_E2M1_P1_ROT, 4);
+        assert_eq!(FTQ_LUT_ID_E2M1_P1_UNROT, 5);
+        assert_eq!(FTQ_LUT_ID_E2M1_P1_ROT_LO, 6);
+
+        assert_eq!(
+            ftq_default_lut_id(FTQ_LUT_E2M1_1024, FTQ_FLAG_CUSTOM_LUT | FTQ_FLAG_ROT_IN_128, 16),
+            FTQ_LUT_ID_CUSTOM
+        );
+        assert_eq!(ftq_default_lut_id(FTQ_LUT_E2M1_1024, 0, 16), FTQ_LUT_ID_E2M1_P1_UNROT);
+        assert_eq!(
+            ftq_default_lut_id(FTQ_LUT_E2M1_1024, FTQ_FLAG_ROT_IN_128, 18),
+            FTQ_LUT_ID_E2M1_P1_ROT_LO
+        );
+        assert_eq!(
+            ftq_default_lut_id(FTQ_LUT_E2M1_1024, FTQ_FLAG_ROT_OUT_128, 19),
+            FTQ_LUT_ID_E2M1_P1_ROT
+        );
+        assert_eq!(
+            ftq_default_lut_id(FTQ_LUT_E2M1_1024, FTQ_FLAG_ROT_BOTH_128, 0),
+            FTQ_LUT_ID_E2M1_P1_ROT
+        );
+        assert_eq!(ftq_default_lut_id(FTQ_LUT_INT8_1024, FTQ_FLAG_ROT_IN_128, 16), FTQ_LUT_ID_GAUSS_FIB);
+
+        const RESOLVED_LO: ftq_format = {
+            let mut f = ftq_format {
+                struct_size: FTQ1_WIRE_FORMAT_SIZE,
+                abi_version: FTQ_ABI_VERSION,
+                rows: 128,
+                cols: 128,
+                flags: FTQ_FLAG_ROT_IN_128,
+                rate_q3: 16,
+                lut_kind: FTQ_LUT_E2M1_1024,
+                scale_kind: FTQ_SCALE_FP16,
+                fine_delta: 0.0,
+                lut_id: 0,
+                lut_version: 0,
+            };
+            ftq_format_resolve_lut(&mut f);
+            f
+        };
+        assert_eq!(RESOLVED_LO.lut_id, FTQ_LUT_ID_E2M1_P1_ROT_LO);
+        assert_eq!(RESOLVED_LO.lut_version, FTQ_LUT_VER_V1);
+
+        let mut custom = RESOLVED_LO;
+        custom.flags |= FTQ_FLAG_CUSTOM_LUT;
+        ftq_format_resolve_lut(&mut custom);
+        assert_eq!(custom.lut_id, FTQ_LUT_ID_CUSTOM);
+        assert_eq!(custom.lut_version, FTQ_LUT_VER_CUSTOM);
+
+        unsafe {
+            assert_eq!(ftq_lut_byte_size(FTQ_LUT_E2M1_1024), 1024);
+            let p_default = ftq_builtin_lut_e2m1_1024();
+            assert!(!p_default.is_null());
+            let p_id1 = ftq_builtin_lut_resolve(FTQ_LUT_E2M1_1024, FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1)
+                as *const u8;
+            assert_eq!(p_default, p_id1);
+            for lid in FTQ_LUT_ID_GAUSS_FIB..=FTQ_LUT_ID_E2M1_P1_ROT_LO {
+                let p = ftq_builtin_lut_resolve(FTQ_LUT_E2M1_1024, lid, FTQ_LUT_VER_V1) as *const u8;
+                assert!(!p.is_null(), "lut_id {} returned null", lid);
+                let slice = core::slice::from_raw_parts(p, 1024);
+                assert!(slice.iter().all(|&b| (b & 0x88) == 0));
+            }
+        }
     }
 }

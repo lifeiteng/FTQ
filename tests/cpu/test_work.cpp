@@ -197,6 +197,79 @@ static void projections(ftq_ctx *ctx, uint32_t experts) {
     ftq_weight_destroy(w);
 }
 
+static void custom_lut_dequant_i8(ftq_ctx *ctx, uint8_t lut_kind) {
+    ftq_format fmt{};
+    ftq_format_init(&fmt, 16u, 128u, 16u);
+    fmt.flags = FTQ_FLAG_CUSTOM_LUT;
+    fmt.lut_kind = lut_kind;
+    fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+    fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+    fmt.scale_kind = FTQ_SCALE_FP16;
+
+    std::vector<uint8_t> payload(16u * 8u * 4u, 0x5Au);
+    std::vector<uint8_t> scales(16u * 2u, 0u);
+    for (size_t r = 0; r < 16u; ++r) scales[2u * r + 1u] = 0x3Cu; /* 1.0 in FP16 */
+
+    const size_t lut_bytes = ftq_lut_byte_size(lut_kind);
+    REQUIRE(lut_bytes > 0u);
+    std::vector<uint8_t> clut(lut_bytes, 0u);
+    if (lut_kind == FTQ_LUT_E2M1_1024) {
+        for (size_t i = 0; i < lut_bytes; ++i) {
+            clut[i] = static_cast<uint8_t>((i & 7u) | (((i + 3u) & 7u) << 4u));
+        }
+    } else {
+        for (size_t i = 0; i < lut_bytes; ++i) {
+            clut[i] = static_cast<uint8_t>((i * 7u + 5u) & 0x7Fu);
+        }
+    }
+
+    ftq_tensor view{};
+    view.fmt = fmt;
+    view.payload = payload.data();
+    view.payload_bytes = payload.size();
+    view.scales = scales.data();
+    view.scales_bytes = scales.size();
+    view.lut = clut.data();
+    REQUIRE(ftq_tensor_validate(&view) == FTQ_OK);
+
+    ftq_weight_bind_desc bdesc{};
+    ftq_weight_bind_desc_init(&bdesc);
+    bdesc.flags = FTQ_BIND_FROM_HOST_TENSOR;
+    bdesc.host_tensor = &view;
+    ftq_weight *w = nullptr;
+    REQUIRE(ftq_weight_bind(ctx, &bdesc, &w) == FTQ_OK);
+
+    float decoded[16 * 128]{};
+    int8_t q8[16 * 128]{};
+    float row_scales[16]{};
+
+    ftq_decode_op dec_f32{};
+    ftq_decode_op_init(&dec_f32);
+    dec_f32.domain = FTQ_DOMAIN_STORED;
+    dec_f32.dst_dtype = FTQ_DTYPE_F32;
+    dec_f32.dst = ftq_buf_ptr(decoded, sizeof(decoded));
+    REQUIRE(ftq_decode(ctx, nullptr, w, &dec_f32) == FTQ_OK);
+
+    ftq_decode_op dec_i8{};
+    ftq_decode_op_init(&dec_i8);
+    dec_i8.domain = FTQ_DOMAIN_STORED;
+    dec_i8.dst_dtype = FTQ_DTYPE_I8;
+    dec_i8.dst = ftq_buf_ptr(q8, sizeof(q8));
+    dec_i8.dst_scales = ftq_buf_ptr(row_scales, sizeof(row_scales));
+    REQUIRE(ftq_decode(ctx, nullptr, w, &dec_i8) == FTQ_OK);
+    for (int i = 0; i < 16 * 128; ++i) {
+        REQUIRE(std::abs(decoded[i] - float(q8[i]) * row_scales[i / 128]) < 1e-6f);
+    }
+
+    const ftq_test_snapshot warm;
+    for (int i = 0; i < repeats; ++i) {
+        REQUIRE(ftq_decode(ctx, nullptr, w, &dec_i8) == FTQ_OK);
+    }
+    REQUIRE(warm.delta(FTQ_TEST_LUT) == 0);
+    REQUIRE(warm.steady("custom LUT dequant_i8"));
+    ftq_weight_destroy(w);
+}
+
 int main() {
     ftq_ctx *ctx = nullptr;
     const ftq_test_snapshot start;
@@ -209,5 +282,7 @@ int main() {
     if (std::getenv("FTQ_TEST_LARGE_TABLE")) large_gather(ctx);
 #endif
     for (auto n : {2u, 128u}) projections(ctx, n);
+    custom_lut_dequant_i8(ctx, FTQ_LUT_E2M1_1024);
+    custom_lut_dequant_i8(ctx, FTQ_LUT_INT8_1024);
     ftq_ctx_destroy(ctx);
 }

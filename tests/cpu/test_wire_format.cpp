@@ -477,12 +477,88 @@ int ftq_test_cpu_wire(void) {
     /* 7. Native Packed E2M1 FP4 LUT (1024-byte FTQ_LUT_E2M1_1024) wire, built-in IDs, custom/fit & malformed rejection */
     {
         CHECK(ftq_lut_byte_size(FTQ_LUT_E2M1_1024) == 1024u, "FTQ_LUT_E2M1_1024 byte size == 1024");
-        CHECK(ftq_builtin_lut_e2m1_1024() != nullptr, "ftq_builtin_lut_e2m1_1024 non-null");
+        const uint8_t *gauss_e2m1 = ftq_builtin_lut_e2m1_1024();
+        CHECK(gauss_e2m1 != nullptr, "ftq_builtin_lut_e2m1_1024 non-null");
+        {
+            uint32_t code_mask = 0u;
+            for (size_t i = 0; i < 1024u; ++i) {
+                code_mask |= (1u << (gauss_e2m1[i] & 7u));
+                code_mask |= (1u << ((gauss_e2m1[i] >> 4u) & 7u));
+            }
+            CHECK(code_mask == 0xFFu, "canonical Gaussian E2M1 LUT populates all 8 codes 0..7");
+        }
+        CHECK(ftq_default_lut_id(FTQ_LUT_INT8_1024, 0u, 16u) == FTQ_LUT_ID_GAUSS_FIB,
+              "ftq_default_lut_id INT8 -> GAUSS_FIB");
+        CHECK(ftq_default_lut_id(FTQ_LUT_E2M1_1024, FTQ_FLAG_CUSTOM_LUT, 16u) == FTQ_LUT_ID_CUSTOM,
+              "ftq_default_lut_id CUSTOM_LUT -> CUSTOM");
+        CHECK(ftq_default_lut_id(FTQ_LUT_E2M1_1024, 0u, 16u) == FTQ_LUT_ID_E2M1_P1_UNROT,
+              "ftq_default_lut_id E2M1 unrot -> P1_UNROT");
+        CHECK(ftq_default_lut_id(FTQ_LUT_E2M1_1024, FTQ_FLAG_ROT_BOTH_128, 18u) == FTQ_LUT_ID_E2M1_P1_ROT_LO,
+              "ftq_default_lut_id E2M1 rot <= 2.25 bpw -> P1_ROT_LO");
+        CHECK(ftq_default_lut_id(FTQ_LUT_E2M1_1024, FTQ_FLAG_ROT_BOTH_128, 19u) == FTQ_LUT_ID_E2M1_P1_ROT,
+              "ftq_default_lut_id E2M1 rot > 2.25 bpw -> P1_ROT");
         const uint16_t e2m1_ids[] = {
             FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_ID_E2M1_S150, FTQ_LUT_ID_E2M1_R165,
-            FTQ_LUT_ID_E2M1_P1_ROT, FTQ_LUT_ID_E2M1_P1_UNROT
+            FTQ_LUT_ID_E2M1_P1_ROT, FTQ_LUT_ID_E2M1_P1_UNROT, FTQ_LUT_ID_E2M1_P1_ROT_LO
         };
-        for (uint16_t lid : e2m1_ids) {
+        const char *const expected_e2m1_sha256[6] = {
+            "038da7f341e769179453827853f8eca9121dc81a7d4b9b1e8dd257c6d3e4148e", /* lid=1 GAUSS_FIB */
+            "904bd8a7d62d89da6c4c88ee56805318160ff1852f05505d89bf1b4ac031857b", /* lid=2 S150 */
+            "10252af9ab498fe5fd473b425fee5c2c18205ab12452cb06d5cd8b07526ab37e", /* lid=3 R165 */
+            "491ddcf17d8acaf93982bc89c03034d615f41b767811cd6fc9a03110791cac76", /* lid=4 P1_ROT */
+            "05f529f5a0414bb6a873b6a96e50ffc04d29cb9953afb5c692215eac8fb5e6c7", /* lid=5 P1_UNROT */
+            "ecfb2dd64976024a97d8574c7edd7a34b9bdd641cf74906b64edddbba039dbd2"  /* lid=6 P1_ROT_LO */
+        };
+        auto sha256_1024_hex = [](const uint8_t *msg) -> std::string {
+            static const uint32_t k[64] = {
+                0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+                0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+                0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+                0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+                0x27b70a85u,0x2e1b2138u,0x4d2c6dfc, 0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+                0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+                0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+                0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+            };
+            auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); };
+            uint8_t pad[1088] = {};
+            std::memcpy(pad, msg, 1024u);
+            pad[1024] = 0x80u;
+            pad[1086] = 0x20u; /* 1024 * 8 = 8192 = 0x2000 bits big-endian */
+            uint32_t h[8] = {
+                0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+            };
+            for (size_t blk = 0u; blk < 1088u; blk += 64u) {
+                uint32_t w[64];
+                for (int i = 0; i < 16; ++i) {
+                    const uint8_t *b = pad + blk + 4 * i;
+                    w[i] = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | uint32_t(b[3]);
+                }
+                for (int i = 16; i < 64; ++i) {
+                    uint32_t s0 = rotr(w[i - 15], 7u) ^ rotr(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
+                    uint32_t s1 = rotr(w[i - 2], 17u) ^ rotr(w[i - 2], 19u) ^ (w[i - 2] >> 10u);
+                    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+                }
+                uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+                for (int i = 0; i < 64; ++i) {
+                    uint32_t S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+                    uint32_t ch = (e & f) ^ ((~e) & g);
+                    uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+                    uint32_t S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+                    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+                    uint32_t t2 = S0 + maj;
+                    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+                }
+                h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+                h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+            }
+            char out[65];
+            for (int i = 0; i < 8; ++i) std::snprintf(out + 8 * i, 9, "%08x", h[i]);
+            return std::string(out, 64u);
+        };
+        for (size_t idx = 0u; idx < 6u; ++idx) {
+            const uint16_t lid = e2m1_ids[idx];
             const auto *p = static_cast<const uint8_t *>(
                 ftq_builtin_lut_resolve(FTQ_LUT_E2M1_1024, lid, FTQ_LUT_VER_V1));
             CHECK(p != nullptr, "ftq_builtin_lut_resolve E2M1 built-in ID");
@@ -491,6 +567,8 @@ int ftq_test_cpu_wire(void) {
                 if ((p[i] & 0x88u) != 0u) sign_clean = false;
             }
             CHECK(sign_clean, "E2M1 built-in LUT has zero sign bits");
+            CHECK(sha256_1024_hex(p) == expected_e2m1_sha256[idx],
+                  "Pinned V1 E2M1 built-in 1024B LUT SHA-256 digest");
             CHECK(ftq_builtin_lut_resolve(FTQ_LUT_INT8_1024,
                                           (lid == FTQ_LUT_ID_GAUSS_FIB) ? 99u : lid,
                                           FTQ_LUT_VER_V1) == nullptr,
@@ -505,7 +583,8 @@ int ftq_test_cpu_wire(void) {
         for (uint16_t lid : e2m1_ids) {
             ftq_format ef{};
             ftq_format_init(&ef, er, ec, (lid == FTQ_LUT_ID_E2M1_P1_ROT) ? 20u : 16u);
-            ef.flags = (lid == FTQ_LUT_ID_E2M1_P1_ROT || lid == FTQ_LUT_ID_E2M1_R165) ? FTQ_FLAG_ROT_BOTH_128 : 0u;
+            ef.flags = (lid == FTQ_LUT_ID_E2M1_P1_ROT || lid == FTQ_LUT_ID_E2M1_P1_ROT_LO ||
+                        lid == FTQ_LUT_ID_E2M1_R165) ? FTQ_FLAG_ROT_BOTH_128 : 0u;
             ef.lut_kind = FTQ_LUT_E2M1_1024;
             ef.lut_id = lid;
             ef.lut_version = FTQ_LUT_VER_V1;

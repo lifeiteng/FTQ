@@ -1250,5 +1250,552 @@ int ftq_test_cpu_codec(void) {
         printf("[PASS] 14. FTQ_EXEC_* contract validation & CPU 0-ULP batch invariance verified\n");
     }
 
+    /* 15. Raw C ftq_encode_f32 / ftq_workspace_size lut_id==0 auto-resolution & custom FP16 fine_delta * rms */
+    {
+        const uint32_t R = 32u, C = 128u;
+        std::vector<float> W((size_t)R * C);
+        for (float &v : W) v = rng.grand();
+
+        struct AutoLutCase { uint16_t q3; uint32_t flags; uint16_t expected_id; };
+        const AutoLutCase cases[] = {
+            {16u, 0u,                    FTQ_LUT_ID_E2M1_P1_UNROT},
+            {16u, FTQ_FLAG_ROT_BOTH_128, FTQ_LUT_ID_E2M1_P1_ROT_LO},
+            {20u, FTQ_FLAG_ROT_BOTH_128, FTQ_LUT_ID_E2M1_P1_ROT},
+        };
+        for (const auto &ac : cases) {
+            CHECK(ftq_default_lut_id(FTQ_LUT_E2M1_1024, ac.flags, ac.q3) == ac.expected_id,
+                  "15 ftq_default_lut_id expected E2M1 ID");
+
+            ftq_format fmt_zero{}, fmt_exp{};
+            ftq_format_init(&fmt_zero, R, C, ac.q3);
+            fmt_zero.flags = ac.flags;
+            fmt_zero.lut_kind = FTQ_LUT_E2M1_1024;
+            fmt_zero.lut_id = 0u;
+            fmt_zero.lut_version = 0u;
+
+            fmt_exp = fmt_zero;
+            fmt_exp.lut_id = ac.expected_id;
+            fmt_exp.lut_version = FTQ_LUT_VER_V1;
+
+            ftq_encode_opts eopts{};
+            ftq_encode_opts_init(&eopts);
+            eopts.quality = FTQ_QUALITY_FAST;
+            eopts.refine_iters = 2u;
+
+            size_t ws_b0 = 0u, ws_a0 = 0u, ws_be = 0u, ws_ae = 0u;
+            CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &fmt_zero, &eopts, 1u, &ws_b0, &ws_a0) == FTQ_OK,
+                  "15 workspace_size auto-resolves lut_id==0");
+            CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &fmt_exp, &eopts, 1u, &ws_be, &ws_ae) == FTQ_OK &&
+                  ws_b0 == ws_be && ws_a0 == ws_ae, "15 workspace_size matches explicit lut_id");
+
+            ftq_buffer_sizes sz{};
+            CHECK(ftq_encode_sizes(&fmt_zero, nullptr, &sz) == FTQ_OK, "15 encode_sizes lut_id==0");
+            std::vector<uint8_t> ws_buf(ws_b0 + 64u);
+            void *ws_ptr = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(ws_buf.data()) + 63u) & ~uintptr_t(63u));
+            ftq_exec exec{};
+            exec.ws = ws_ptr;
+            exec.ws_bytes = ws_b0;
+            exec.n_workers = 1u;
+
+            std::vector<uint8_t> pay0(sz.payload_bytes), sc0(sz.scales_bytes);
+            std::vector<uint8_t> si0(sz.signs_in_bytes ? sz.signs_in_bytes : 1u);
+            std::vector<uint8_t> so0(sz.signs_out_bytes ? sz.signs_out_bytes : 1u);
+            ftq_encode_out out0{};
+            out0.payload = pay0.data(); out0.payload_cap = pay0.size();
+            out0.scales = sc0.data(); out0.scales_cap = sc0.size();
+            out0.signs_in = sz.signs_in_bytes ? si0.data() : nullptr; out0.signs_in_cap = sz.signs_in_bytes;
+            out0.signs_out = sz.signs_out_bytes ? so0.data() : nullptr; out0.signs_out_cap = sz.signs_out_bytes;
+
+            std::vector<uint8_t> paye(sz.payload_bytes), sce(sz.scales_bytes);
+            std::vector<uint8_t> sie(sz.signs_in_bytes ? sz.signs_in_bytes : 1u);
+            std::vector<uint8_t> soe(sz.signs_out_bytes ? sz.signs_out_bytes : 1u);
+            ftq_encode_out oute{};
+            oute.payload = paye.data(); oute.payload_cap = paye.size();
+            oute.scales = sce.data(); oute.scales_cap = sce.size();
+            oute.signs_in = sz.signs_in_bytes ? sie.data() : nullptr; oute.signs_in_cap = sz.signs_in_bytes;
+            oute.signs_out = sz.signs_out_bytes ? soe.data() : nullptr; oute.signs_out_cap = sz.signs_out_bytes;
+
+            CHECK(ftq_encode_f32(&fmt_zero, &eopts, W.data(), (ptrdiff_t)(C * sizeof(float)), &out0, &exec) == FTQ_OK,
+                  "15 ftq_encode_f32 succeeds with lut_id==0 (no CUSTOM_LUT)");
+            CHECK(ftq_encode_f32(&fmt_exp, &eopts, W.data(), (ptrdiff_t)(C * sizeof(float)), &oute, &exec) == FTQ_OK,
+                  "15 ftq_encode_f32 explicit lut_id");
+            CHECK(pay0 == paye && sc0 == sce && out0.fitted_fine_delta == oute.fitted_fine_delta,
+                  "15 ftq_encode_f32 lut_id==0 matches explicit ftq_default_lut_id bit-for-bit");
+        }
+
+        /* Custom scaled FP16_1024 LUT (0.25x scale -> st->rms ~ 0.25) must scale default fine_delta by st->rms */
+        const uint16_t *base_fp16 = ftq_builtin_lut_fp16_1024();
+        std::vector<uint16_t> scaled_fp16(FTQ_LUT_FIB1024 * 2u);
+        auto h2f = [](uint16_t h) -> float {
+            uint32_t e = (h >> 10) & 31u, m = h & 1023u;
+            uint32_t b = (e == 0u) ? 0u : (((e + 112u) << 23) | (m << 13));
+            float v = 0.0f; std::memcpy(&v, &b, sizeof(v)); return v;
+        };
+        auto f2h = [](float f) -> uint16_t {
+            if (!(f > 0.0f)) return 0u;
+            uint32_t b = 0u; std::memcpy(&b, &f, sizeof(b));
+            int32_t e = int32_t((b >> 23) & 0xFFu) - 127 + 15;
+            if (e <= 0) return 0u;
+            if (e >= 31) return 0x7BFFu;
+            return uint16_t((uint32_t(e) << 10) | ((b >> 13) & 0x3FFu));
+        };
+        for (size_t i = 0; i < scaled_fp16.size(); ++i) {
+            scaled_fp16[i] = f2h(0.25f * h2f(base_fp16[i]));
+        }
+
+        ftq_format cfmt{};
+        ftq_format_init(&cfmt, R, C, FTQ_BPW_3_000);
+        cfmt.flags = FTQ_FLAG_CUSTOM_LUT | FTQ_FLAG_ROT_BOTH_128;
+        cfmt.lut_kind = FTQ_LUT_FP16_1024;
+        cfmt.lut_id = FTQ_LUT_ID_CUSTOM;
+        cfmt.lut_version = FTQ_LUT_VER_CUSTOM;
+        cfmt.fine_delta = 0.0f;
+
+        ftq_buffer_sizes csz{};
+        CHECK(ftq_encode_sizes(&cfmt, nullptr, &csz) == FTQ_OK, "15 custom FP16 encode_sizes");
+        std::vector<uint8_t> cpay(csz.payload_bytes), csc(csz.scales_bytes);
+        std::vector<uint8_t> csi(csz.signs_in_bytes), cso(csz.signs_out_bytes);
+        ftq_encode_opts copts{};
+        ftq_encode_opts_init(&copts);
+        copts.quality = FTQ_QUALITY_FAST;
+        copts.refine_iters = 1u;
+        copts.fit_custom_lut = 0u;
+        ftq_encode_out cout{};
+        cout.payload = cpay.data(); cout.payload_cap = cpay.size();
+        cout.scales = csc.data(); cout.scales_cap = csc.size();
+        cout.lut_out = scaled_fp16.data(); cout.lut_cap = scaled_fp16.size() * sizeof(uint16_t);
+        cout.signs_in = csi.data(); cout.signs_in_cap = csi.size();
+        cout.signs_out = cso.data(); cout.signs_out_cap = cso.size();
+        CHECK(ftq_encode_f32(&cfmt, &copts, W.data(), (ptrdiff_t)(C * sizeof(float)), &cout, nullptr) == FTQ_OK,
+              "15 custom FP16 0.25x encode_f32");
+        CHECK(cout.fitted_fine_delta > 0.10f && cout.fitted_fine_delta < 0.45f,
+              "15 custom FP16 default fine_delta scaled by st->rms (~0.24 vs unscaled 0.95)");
+        printf("[PASS] 15. Raw C lut_id==0 auto-resolution & custom FP16 fine_delta * rms verified\n");
+    }
+
+    /* 16. E2M1 NEON vqtbl1q_s8 decode/GEMV/dequant_i8, M=2/4 GEMM 0-ULP invariance & multi-start row weighting */
+    {
+        ftq_ctx *ctx = nullptr;
+        CHECK(ftq_ctx_create_cpu(nullptr, &ctx) == FTQ_OK && ctx != nullptr, "16 cpu ctx");
+        ftq_cmd cmd = ftq_cmd_cpu(ftq_pool_parallel_for, pool.raw(), 4u, ftq_buf_null());
+
+        struct E2M1ShapeCase {
+            uint32_t R;
+            uint32_t C;
+            uint16_t q3;
+            uint32_t flags;
+            uint8_t  fit_custom;
+        };
+        const E2M1ShapeCase scases[] = {
+            {64u, 128u, FTQ_BPW_2_000, FTQ_FLAG_ROT_BOTH_128, 0u}, /* nc=32, fb=0 */
+            {64u, 128u, 18u,           FTQ_FLAG_ROT_BOTH_128, 0u}, /* nc=36, fb=0 */
+            {64u, 128u, FTQ_BPW_2_500, FTQ_FLAG_ROT_BOTH_128, 0u}, /* nc=40, fb=0 */
+            {64u, 128u, FTQ_BPW_3_000, FTQ_FLAG_ROT_BOTH_128, 0u}, /* nc=32, fb=1 (dyadic h search) */
+            {64u, 128u, FTQ_BPW_4_000, FTQ_FLAG_ROT_BOTH_128, 0u}, /* nc=32, fb=2 */
+            {33u,  51u, FTQ_BPW_2_000, 0u,                    0u}, /* odd tail shape, unrotated */
+            {33u,  51u, FTQ_BPW_3_000, 0u,                    0u}, /* odd tail shape, fb=1 */
+            {64u, 128u, FTQ_BPW_2_000, FTQ_FLAG_ROT_BOTH_128 | FTQ_FLAG_CUSTOM_LUT, 1u},
+            {64u, 128u, FTQ_BPW_3_000, FTQ_FLAG_ROT_BOTH_128 | FTQ_FLAG_CUSTOM_LUT, 1u},
+        };
+
+        for (const auto &sc : scases) {
+            std::vector<float> W((size_t)sc.R * sc.C);
+            for (size_t i = 0; i < W.size(); ++i) {
+                float rscale = 0.25f + 0.15f * float((i / sc.C) % 16u);
+                W[i] = rscale * rng.grand();
+            }
+
+            ftq_format fmt{};
+            ftq_format_init(&fmt, sc.R, sc.C, sc.q3);
+            fmt.flags = sc.flags;
+            fmt.lut_kind = FTQ_LUT_E2M1_1024;
+            if (sc.fit_custom) {
+                fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+                fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+            } else {
+                ftq_format_resolve_lut(&fmt);
+            }
+
+            ftq_encode_opts eopts{};
+            ftq_encode_opts_init(&eopts);
+            eopts.quality = FTQ_QUALITY_BALANCED;
+            eopts.refine_iters = 4u;
+            eopts.fit_custom_lut = sc.fit_custom;
+
+            const bool has_clut = (sc.flags & FTQ_FLAG_CUSTOM_LUT) != 0u;
+            ftq_buffer_sizes bsz{};
+            CHECK(ftq_encode_sizes(&fmt, nullptr, &bsz) == FTQ_OK, "16 encode_sizes");
+            std::vector<uint64_t> pay64((bsz.payload_bytes + 7u) / 8u, 0ull);
+            std::vector<uint64_t> scales64((bsz.scales_bytes + 7u) / 8u, 0ull);
+            std::vector<uint64_t> lut64(has_clut ? ((bsz.lut_bytes + 7u) / 8u) : 1u, 0ull);
+            std::vector<uint64_t> si64(bsz.signs_in_bytes ? ((bsz.signs_in_bytes + 7u) / 8u) : 1u, 0ull);
+            std::vector<uint64_t> so64(bsz.signs_out_bytes ? ((bsz.signs_out_bytes + 7u) / 8u) : 1u, 0ull);
+            uint8_t *pay_p = reinterpret_cast<uint8_t *>(pay64.data());
+            uint8_t *scales_p = reinterpret_cast<uint8_t *>(scales64.data());
+            uint8_t *lut_p = reinterpret_cast<uint8_t *>(lut64.data());
+            uint8_t *si_p = reinterpret_cast<uint8_t *>(si64.data());
+            uint8_t *so_p = reinterpret_cast<uint8_t *>(so64.data());
+            ftq_encode_out eout{};
+            eout.payload = pay_p; eout.payload_cap = bsz.payload_bytes;
+            eout.scales = scales_p; eout.scales_cap = bsz.scales_bytes;
+            eout.lut_out = has_clut ? lut_p : nullptr; eout.lut_cap = has_clut ? bsz.lut_bytes : 0u;
+            eout.signs_in = bsz.signs_in_bytes ? si_p : nullptr; eout.signs_in_cap = bsz.signs_in_bytes;
+            eout.signs_out = bsz.signs_out_bytes ? so_p : nullptr; eout.signs_out_cap = bsz.signs_out_bytes;
+
+            ftq_exec exec{};
+            exec.pfor = ftq_pool_parallel_for;
+            exec.pfor_ctx = pool.raw();
+            exec.n_workers = 4u;
+            CHECK(ftq_encode_f32(&fmt, &eopts, W.data(), (ptrdiff_t)(sc.C * sizeof(float)), &eout, &exec) == FTQ_OK,
+                  "16 E2M1 encode_f32");
+            fmt.fine_delta = eout.fitted_fine_delta;
+
+            ftq_section_spans sp{};
+            sp.payload = pay_p; sp.payload_bytes = bsz.payload_bytes;
+            sp.scales = scales_p; sp.scales_bytes = bsz.scales_bytes;
+            sp.lut = has_clut ? lut_p : nullptr; sp.lut_bytes = has_clut ? bsz.lut_bytes : 0u;
+            sp.signs_in = bsz.signs_in_bytes ? si_p : nullptr; sp.signs_in_bytes = bsz.signs_in_bytes;
+            sp.signs_out = bsz.signs_out_bytes ? so_p : nullptr; sp.signs_out_bytes = bsz.signs_out_bytes;
+            ftq_tensor tv{};
+            CHECK(ftq_tensor_from_sections(&fmt, &sp, &tv) == FTQ_OK, "16 tensor_from_sections");
+
+            /* Exact dyadic INT8 grid alignment (including 3.0 bpw auto fine_delta & custom E2M1) */
+            std::vector<float> Wrot((size_t)sc.R * sc.C, 0.0f), Wdec((size_t)sc.R * sc.C, 0.0f);
+            CHECK(ftq_test::cpu_decode_f32(&tv, 0u, 0u, Wrot.data(), (ptrdiff_t)(sc.C * sizeof(float)),
+                                           FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "16 decode rot");
+            CHECK(ftq_test::cpu_decode_f32(&tv, 0u, 0u, Wdec.data(), (ptrdiff_t)(sc.C * sizeof(float)),
+                                           FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "16 decode full");
+            std::vector<int8_t> q8((size_t)sc.R * sc.C, 0);
+            std::vector<float> sc8(sc.R, 0.0f);
+            CHECK(ftq_test::cpu_dequant_i8(&tv, 0u, 0u, q8.data(), (ptrdiff_t)sc.C, sc8.data(),
+                                           FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "16 dequant_i8");
+            double max_i8_err = 0.0;
+            for (uint32_t r = 0; r < sc.R; ++r) {
+                for (uint32_t c = 0; c < sc.C; ++c) {
+                    double diff = std::fabs((double)Wrot[(size_t)r * sc.C + c] - (double)q8[(size_t)r * sc.C + c] * sc8[r]);
+                    max_i8_err = std::max(max_i8_err, diff);
+                }
+            }
+            CHECK(max_i8_err < 1e-6, "16 E2M1 dequant_i8 matches decode_f32(KEEP_ROTATED)");
+
+            /* Bind weight & verify GEMV against decoded Wdec + 0-ULP M=1 vs M={2,3,4,5,7,16} batch invariance */
+            ftq_weight_bind_desc bd{};
+            ftq_weight_bind_desc_init(&bd);
+            bd.flags = FTQ_BIND_FROM_HOST_TENSOR;
+            bd.host_tensor = &tv;
+            ftq_weight *wt = nullptr;
+            CHECK(ftq_weight_bind(ctx, &bd, &wt) == FTQ_OK && wt != nullptr, "16 bind E2M1 weight");
+
+            std::vector<float> x16(16u * sc.C), y_m1(16u * sc.R, 0.0f), y_mb(16u * sc.R, 0.0f);
+            for (float &v : x16) v = rng.grand();
+
+            for (uint32_t m = 0; m < 16u; ++m) {
+                ftq_linear_op l1{};
+                ftq_linear_op_init(&l1);
+                l1.batch = 1u;
+                l1.x = ftq_buf_ptr(x16.data() + (size_t)m * sc.C, sc.C * sizeof(float));
+                l1.y = ftq_buf_ptr(y_m1.data() + (size_t)m * sc.R, sc.R * sizeof(float));
+                CHECK(ftq_linear(ctx, &cmd, wt, &l1) == FTQ_OK, "16 E2M1 M=1 linear");
+            }
+
+            /* Check m=0 matches decoded matvec */
+            double g_err = 0.0, g_norm = 0.0;
+            for (uint32_t r = 0; r < sc.R; ++r) {
+                double acc = 0.0;
+                for (uint32_t c = 0; c < sc.C; ++c) acc += (double)Wdec[(size_t)r * sc.C + c] * x16[c];
+                double d = (double)y_m1[r] - acc;
+                g_err += d * d;
+                g_norm += acc * acc;
+            }
+            CHECK(std::sqrt(g_err / (g_norm + 1e-30)) < 1e-4, "16 E2M1 GEMV matches decoded matvec");
+
+            for (uint32_t M : {2u, 3u, 4u, 5u, 7u, 16u}) {
+                std::fill(y_mb.begin(), y_mb.end(), -77.0f);
+                ftq_linear_op lb{};
+                ftq_linear_op_init(&lb);
+                lb.batch = M;
+                lb.x = ftq_buf_ptr(x16.data(), (size_t)M * sc.C * sizeof(float));
+                lb.y = ftq_buf_ptr(y_mb.data(), (size_t)M * sc.R * sizeof(float));
+                CHECK(ftq_linear(ctx, &cmd, wt, &lb) == FTQ_OK, "16 E2M1 batched linear");
+                CHECK(std::memcmp(y_mb.data(), y_m1.data(), (size_t)M * sc.R * sizeof(float)) == 0,
+                      "16 E2M1 0-ULP batch invariance (M=2/4 register reuse)");
+            }
+            ftq_weight_destroy(wt);
+        }
+
+        /* Unrotated heterogeneous row-scale + heavy-tail test: multi-start + physical (a_r/a_max)^2 weighting */
+        {
+            const uint32_t R = 32u, C = 128u;
+            std::vector<float> Whet((size_t)R * C);
+            for (uint32_t r = 0; r < R; ++r) {
+                float rmult = ((r & 3u) == 0u) ? 4.0f : 0.125f;
+                for (uint32_t c = 0; c < C; ++c) {
+                    float g = rng.grand();
+                    if ((c & 15u) == 0u) g *= 2.8f;
+                    Whet[(size_t)r * C + c] = rmult * g;
+                }
+            }
+            auto run_e2m1_ref = [&](uint32_t ref_iters) -> double {
+                ftq_format fmt{};
+                ftq_format_init(&fmt, R, C, FTQ_BPW_2_000);
+                fmt.flags = 0u;
+                ftq_format_set_lut_kind(&fmt, FTQ_LUT_E2M1_1024);
+                CHECK(fmt.lut_id == FTQ_LUT_ID_E2M1_P1_UNROT, "16 het format resolved to P1_UNROT");
+                ftq_encode_opts eopts{};
+                ftq_encode_opts_init(&eopts);
+                eopts.quality = FTQ_QUALITY_BALANCED;
+                eopts.refine_iters = ref_iters;
+                ftq_buffer_sizes bsz{};
+                CHECK(ftq_encode_sizes(&fmt, nullptr, &bsz) == FTQ_OK, "16 het encode_sizes");
+                std::vector<uint64_t> pay64((bsz.payload_bytes + 7u) / 8u, 0ull);
+                std::vector<uint64_t> sc64((bsz.scales_bytes + 7u) / 8u, 0ull);
+                ftq_encode_out eout{};
+                eout.payload = reinterpret_cast<uint8_t *>(pay64.data()); eout.payload_cap = bsz.payload_bytes;
+                eout.scales = reinterpret_cast<uint8_t *>(sc64.data()); eout.scales_cap = bsz.scales_bytes;
+                CHECK(ftq_encode_f32(&fmt, &eopts, Whet.data(), (ptrdiff_t)(C * sizeof(float)), &eout, nullptr) == FTQ_OK,
+                      "16 het encode_f32");
+                fmt.fine_delta = eout.fitted_fine_delta;
+                ftq_section_spans sp{};
+                sp.payload = eout.payload; sp.payload_bytes = bsz.payload_bytes;
+                sp.scales = eout.scales; sp.scales_bytes = bsz.scales_bytes;
+                ftq_tensor tv{};
+                CHECK(ftq_tensor_from_sections(&fmt, &sp, &tv) == FTQ_OK, "16 het tensor_from_sections");
+                std::vector<float> Wrec((size_t)R * C, 0.0f);
+                CHECK(ftq_test::cpu_decode_f32(&tv, 0u, 0u, Wrec.data(), (ptrdiff_t)(C * sizeof(float)), 0u, nullptr) == FTQ_OK,
+                      "16 het decode_f32");
+                return ftq_test::calc_snr_db(Whet, Wrec);
+            };
+            double snr1 = run_e2m1_ref(1u);
+            double snr6 = run_e2m1_ref(6u);
+            CHECK(snr6 >= snr1 + 0.15, "16 multi-start + physical row-weighted Viterbi improves heterogeneous SNR");
+        }
+
+        /* TDD Regression (#97 #1): ARMv9 NEON E2M1 F32 GEMV/GEMM (M=1,2,4, fb=0 & fb=1) must not overflow
+         * unscaled +-96 dyadic values to +Inf when true output 1.5 * 2^122 is well inside FLT_MAX. */
+        {
+            std::vector<uint8_t> lut77(1024u, 0x77u); /* mag code 7 = 1.5 in both nibbles */
+            const float x_big = std::ldexp(1.0f, 122);
+            const float expected_abs = 1.5f * x_big;
+            for (uint16_t rq : {(uint16_t)FTQ_BPW_2_000, (uint16_t)FTQ_BPW_3_000}) {
+                ftq_format fmt{};
+                ftq_format_init(&fmt, 16u, 16u, rq);
+                fmt.flags = FTQ_FLAG_CUSTOM_LUT;
+                fmt.lut_kind = FTQ_LUT_E2M1_1024;
+                fmt.scale_kind = FTQ_SCALE_FP32;
+                fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+                fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+                fmt.fine_delta = (rq == FTQ_BPW_3_000) ? 0.25f : 0.0f;
+                ftq_buffer_sizes bsz{};
+                CHECK(ftq_encode_sizes(&fmt, nullptr, &bsz) == FTQ_OK, "16b overflow encode_sizes");
+                std::vector<uint64_t> pay64((bsz.payload_bytes + 7u) / 8u, 0ull);
+                std::vector<float> scales(16u, 1.0f);
+                ftq_section_spans sp{};
+                sp.payload = reinterpret_cast<const uint8_t *>(pay64.data());
+                sp.payload_bytes = bsz.payload_bytes;
+                sp.scales = scales.data();
+                sp.scales_bytes = scales.size() * sizeof(float);
+                sp.lut = lut77.data();
+                sp.lut_bytes = lut77.size();
+                ftq_tensor tv{};
+                CHECK(ftq_tensor_from_sections(&fmt, &sp, &tv) == FTQ_OK, "16b overflow tensor_from_sections");
+                for (uint32_t M : {1u, 2u, 4u}) {
+                    std::vector<float> xb((size_t)M * 16u, 0.0f);
+                    for (uint32_t m = 0; m < M; ++m) xb[(size_t)m * 16u + 0u] = x_big;
+                    std::vector<float> yb((size_t)M * 16u, 0.0f);
+                    ftq_linear_op lop{};
+                    ftq_linear_op_init(&lop);
+                    lop.batch = M;
+                    lop.x_dtype = FTQ_DTYPE_F32;
+                    lop.y_dtype = FTQ_DTYPE_F32;
+                    lop.x = ftq_buf_ptr((void *)xb.data(), xb.size() * sizeof(float));
+                    lop.y = ftq_buf_ptr(yb.data(), yb.size() * sizeof(float));
+                    CHECK(ftq_cpu_linear_view(&tv, nullptr, &lop, nullptr) == FTQ_OK, "16b overflow cpu_linear_view");
+                    for (uint32_t m = 0; m < M; ++m) {
+                        for (uint32_t r = 0; r < 16u; ++r) {
+                            const float got = yb[(size_t)m * 16u + r];
+                            CHECK(std::isfinite(got), "16b NEON E2M1 F32 linear must be finite (no +-96 unscaled overflow)");
+                            if (rq == FTQ_BPW_2_000) {
+                                CHECK(std::fabs(got) == expected_abs, "16b NEON E2M1 F32 exact 1.5 * 2^122 magnitude");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* TDD Regression (#97 #4): Production ftq_encode_f32 (FTQ_QUALITY_EXACT, 32 refine iters) must escape
+         * the S150 state-0 bimodal (0.125, 1.0) local-minimum scale trap and achieve 0.0 SSE. */
+        {
+            const auto *s150_raw = static_cast<const uint8_t *>(
+                ftq_builtin_lut_resolve(FTQ_LUT_E2M1_1024, FTQ_LUT_ID_E2M1_S150, FTQ_LUT_VER_V1));
+            CHECK(s150_raw != nullptr && s150_raw[0] == 0x61u, "16c S150 slot 0 == 0x61 (0.125, 1.0)");
+            std::vector<float> Wtrap(256u);
+            for (uint32_t j = 0; j < 128u; ++j) {
+                Wtrap[2u * j + 0u] = 0.125f;
+                Wtrap[2u * j + 1u] = 1.0f;
+            }
+            for (int custom_mode = 0; custom_mode < 2; ++custom_mode) {
+                ftq_format fmt{};
+                ftq_format_init(&fmt, 16u, 16u, FTQ_BPW_2_000);
+                fmt.lut_kind = FTQ_LUT_E2M1_1024;
+                if (custom_mode == 0) {
+                    fmt.flags = 0u;
+                    fmt.lut_id = FTQ_LUT_ID_E2M1_S150;
+                    fmt.lut_version = FTQ_LUT_VER_V1;
+                } else {
+                    fmt.flags = FTQ_FLAG_CUSTOM_LUT;
+                    fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+                    fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+                }
+                ftq_encode_opts eopts{};
+                ftq_encode_opts_init(&eopts);
+                eopts.quality = FTQ_QUALITY_EXACT;
+                eopts.refine_iters = 32u;
+                ftq_buffer_sizes bsz{};
+                CHECK(ftq_encode_sizes(&fmt, nullptr, &bsz) == FTQ_OK, "16c S150 encode_sizes");
+                std::vector<uint64_t> pay64((bsz.payload_bytes + 7u) / 8u, 0ull);
+                std::vector<uint64_t> sc64((bsz.scales_bytes + 7u) / 8u, 0ull);
+                std::vector<uint8_t> clut(s150_raw, s150_raw + 1024u);
+                ftq_encode_out eout{};
+                eout.payload = reinterpret_cast<uint8_t *>(pay64.data()); eout.payload_cap = bsz.payload_bytes;
+                eout.scales = reinterpret_cast<uint8_t *>(sc64.data()); eout.scales_cap = bsz.scales_bytes;
+                if (custom_mode == 1) {
+                    eout.lut_out = clut.data();
+                    eout.lut_cap = clut.size();
+                }
+                CHECK(ftq_encode_f32(&fmt, &eopts, Wtrap.data(), (ptrdiff_t)(16u * sizeof(float)), &eout, nullptr) == FTQ_OK,
+                      "16c S150 encode_f32");
+                ftq_section_spans sp{};
+                sp.payload = eout.payload; sp.payload_bytes = bsz.payload_bytes;
+                sp.scales = eout.scales; sp.scales_bytes = bsz.scales_bytes;
+                if (custom_mode == 1) { sp.lut = clut.data(); sp.lut_bytes = clut.size(); }
+                ftq_tensor tv{};
+                CHECK(ftq_tensor_from_sections(&fmt, &sp, &tv) == FTQ_OK, "16c S150 tensor_from_sections");
+                std::vector<float> Wrec(256u, 0.0f);
+                CHECK(ftq_test::cpu_decode_f32(&tv, 0u, 0u, Wrec.data(), (ptrdiff_t)(16u * sizeof(float)), 0u, nullptr) == FTQ_OK,
+                      "16c S150 decode_f32");
+                double sse = 0.0;
+                for (size_t i = 0; i < 256u; ++i) {
+                    double d = (double)Wtrap[i] - (double)Wrec[i];
+                    sse += d * d;
+                }
+                CHECK(sse < 1e-12, "16c S150 state-0 bimodal (0.125, 1.0) achieves exact 0.0 SSE");
+            }
+        }
+
+        /* TDD Regression (#97 #3): Raw-C ftq_format_set_lut_kind -> encode -> blob_write -> blob_read -> decode */
+        {
+            struct AutoCase { uint32_t flags; uint16_t rq; uint16_t exp_lid; };
+            const AutoCase acases[] = {
+                {0u, FTQ_BPW_2_000, FTQ_LUT_ID_E2M1_P1_UNROT},
+                {FTQ_FLAG_ROT_BOTH_128, FTQ_BPW_2_000, FTQ_LUT_ID_E2M1_P1_ROT_LO},
+                {FTQ_FLAG_ROT_BOTH_128, FTQ_BPW_2_500, FTQ_LUT_ID_E2M1_P1_ROT},
+            };
+            std::vector<float> Wraw(128u * 128u, 0.25f);
+            for (size_t i = 0; i < Wraw.size(); ++i) Wraw[i] = std::sin(float(i) * 0.13f);
+            for (const auto &ac : acases) {
+                ftq_format fmt{};
+                ftq_format_init(&fmt, 128u, 128u, ac.rq);
+                fmt.flags = ac.flags;
+                ftq_format_set_lut_kind(&fmt, FTQ_LUT_E2M1_1024);
+                CHECK(fmt.lut_id == ac.exp_lid && fmt.lut_version == FTQ_LUT_VER_V1,
+                      "16d ftq_format_set_lut_kind selects expected default E2M1 lut_id");
+                ftq_encode_opts eopts{};
+                ftq_encode_opts_init(&eopts);
+                eopts.quality = FTQ_QUALITY_FAST;
+                eopts.refine_iters = 1u;
+                ftq_buffer_sizes bsz{};
+                CHECK(ftq_encode_sizes(&fmt, nullptr, &bsz) == FTQ_OK, "16d encode_sizes");
+                std::vector<uint64_t> pay64((bsz.payload_bytes + 7u) / 8u, 0ull);
+                std::vector<uint64_t> sc64((bsz.scales_bytes + 7u) / 8u, 0ull);
+                std::vector<uint8_t> si(bsz.signs_in_bytes, 0u), so(bsz.signs_out_bytes, 0u);
+                ftq_encode_out eout{};
+                eout.payload = reinterpret_cast<uint8_t *>(pay64.data()); eout.payload_cap = bsz.payload_bytes;
+                eout.scales = reinterpret_cast<uint8_t *>(sc64.data()); eout.scales_cap = bsz.scales_bytes;
+                eout.signs_in = si.empty() ? nullptr : si.data(); eout.signs_in_cap = bsz.signs_in_bytes;
+                eout.signs_out = so.empty() ? nullptr : so.data(); eout.signs_out_cap = bsz.signs_out_bytes;
+                CHECK(ftq_encode_f32(&fmt, &eopts, Wraw.data(), (ptrdiff_t)(128u * sizeof(float)), &eout, nullptr) == FTQ_OK,
+                      "16d encode_f32");
+                fmt.fine_delta = eout.fitted_fine_delta;
+                ftq_section_spans sp{};
+                sp.payload = eout.payload; sp.payload_bytes = bsz.payload_bytes;
+                sp.scales = eout.scales; sp.scales_bytes = bsz.scales_bytes;
+                sp.signs_in = eout.signs_in; sp.signs_in_bytes = bsz.signs_in_bytes;
+                sp.signs_out = eout.signs_out; sp.signs_out_bytes = bsz.signs_out_bytes;
+                ftq_tensor tv{};
+                CHECK(ftq_tensor_from_sections(&fmt, &sp, &tv) == FTQ_OK, "16d tensor_from_sections");
+                uint64_t blob_bytes = 0u;
+                CHECK(ftq_blob_size(&tv, &blob_bytes) == FTQ_OK, "16d blob_size");
+                std::vector<uint64_t> blob64((blob_bytes + 7u) / 8u, 0ull);
+                uint64_t written = 0u;
+                CHECK(ftq_blob_write(&tv, reinterpret_cast<uint8_t *>(blob64.data()), blob_bytes, &written) == FTQ_OK &&
+                      written == blob_bytes,
+                      "16d blob_write");
+                ftq_tensor tv_rd{};
+                CHECK(ftq_blob_read(reinterpret_cast<const uint8_t *>(blob64.data()), blob_bytes, &tv_rd) == FTQ_OK,
+                      "16d blob_read");
+                CHECK(tv_rd.fmt.lut_id == ac.exp_lid && tv_rd.fmt.lut_kind == FTQ_LUT_E2M1_1024,
+                      "16d blob header preserves resolved E2M1 lut_id");
+                std::vector<float> W1(128u * 128u), W2(128u * 128u);
+                CHECK(ftq_test::cpu_decode_f32(&tv, 0u, 0u, W1.data(), (ptrdiff_t)(128u * sizeof(float)), 0u, nullptr) == FTQ_OK &&
+                      ftq_test::cpu_decode_f32(&tv_rd, 0u, 0u, W2.data(), (ptrdiff_t)(128u * sizeof(float)), 0u, nullptr) == FTQ_OK &&
+                      std::memcmp(W1.data(), W2.data(), W1.size() * sizeof(float)) == 0,
+                      "16d blob roundtrip decode bit-identical");
+            }
+        }
+
+        /* TDD Regression (#114 #1 / #115 #1): ADAPTIVE_n closure must never overwrite a better EXACT incumbent
+         * closed-ring payload (SSE(ADAPTIVE_n) <= SSE(EXACT) on 1x128 & padded 1x115 ROW_TILE E2M1). */
+        {
+            for (uint32_t cols_rt : {128u, 115u}) {
+                for (uint32_t trial = 0u; trial < 12u; ++trial) {
+                    ftq_test::Rng trng{0x2100ull + trial * 97ull + cols_rt};
+                    std::vector<float> Wrt(cols_rt);
+                    for (uint32_t c = 0u; c < cols_rt; ++c) Wrt[c] = trng.grand();
+                    auto eval_rt_qual = [&](uint32_t qual) -> double {
+                        ftq_format fmt{};
+                        ftq_format_init(&fmt, 1u, cols_rt, FTQ_BPW_1_000);
+                        fmt.flags = FTQ_FLAG_ROW_TILE;
+                        ftq_format_set_lut_kind(&fmt, FTQ_LUT_E2M1_1024);
+                        ftq_encode_opts eopts{};
+                        ftq_encode_opts_init(&eopts);
+                        eopts.quality = qual;
+                        eopts.refine_iters = 32u;
+                        ftq_buffer_sizes bsz{};
+                        CHECK(ftq_encode_sizes(&fmt, nullptr, &bsz) == FTQ_OK, "16e encode_sizes");
+                        std::vector<uint64_t> pay64((bsz.payload_bytes + 7u) / 8u, 0ull);
+                        std::vector<uint64_t> sc64((bsz.scales_bytes + 7u) / 8u, 0ull);
+                        ftq_encode_out eout{};
+                        eout.payload = reinterpret_cast<uint8_t *>(pay64.data()); eout.payload_cap = bsz.payload_bytes;
+                        eout.scales = reinterpret_cast<uint8_t *>(sc64.data()); eout.scales_cap = bsz.scales_bytes;
+                        CHECK(ftq_encode_f32(&fmt, &eopts, Wrt.data(), (ptrdiff_t)(cols_rt * sizeof(float)), &eout, nullptr) == FTQ_OK,
+                              "16e encode_f32");
+                        fmt.fine_delta = eout.fitted_fine_delta;
+                        ftq_section_spans sp{};
+                        sp.payload = eout.payload; sp.payload_bytes = bsz.payload_bytes;
+                        sp.scales = eout.scales; sp.scales_bytes = bsz.scales_bytes;
+                        ftq_tensor tv{};
+                        CHECK(ftq_tensor_from_sections(&fmt, &sp, &tv) == FTQ_OK, "16e tensor_from_sections");
+                        std::vector<float> Wrec(cols_rt, 0.0f);
+                        CHECK(ftq_test::cpu_decode_f32(&tv, 0u, 0u, Wrec.data(), (ptrdiff_t)(cols_rt * sizeof(float)), 0u, nullptr) == FTQ_OK,
+                              "16e decode_f32");
+                        double sse = 0.0;
+                        for (uint32_t c = 0u; c < cols_rt; ++c) {
+                            double d = (double)Wrt[c] - (double)Wrec[c];
+                            sse += d * d;
+                        }
+                        return sse;
+                    };
+                    const double sse_ex = eval_rt_qual(FTQ_QUALITY_EXACT);
+                    const double sse_ad = eval_rt_qual(ftq_quality_adaptive(2u));
+                    CHECK(sse_ad <= sse_ex + 1e-10, "16e ADAPTIVE_2 SSE <= EXACT SSE on ROW_TILE E2M1");
+                }
+            }
+        }
+
+        ftq_ctx_destroy(ctx);
+        printf("[PASS] 16. E2M1 NEON vqtbl1q_s8 decode/GEMV, M=2/4 0-ULP batch invariance & multi-start scale search verified\n");
+    }
+
     return 0;
 }

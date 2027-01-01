@@ -17,11 +17,12 @@ struct SplitKPlan {
 
 static SplitKPlan split_k_plan(const ftq_metal_tensor *w, uint32_t m) {
     if (m < 16 || m > 512 || w->fmt.flags != FTQ_FLAG_ROT_BOTH_128 ||
-        (w->fmt.lut_kind != FTQ_LUT_INT8_1024 && w->fmt.lut_kind != FTQ_LUT_FP16_1024)) return {};
+        (w->fmt.lut_kind != FTQ_LUT_INT8_1024 && w->fmt.lut_kind != FTQ_LUT_FP16_1024 &&
+         w->fmt.lut_kind != FTQ_LUT_E2M1_1024)) return {};
     const uint32_t n = w->fmt.rows, k = w->fmt.cols;
     const uint32_t band = (m - 1) / 64;
     uint32_t tm = m == 16 ? 16 : m <= 32 ? 32 : 64;
-    uint32_t slices;
+    uint32_t slices = 1;
     if (k == 2560 && n == 4096) {
         constexpr uint32_t q[] = {5, 4, 2, 2, 3, 1, 2, 2};
         slices = m == 16 ? 8 : m <= 32 ? 6 : q[band];
@@ -38,10 +39,15 @@ static SplitKPlan split_k_plan(const ftq_metal_tensor *w, uint32_t m) {
         constexpr uint32_t down[] = {12, 12, 8, 6, 5, 4, 3, 3};
         slices = k == 4096 ? out[band] : down[band];
         if (m > 64 && m <= 96) { tm = 32; slices = 8; }
-    } else {
-        return {};
+    } else if (m <= 64 && k >= 2048 && n >= 1024 && (k % 128u) == 0u && (n % 128u) == 0u) {
+        /* Generalized occupancy Split-K for small prefill batches (M=16..64) when unsplit TGs < 160 (< 2 TGs/core on M5 Ultra). */
+        const uint32_t base_tgs = ((n + 63u) / 64u) * ((m + tm - 1u) / tm);
+        const uint32_t max_k_splits = std::max<uint32_t>(1u, (k / 32u) / 4u);
+        if (base_tgs > 0u && base_tgs < 160u && max_k_splits >= 2u) {
+            slices = std::min<uint32_t>({16u, max_k_splits, (320u + base_tgs - 1u) / base_tgs});
+        }
     }
-    if (slices == 1) return {};
+    if (slices <= 1) return {};
     Pipeline p = w->gemm_f16_split_k[tm == 16 ? 0 : tm == 32 ? 1 : tm == 64 ? 2 : 3];
     return p ? SplitKPlan{p, tm, slices} : SplitKPlan{};
 }
@@ -744,10 +750,15 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                                                                (uint64_t)off_y, (uint64_t)y_span);
         const bool do_post_fwht = !raw_out && (w->outSigns != nil);
         Buffer lut_buf = w->bind_e2m1 ? w->lutE2M1 : w->lutHalf2;
+        Buffer lut_gemm_buf = w->bind_e2m1_gemm ? w->lutE2M1 : w->lutHalf2;
 
-        if (exec_mode == FTQ_EXEC_DECODE) {
-            /* Deterministic M=1-exact decode loop: allocate single-row scratch ONCE outside the m loop
-             * and stage full 2D [batch, out_cols_target] yf_2d when 2D x/y spans overlap. */
+        const bool auto_multi_gemv =
+            (exec_mode == FTQ_EXEC_AUTO) && (batch <= 4u) && (w->pc >= 2048u) &&
+            ((w->fmt.flags & FTQ_FLAG_VAR_RATE) == 0u);
+
+        if (exec_mode == FTQ_EXEC_DECODE || auto_multi_gemv) {
+            /* Deterministic M=1-exact decode loop (and M=2..4 K>=2048 multi-GEMV fast path):
+             * when batch > 1 and do_post_fwht, stage [batch, pr] so all M GEMVs overlap concurrently across M5 cores! */
             Buffer yf_2d = nil;
             if (overlap) {
                 size_t ye = 0u, yb = 0u;
@@ -775,7 +786,16 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             }
             Buffer xf_1 = any_needs_xf ? checkout_scratch(c, cmd, (size_t)w->pc * sizeof(float)) : nil;
             if (any_needs_xf && !xf_1) return FTQ_ERROR_OUT_OF_MEMORY;
-            Buffer yf_rot_1 = do_post_fwht ? checkout_scratch(c, cmd, (size_t)w->pr * sizeof(float)) : nil;
+            const bool batch_post_fwht = do_post_fwht && (batch > 1u) && (c->fwht128BatchF32CropStrided != nil);
+            size_t yf_rot_bytes = 0u;
+            if (do_post_fwht) {
+                size_t yr_elems = 0u;
+                const size_t yr_rows = batch_post_fwht ? (size_t)batch : 1u;
+                if (!ftq_internal::safe_mul_size(yr_rows, (size_t)w->pr, &yr_elems) ||
+                    !ftq_internal::safe_mul_size(yr_elems, sizeof(float), &yf_rot_bytes))
+                    return FTQ_ERROR_BAD_SHAPE;
+            }
+            Buffer yf_rot_1 = do_post_fwht ? checkout_scratch(c, cmd, yf_rot_bytes) : nil;
             if (do_post_fwht && !yf_rot_1) return FTQ_ERROR_OUT_OF_MEMORY;
 
             bool enc_owned = true, enc_conc = false;
@@ -785,18 +805,20 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             const uint32_t out_rows_lim = w->outSigns ? w->pr : w->fmt.rows;
             const uint32_t cfg[2] = {w->pc / 16u, out_rows_lim};
             const uint32_t gemv_groups = uint32_t((uint64_t(out_rows_lim) + 15u) / 16u);
-            const uint32_t vi = gemv_opt_variant(w, cfg[0], gemv_groups, 2048u);
+            const uint32_t target_sgs_per_m = (auto_multi_gemv && enc_conc && batch >= 2u) ? (2048u / std::min<uint32_t>(batch, 2u)) : 2048u;
+            const uint32_t vi = gemv_opt_variant(w, cfg[0], gemv_groups, target_sgs_per_m);
             bool prev_used_xf = false;
 
             for (uint32_t m = 0u; m < batch; ++m) {
-                if (m > 0u && (prev_used_xf || do_post_fwht)) {
-                    stage_barrier(e, enc_conc, prev_used_xf ? xf_1 : nil, do_post_fwht ? yf_rot_1 : nil);
+                if (m > 0u && (prev_used_xf || (do_post_fwht && !batch_post_fwht))) {
+                    stage_barrier(e, enc_conc, prev_used_xf ? xf_1 : nil, (!batch_post_fwht && do_post_fwht) ? yf_rot_1 : nil);
                 }
                 const size_t off_xm = off_x + (size_t)m * x_stride_b;
                 Buffer dst_y = overlap ? yf_2d : by;
                 const size_t off_ym = overlap
                     ? ((size_t)m * (size_t)out_cols_target * sizeof(float))
                     : (off_y + (size_t)m * (size_t)ld_y * sizeof(float));
+                const size_t off_yrot = batch_post_fwht ? ((size_t)m * (size_t)w->pr * sizeof(float)) : 0u;
 
                 if (!w->inSigns && w->pc == w->fmt.cols && ((off_xm & 15u) == 0u) &&
                     check_mtl_span(bx, c->device, off_xm, (size_t)w->pc * sizeof(float), 16u)) {
@@ -807,7 +829,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                     [e setBuffer:lut_buf offset:0 atIndex:2];
                     [e setBuffer:w->scales offset:0 atIndex:3];
                     [e setBuffer:bx offset:off_xm atIndex:4];
-                    [e setBuffer:(do_post_fwht ? yf_rot_1 : dst_y) offset:(do_post_fwht ? 0u : off_ym) atIndex:5];
+                    [e setBuffer:(do_post_fwht ? yf_rot_1 : dst_y) offset:(do_post_fwht ? off_yrot : off_ym) atIndex:5];
                     [e setBytes:cfg length:sizeof(cfg) atIndex:6];
                     [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
                       threadsPerThreadgroup:MTLSizeMake(32u * (4u << vi), 1u, 1u)];
@@ -821,9 +843,9 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                     [e setBuffer:w->scales offset:0 atIndex:3];
                     [e setBuffer:bx offset:off_xm atIndex:4];
                     [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:5];
-                    [e setBuffer:(do_post_fwht ? yf_rot_1 : dst_y) offset:(do_post_fwht ? 0u : off_ym) atIndex:6];
+                    [e setBuffer:(do_post_fwht ? yf_rot_1 : dst_y) offset:(do_post_fwht ? off_yrot : off_ym) atIndex:6];
                     [e setBytes:rcfg length:sizeof(rcfg) atIndex:7];
-                    const unsigned rot_threads = gemv_split_threads(w->gemv_f32_opt_rot_in, rcfg[0], gemv_groups);
+                    const unsigned rot_threads = split_k_threads(w->gemv_f32_opt_rot_in, rcfg[0], gemv_groups, target_sgs_per_m, 4u);
                     [e setThreadgroupMemoryLength:(rot_threads / 32u) * 128u * sizeof(float) atIndex:0];
                     [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
                       threadsPerThreadgroup:MTLSizeMake(rot_threads, 1u, 1u)];
@@ -853,12 +875,12 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                     [e setBuffer:lut_buf offset:0 atIndex:2];
                     [e setBuffer:w->scales offset:0 atIndex:3];
                     [e setBuffer:xf_1 offset:0 atIndex:4];
-                    [e setBuffer:(do_post_fwht ? yf_rot_1 : dst_y) offset:(do_post_fwht ? 0u : off_ym) atIndex:5];
+                    [e setBuffer:(do_post_fwht ? yf_rot_1 : dst_y) offset:(do_post_fwht ? off_yrot : off_ym) atIndex:5];
                     [e setBytes:cfg length:sizeof(cfg) atIndex:6];
                     [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
                       threadsPerThreadgroup:MTLSizeMake(32u * (4u << vi), 1u, 1u)];
                 }
-                if (do_post_fwht) {
+                if (do_post_fwht && !batch_post_fwht) {
                     stage_barrier(e, enc_conc, yf_rot_1);
                     const uint32_t ocfg[2] = {w->fmt.rows, w->pr};
                     [e setComputePipelineState:c->fwht128F32Crop];
@@ -869,6 +891,19 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                     [e dispatchThreadgroups:MTLSizeMake((w->pr / 128u + 7u) / 8u, 1u, 1u)
                       threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
                 }
+            }
+            if (batch_post_fwht) {
+                stage_barrier(e, enc_conc, yf_rot_1);
+                uint32_t ocfg[4] = {w->fmt.rows, w->pr, batch, 0u};
+                uint64_t ld_y_dst = overlap ? (uint64_t)out_cols_target : (uint64_t)ld_y;
+                [e setComputePipelineState:c->fwht128BatchF32CropStrided];
+                [e setBuffer:yf_rot_1 offset:0 atIndex:0];
+                [e setBuffer:(overlap ? yf_2d : by) offset:(overlap ? 0u : off_y) atIndex:1];
+                [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+                [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+                [e setBytes:&ld_y_dst length:sizeof(ld_y_dst) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(w->pr / 128u, size_t((uint64_t(batch) + 7u) / 8u), 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
             }
             if (overlap) {
                 stage_barrier(e, enc_conc, yf_2d);
@@ -969,7 +1004,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                 [e setComputePipelineState:(split.pipeline ? split.pipeline : mma_pso)];
                 [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
                 [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-                [e setBuffer:(use_w8a8 ? w->lutI8 : (split.pipeline ? w->lutHalf2 : lut_buf)) offset:0 atIndex:2];
+                [e setBuffer:(use_w8a8 ? w->lutI8 : (use_fp4_tensor ? w->lutE2M1 : lut_gemm_buf)) offset:0 atIndex:2];
                 [e setBuffer:w->scales offset:0 atIndex:3];
                 [e setBuffer:x_act offset:0 atIndex:4];
                 [e setBuffer:x_scales offset:0 atIndex:5];

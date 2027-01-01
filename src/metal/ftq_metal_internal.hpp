@@ -62,11 +62,26 @@ inline bool metal_use_fp4_tensor() {
     return v && v[0] != '\0' && v[0] != '0';
 }
 
-inline bool metal_use_e2m1_clut_for_fb(uint32_t fb) {
+inline int8_t metal_env_e2m1_clut_override() {
     if (const char *v = std::getenv("FTQ_METAL_E2M1_CLUT")) {
-        if (v[0] != '\0') return v[0] != '0';
+        if (v[0] != '\0') return (v[0] != '0') ? 1 : 0;
     }
+    return -1;
+}
+
+inline bool metal_use_e2m1_clut_for_fb(uint32_t fb, int8_t override_mode = -1) {
+    if (override_mode >= 0) return override_mode != 0;
     return fb == 0u;
+}
+
+inline uint64_t metal_hash_bytes_fnv1a(const void *data, size_t len) {
+    const auto *p = static_cast<const uint8_t *>(data);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= uint64_t(p[i]);
+        h *= 0x100000001b3ull;
+    }
+    return h;
 }
 
 // Mirrors TileRowRate in MSL. Offsets are in 32-bit words, including for variable-rate tile rows.
@@ -350,6 +365,18 @@ struct ftq_metal_ctx {
                                  ;
     NSMutableDictionary<NSNumber *, NSArray *> *cache;
     NSMutableDictionary<NSNumber *, NSArray *> *moeCache;
+    struct BuiltinLutBufEntry {
+        uint8_t kind = 0u;
+        uint16_t lut_id = 0u;
+        uint16_t lut_ver = 0u;
+        uint32_t entries = 0u;
+        uint64_t lut_hash = 0ull;
+        ftq_metal_internal::Buffer lut32 = nil;
+        ftq_metal_internal::Buffer lutHalf2 = nil;
+        ftq_metal_internal::Buffer lutE2M1 = nil;
+        ftq_metal_internal::Buffer lutI8 = nil;
+    };
+    std::vector<BuiltinLutBufEntry> builtin_luts;
     std::mutex lock;
     std::shared_ptr<ftq_metal_internal::ScratchPool> scratch_pool;
     mutable std::atomic<const void *> epilogue_fast_ptr{nullptr};
@@ -373,6 +400,10 @@ struct ftq_metal_tensor {
     bool w8a8_eligible;
     bool is_e2m1;
     bool bind_e2m1;
+    bool bind_e2m1_gemm;
+    bool use_fp4_tensor;
+    int8_t e2m1_clut_override;
+    uint64_t lut_hash;
     ftq_metal_internal::Buffer payload, tile_row_rates, tile_row_i8_grid_eligible, scales, lut32, lutHalf2, lutE2M1, lutI8,
                                inSigns, outSigns;
     uint32_t lutEntries;
@@ -394,6 +425,12 @@ struct ftq_metal_moe_part {
     bool single_builtin_lut;
     bool single_unique_lut;
     bool all_e2m1;
+    bool bind_e2m1_gemv;
+    bool bind_e2m1_grouped;
+    bool use_fp4_tensor;
+    int8_t e2m1_clut_override;
+    uint32_t n_unique_luts;
+    uint64_t lut_hash;
     bool is_dynamic;
     bool is_pt;
     bool opt_pt_w8a8;
@@ -598,6 +635,9 @@ struct TensorView {
     size_t payload_offset_bytes, in_signs_offset, out_signs_offset;
     ftq_format fmt;
     uint32_t pr, pc, lut_entries;
+    uint64_t lut_hash;
+    int8_t e2m1_clut_override;
+    bool use_fp4_tensor;
     bool fp16_mma_safe;
     bool w8a8_eligible;
     bool is_pt;
@@ -608,6 +648,10 @@ struct TensorView {
 struct MoeTableView {
     id<MTLBuffer> blob, slots, slot_valid, row_rates_pool, scales_pool, lut_half2_pool, lut_e2m1_pool, lut_i8_pool;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
+    uint32_t n_unique_luts;
+    uint64_t lut_hash;
+    int8_t e2m1_clut_override;
+    bool use_fp4_tensor;
     bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out;
     size_t shared_signs_in_off, shared_signs_out_off;
     bool all_fp16_mma_safe, all_w8a8_eligible;

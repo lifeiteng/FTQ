@@ -282,7 +282,8 @@ int test_weighted_reduce_limits(id<MTLDevice> dev, ftq_metal_ctx *ctx, ReduceCas
 }
 
 int test_weighted_reduce_extreme_experts(id<MTLDevice> dev, ftq_metal_ctx *ctx, uint32_t top_k,
-                                        uint16_t rate, float input, float first_prob) {
+                                        uint16_t rate, float input, float first_prob,
+                                        uint32_t n_tokens = 1u, uint32_t prec_flags = 0u) {
     constexpr uint32_t rows = 16u, cols = 64u;
     const float residual_value = rate == 16u ? 1.25f : 0.0f;
     std::vector<ftq::OwnedTensor> slots{make_constant_tiles(rows, cols, rate == 16u ? 1e20f : 0.01f, rate)};
@@ -290,22 +291,28 @@ int test_weighted_reduce_extreme_experts(id<MTLDevice> dev, ftq_metal_ctx *ctx, 
     ftq_metal_moe_table *table = nullptr;
     if (ep_make_moe_table(dev, ctx, slots, 0u, keep, &table) != 0) return 1;
     id<MTLCommandQueue> q = [dev newCommandQueue];
-    id<MTLBuffer> x = [dev newBufferWithLength:top_k * cols * sizeof(float) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> y = [dev newBufferWithLength:rows * sizeof(float) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> residual = [dev newBufferWithLength:rows * sizeof(float) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> ids = [dev newBufferWithLength:top_k * sizeof(int32_t) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> probs = [dev newBufferWithLength:top_k * sizeof(float) options:MTLResourceStorageModeShared];
-    std::fill_n((float *)x.contents, cols, input);
-    std::fill_n((float *)x.contents + cols, (top_k - 1u) * cols, -input);
-    std::fill_n((float *)residual.contents, rows, residual_value);
-    std::fill_n((int32_t *)ids.contents, top_k, -1);
-    std::fill_n((float *)probs.contents, top_k, 1.0f);
-    ((int32_t *)ids.contents)[0] = 0;
-    if (rate == 16u) ((int32_t *)ids.contents)[top_k - 1u] = 0;
-    ((float *)probs.contents)[0] = first_prob;
+    id<MTLBuffer> x = [dev newBufferWithLength:(size_t)n_tokens * top_k * cols * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y = [dev newBufferWithLength:(size_t)n_tokens * rows * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> residual = [dev newBufferWithLength:(size_t)n_tokens * rows * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ids = [dev newBufferWithLength:(size_t)n_tokens * top_k * sizeof(int32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> probs = [dev newBufferWithLength:(size_t)n_tokens * top_k * sizeof(float) options:MTLResourceStorageModeShared];
+    for (uint32_t t = 0u; t < n_tokens; ++t) {
+        float *xt = (float *)x.contents + (size_t)t * top_k * cols;
+        std::fill_n(xt, cols, input);
+        std::fill_n(xt + cols, (top_k - 1u) * cols, -input);
+        int32_t *it = (int32_t *)ids.contents + (size_t)t * top_k;
+        std::fill_n(it, top_k, -1);
+        it[0] = 0;
+        if (rate == 16u && !(first_prob < 1.0f && first_prob > 0.0f)) it[top_k - 1u] = 0;
+        float *pt = (float *)probs.contents + (size_t)t * top_k;
+        std::fill_n(pt, top_k, 1.0f);
+        pt[0] = first_prob;
+    }
+    std::fill_n((float *)residual.contents, (size_t)n_tokens * rows, residual_value);
     ftq_moe_gemm_desc desc;
     ftq_moe_gemm_desc_init(&desc);
-    desc.n_tokens = 1u;
+    desc.prec_flags = prec_flags;
+    desc.n_tokens = n_tokens;
     desc.n_x_slots = desc.top_k = top_k;
     id<MTLCommandBuffer> cmd = [q commandBuffer];
     const ftq_status status = ftq_metal_encode_moe_gemm_f32_weighted_reduce(
@@ -321,17 +328,20 @@ int test_weighted_reduce_extreme_experts(id<MTLDevice> dev, ftq_metal_ctx *ctx, 
     float weights[rows * cols];
     MCHECK(ftq_decode_f32(&view, 0u, 0u, weights, cols * sizeof(float), 0u, nullptr) == FTQ_OK,
            "weighted reduce extreme experts reference weights");
-    for (uint32_t r = 0; r < rows; ++r) {
-        double ref = residual_value;
-        if (rate == 64u) {
-            for (uint32_t c = 0; c < cols; ++c)
-                ref += double(weights[r * cols + c]) * double(input) * double(first_prob);
-        }
-        const float result = ((float *)y.contents)[r];
-        if (!(std::fabs(double(result) - ref) <= 0.001 * std::fabs(ref))) {
-            std::fprintf(stderr, "Metal weighted reduce top_k=%u rate=%u x=%g prob=%g actual=%g expected=%g\n",
-                         top_k, unsigned(rate), input, first_prob, result, ref);
-            MCHECK(false, "weighted reduce extreme experts preserves representable output");
+    const bool single_slot_scaled = (rate == 64u) || (first_prob < 1.0f && first_prob > 0.0f);
+    for (uint32_t t = 0u; t < n_tokens; ++t) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            double ref = residual_value;
+            if (single_slot_scaled) {
+                for (uint32_t c = 0; c < cols; ++c)
+                    ref += double(weights[r * cols + c]) * double(input) * double(first_prob);
+            }
+            const float result = ((float *)y.contents)[(size_t)t * rows + r];
+            if (!std::isfinite(result) || !(std::fabs(double(result) - ref) <= 0.001 * std::fabs(ref))) {
+                std::fprintf(stderr, "Metal weighted reduce T=%u pf=0x%x tok=%u top_k=%u rate=%u x=%g prob=%g actual=%g expected=%g\n",
+                             n_tokens, prec_flags, t, top_k, unsigned(rate), input, first_prob, result, ref);
+                MCHECK(false, "weighted reduce extreme experts preserves representable output");
+            }
         }
     }
     return 0;
@@ -452,8 +462,9 @@ int check_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx, unsigned n, unsig
 
 int test_dense_split_k(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
     if (![dev.name isEqualToString:@"Apple M5 Ultra"]) return 0;
-    // Populate the same K/rate cache first with an unsupported N.
-    if (check_dense_split_k(dev, ctx, 2048, 2560, {{64,1,0}})) return 1;
+    // Populate the same K/rate cache first with an unsupported small N (< 1024), then verify generalized M=16..64 Split-K on N=2048.
+    if (check_dense_split_k(dev, ctx, 512, 2560, {{64,1,0}})) return 1;
+    if (check_dense_split_k(dev, ctx, 2048, 2560, {{16,10,1}, {32,10,1}, {64,10,1}, {128,1,0}})) return 1;
     // A zero row count denotes the original unsplit path. Include ragged M and K tails.
     if (check_dense_split_k(dev, ctx, 4096, 2560,
             {{1,1,0}, {15,1,0}, {16,8,1}, {17,6,1}, {32,6,1}, {33,5,1}, {63,5,1}, {64,5,1},
@@ -534,13 +545,78 @@ int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                       ReduceCase::MixedRate, ReduceCase::VariableRate})
         limit_failures += test_weighted_reduce_limits(dev, ctx, test);
     for (uint32_t top_k : {2u, 8u, 16u, 17u}) {
-        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 16u, 1e20f, 1.0f);
-        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 16u, 1.0f, 1.0f);
-        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 64u, 1e36f, 1.0f);
-        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 64u, 1e38f, 1.0f);
-        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 64u, 1e38f, 0.0f);
+        for (int grouped = 0; grouped < 2; ++grouped) {
+            const uint32_t nt = grouped ? 16u : 1u;
+            const uint32_t pf = grouped ? (FTQ_PREC_ALLOW_FP16 | FTQ_EXEC_PREFILL) : 0u;
+            limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 16u, 1e20f, 1.0f, nt, pf);
+            limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 16u, 1.0f, 1.0f, nt, pf);
+            limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 16u, 1e20f, 1e-10f, nt, pf);
+            limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 64u, 1e36f, 1.0f, nt, pf);
+            limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 64u, 1e38f, 1.0f, nt, pf);
+            limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 64u, 1e38f, 0.0f, nt, pf);
+        }
     }
     limit_failures += test_borrowed_encoder_rebind(dev, ctx);
+    {
+        ftq_ctx *pub_ctx = nullptr;
+        MCHECK(ftq_ctx_create_metal(nullptr, &pub_ctx) == FTQ_OK && pub_ctx != nullptr, "15f create pub_ctx");
+        id<MTLDevice> pdev = (__bridge id<MTLDevice>)ftq_metal_device(pub_ctx);
+        ftq::ThreadPool rpool(2);
+        std::vector<float> rw(128u * 128u, 0.15f);
+        ftq_encode_opts reo0{}, reo1{};
+        ftq_encode_opts_init(&reo0); ftq_encode_opts_init(&reo1);
+        reo0.quality = reo1.quality = FTQ_QUALITY_FAST;
+        reo0.refine_iters = reo1.refine_iters = 1u;
+        reo0.sign_seed = 0x1111ull; reo1.sign_seed = 0x2222ull;
+        auto ru = ftq::encode_f32(rw.data(), 128u, 128u, FTQ_BPW_2_000, FTQ_FLAG_ROT_BOTH_128,
+                                  FTQ_QUALITY_FAST, &rpool, &reo0, FTQ_LUT_E2M1_1024);
+        auto rg = ftq::encode_f32(rw.data(), 128u, 128u, FTQ_BPW_2_000, FTQ_FLAG_ROT_BOTH_128,
+                                  FTQ_QUALITY_FAST, &rpool, &reo1, FTQ_LUT_E2M1_1024);
+        ftq_tensor rtu = ru.view(), rtg = rg.view();
+        uint64_t rbsz = 0u, rw0 = 0u, rw1 = 0u;
+        MCHECK(ftq_blob_size(&rtu, &rbsz) == FTQ_OK, "15f rot moe blob_size");
+        const size_t rst = (size_t)((rbsz + 15ull) & ~15ull);
+        id<MTLBuffer> rmb_u = [pdev newBufferWithLength:2u * rst options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rmb_g = [pdev newBufferWithLength:2u * rst options:MTLResourceStorageModeShared];
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            MCHECK(ftq_blob_write(&rtu, static_cast<uint8_t *>(rmb_u.contents) + s * rst, rbsz, &rw0) == FTQ_OK &&
+                   ftq_blob_write(&rtg, static_cast<uint8_t *>(rmb_g.contents) + s * rst, rbsz, &rw1) == FTQ_OK,
+                   "15f rot moe blob_write");
+        }
+        ftq_moe_part_desc rpds[2]{};
+        ftq_moe_part_desc_init(&rpds[0]); rpds[0].base = ftq_buf_mtl((__bridge void *)rmb_u, 0, rmb_u.length); rpds[0].stride_bytes = rst;
+        ftq_moe_part_desc_init(&rpds[1]); rpds[1].base = ftq_buf_mtl((__bridge void *)rmb_g, 0, rmb_g.length); rpds[1].stride_bytes = rst;
+        ftq_moe_table_desc rtd{};
+        ftq_moe_table_desc_init(&rtd);
+        rtd.mode = FTQ_MOE_TABLE_STATIC; rtd.n_slots = 2u; rtd.n_parts = 2u; rtd.parts = rpds;
+        ftq_moe_table *rmtbl = nullptr;
+        MCHECK(ftq_moe_table_create(pub_ctx, &rtd, &rmtbl) == FTQ_OK, "15f rot moe_table_create");
+        ftq_epilogue rep{};
+        ftq_epilogue_init(&rep);
+        rep.glu_op = FTQ_GLU_SWIGLU;
+        rep.gate_proj = ftq_proj(rmtbl, 1u);
+        ftq_moe_routed_op rrop{};
+        ftq_moe_routed_op_init(&rrop);
+        rrop.n_tokens = 16u;
+        rrop.top_k = 2u;
+        rrop.n_x_slots = 1u;
+        rrop.prec_flags = FTQ_PREC_ALLOW_FP16;
+        rrop.epilogue = &rep;
+        ftq_op_check_arg rmca{};
+        ftq_op_check_arg_init(&rmca, FTQ_OP_MOE_ROUTED);
+        rmca.moe_proj = ftq_proj(rmtbl, 0u);
+        rmca.op_desc = &rrop;
+        ftq_op_requirements rmrq{};
+        ftq_op_requirements_init(&rmrq);
+        if (!(ftq_op_check(pub_ctx, &rmca, &rmrq) == FTQ_OK && rmrq.supported == 1u &&
+              rmrq.selected_path == FTQ_PATH_FP16_MMA)) {
+            std::fprintf(stderr, "15f ROT_BOTH_128 dual MoE SwiGLU op_check got path=%u expected=%u\n",
+                         rmrq.selected_path, FTQ_PATH_FP16_MMA);
+            ++limit_failures;
+        }
+        ftq_moe_table_destroy(rmtbl);
+        ftq_ctx_destroy(pub_ctx);
+    }
     if (limit_failures != 0) return 1;
 
     id<MTLCommandQueue> q = [dev newCommandQueue];
@@ -6180,9 +6256,85 @@ int ftq_test_metal_interop(void) {
                                mrq.selected_path == FTQ_PATH_W8A8_MMA, "21d MoE EXEC_PREFILL selects W8A8_MMA at M=1");
                         MCHECK(run_cmd_moe(ftq_proj(mtbl, 0u), rop) == FTQ_OK, "21d MoE EXEC_PREFILL W8A8 M=1 run");
                     }
+
+                    /* Weighted-reduce op_check contracts: top_k==0 rejected when n_tokens>0, and grouped prefill reports internal scratch + extra launch */
+                    ftq_moe_routed_op wrop{};
+                    ftq_moe_routed_op_init(&wrop);
+                    wrop.output_mode = FTQ_MOE_OUT_WEIGHTED_REDUCE;
+                    wrop.n_tokens = 1u;
+                    wrop.top_k = 0u;
+                    wrop.n_x_slots = 1u;
+                    wrop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_FP16;
+                    wrop.ids = ftq_buf_mtl((__bridge void *)b_ids, 0, TOPK * 4u);
+                    wrop.x   = ftq_buf_mtl((__bridge void *)bx, 0, C * 4u);
+                    wrop.probs = ftq_buf_mtl((__bridge void *)b_prb, 0, TOPK * 4u);
+                    wrop.y   = ftq_buf_mtl((__bridge void *)b_ym, 0, R * 4u);
+                    mca.op_desc = &wrop;
+                    MCHECK(ftq_op_check(ctx, &mca, &mrq) == FTQ_OK && mrq.supported == 0u &&
+                           mrq.reject_reason == FTQ_ERROR_INVALID_ARG,
+                           "21d weighted_reduce op_check rejects top_k==0 when n_tokens>0");
+                    wrop.top_k = TOPK;
+                    MCHECK(ftq_op_check(ctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
+                           mrq.selected_path == FTQ_PATH_WEIGHTED_REDUCE &&
+                           mrq.extra_launches >= 1u && mrq.internal_scratch_bytes > 0u,
+                           "21d grouped weighted_reduce op_check reports internal_scratch_bytes & extra_launches");
                 }
 
                 ftq_moe_table_destroy(mtbl);
+
+                /* TDD Regression (#114 #2 / #115 #3): Dual-table ROT_BOTH_128 MoE SwiGLU at T=16, ALLOW_FP16
+                 * executes grouped FP16_MMA and must report FTQ_PATH_FP16_MMA in ftq_op_check (not FTQ_PATH_F32). */
+                {
+                    const uint32_t RR = 128u, RC = 128u;
+                    std::vector<float> rw(RR * RC, 0.15f);
+                    ftq_encode_opts reo0 = eo, reo1 = eo;
+                    reo0.sign_seed = 0x1111ull;
+                    reo1.sign_seed = 0x2222ull;
+                    auto ru = ftq::encode_f32(rw.data(), RR, RC, FTQ_BPW_2_000, FTQ_FLAG_ROT_BOTH_128,
+                                              FTQ_QUALITY_FAST, &pool, &reo0, FTQ_LUT_E2M1_1024);
+                    auto rg = ftq::encode_f32(rw.data(), RR, RC, FTQ_BPW_2_000, FTQ_FLAG_ROT_BOTH_128,
+                                              FTQ_QUALITY_FAST, &pool, &reo1, FTQ_LUT_E2M1_1024);
+                    ftq_tensor rtu = ru.view(), rtg = rg.view();
+                    uint64_t rbsz = 0u, rw0 = 0u, rw1 = 0u;
+                    MCHECK(ftq_blob_size(&rtu, &rbsz) == FTQ_OK, "21d rot moe blob_size");
+                    const size_t rst = (size_t)((rbsz + 15ull) & ~15ull);
+                    id<MTLBuffer> rmb_u = [dev newBufferWithLength:2u * rst options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> rmb_g = [dev newBufferWithLength:2u * rst options:MTLResourceStorageModeShared];
+                    for (uint32_t s = 0u; s < 2u; ++s) {
+                        MCHECK(ftq_blob_write(&rtu, static_cast<uint8_t *>(rmb_u.contents) + s * rst, rbsz, &rw0) == FTQ_OK &&
+                               ftq_blob_write(&rtg, static_cast<uint8_t *>(rmb_g.contents) + s * rst, rbsz, &rw1) == FTQ_OK,
+                               "21d rot moe blob_write");
+                    }
+                    ftq_moe_part_desc rpds[2]{};
+                    ftq_moe_part_desc_init(&rpds[0]); rpds[0].base = ftq_buf_mtl((__bridge void *)rmb_u, 0, rmb_u.length); rpds[0].stride_bytes = rst;
+                    ftq_moe_part_desc_init(&rpds[1]); rpds[1].base = ftq_buf_mtl((__bridge void *)rmb_g, 0, rmb_g.length); rpds[1].stride_bytes = rst;
+                    ftq_moe_table_desc rtd{};
+                    ftq_moe_table_desc_init(&rtd);
+                    rtd.mode = FTQ_MOE_TABLE_STATIC; rtd.n_slots = 2u; rtd.n_parts = 2u; rtd.parts = rpds;
+                    ftq_moe_table *rmtbl = nullptr;
+                    MCHECK(ftq_moe_table_create(ctx, &rtd, &rmtbl) == FTQ_OK, "21d rot moe_table_create");
+                    ftq_epilogue rep{};
+                    ftq_epilogue_init(&rep);
+                    rep.glu_op = FTQ_GLU_SWIGLU;
+                    rep.gate_proj = ftq_proj(rmtbl, 1u);
+                    ftq_moe_routed_op rrop{};
+                    ftq_moe_routed_op_init(&rrop);
+                    rrop.n_tokens = 16u;
+                    rrop.top_k = 2u;
+                    rrop.n_x_slots = 1u;
+                    rrop.prec_flags = FTQ_PREC_ALLOW_FP16;
+                    rrop.epilogue = &rep;
+                    ftq_op_check_arg rmca{};
+                    ftq_op_check_arg_init(&rmca, FTQ_OP_MOE_ROUTED);
+                    rmca.moe_proj = ftq_proj(rmtbl, 0u);
+                    rmca.op_desc = &rrop;
+                    ftq_op_requirements rmrq{};
+                    ftq_op_requirements_init(&rmrq);
+                    MCHECK(ftq_op_check(ctx, &rmca, &rmrq) == FTQ_OK && rmrq.supported == 1u &&
+                           rmrq.selected_path == FTQ_PATH_FP16_MMA,
+                           "21d ROT_BOTH_128 dual MoE SwiGLU T=16 ALLOW_FP16 op_check reports FTQ_PATH_FP16_MMA");
+                    ftq_moe_table_destroy(rmtbl);
+                }
             }
 
             ftq_weight_destroy(mw_vr);

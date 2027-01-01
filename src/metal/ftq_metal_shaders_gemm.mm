@@ -1078,51 +1078,100 @@ kernel void moe_gemv_f32_uniform_norot_clut(FTQ_MOE_GEMV_ARGS(constant uint *)) 
     FTQ_MOE_GEMV_CALL(true, nullptr, nullptr, nullptr, nullptr, false, true, static_nc, static_fine_bits, lut_shift, lut_mask)
 }
 
-inline void moe_gemv_r4_run_lut(constant const uint *lut_pool_base, ulong lut_off_elems,
-                                threadgroup const uint *, threadgroup const half2 *,
-                                device const uint *slot_payload, device const uchar *signs_base,
-                                device const float *x_src, thread const TileRowRate &row,
-                                thread const MetalMoeSlot &sl, constant MetalMoeArgs &ma,
-                                uint r, uint half_base, uint prev_lane, thread const RingRowPlan &rp,
-                                uint ks_id, uint lane, uint ks, uint k_tiles, uint x_limit, bool aligned_x16,
-                                thread GemvRowAcc &ra) {
-    if (lut_is_e2m1) {
-        constant const uchar *slot_u8 = (constant const uchar *)advance_lut_pool_const(lut_pool_base, lut_off_elems);
-        if (static_fine_bits <= 1u) {
-            moe_gemv_kloop<false>(slot_payload, signs_base, x_src, row, sl, ma,
-                                  PackedE2M1SubConstLut{slot_u8}, nullptr, nullptr, nullptr, r, half_base,
-                                  prev_lane, static_nc, static_fine_bits, rp, lut_shift, lut_mask,
-                                  ks_id, lane, ks, false, true, k_tiles, x_limit, aligned_x16, ra);
-            ra.c *= 4096.0f;
+template <bool HasF2Tg, typename Lut2Type>
+inline void moe_gemv_r4_kloop_pair(device const uint *slot_payload, device const float *x_src,
+                                   bool valid_tr0, thread const TileRowRate &row0,
+                                   bool valid_tr1, thread const TileRowRate &row1,
+                                   Lut2Type lut2, threadgroup const half2 *f2_tg, threadgroup const half2 *f3_tg,
+                                   uint r, uint half_base, uint prev_lane, thread const RingRowPlan &rp,
+                                   uint sg, uint nsg, uint k_tiles, uint x_limit, bool aligned_x16,
+                                   thread GemvRowAcc &ra0, thread GemvRowAcc &ra1) {
+    const uint stride_words = static_nc / 2u + 8u * static_fine_bits;
+    device const uint *base0 = slot_payload + (valid_tr0 ? row0.word_offset : 0ull);
+    device const uint *base1 = slot_payload + (valid_tr1 ? row1.word_offset : 0ull);
+    for (uint k = sg; k < k_tiles; k += nsg) {
+        uint c0 = k * 16u;
+        float4 xv[4];
+        if (aligned_x16 && c0 + 16u <= x_limit) {
+            device const float4 *xp = (device const float4 *)(x_src + c0);
+            xv[0] = xp[0];
+            xv[1] = xp[1];
+            xv[2] = xp[2];
+            xv[3] = xp[3];
         } else {
-            moe_gemv_kloop<false>(slot_payload, signs_base, x_src, row, sl, ma,
-                                  PackedE2M1NormConstLut{slot_u8}, nullptr, nullptr, nullptr, r, half_base,
-                                  prev_lane, static_nc, static_fine_bits, rp, lut_shift, lut_mask,
-                                  ks_id, lane, ks, false, true, k_tiles, x_limit, aligned_x16, ra);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                uint base = c0 + 4u * j;
+                xv[j] = float4((base + 0u < x_limit) ? x_src[base + 0u] : 0.0f,
+                               (base + 1u < x_limit) ? x_src[base + 1u] : 0.0f,
+                               (base + 2u < x_limit) ? x_src[base + 2u] : 0.0f,
+                               (base + 3u < x_limit) ? x_src[base + 3u] : 0.0f);
+            }
         }
-    } else {
-        moe_gemv_kloop<false>(slot_payload, signs_base, x_src, row, sl, ma,
-                              lut_pool_base + lut_off_elems, nullptr, nullptr, nullptr, r, half_base,
-                              prev_lane, static_nc, static_fine_bits, rp, lut_shift, lut_mask,
-                              ks_id, lane, ks, false, true, k_tiles, x_limit, aligned_x16, ra);
+        if (valid_tr0) {
+            device const uint *t0 = base0 + ulong(k) * stride_words;
+            RawTileWords cur0{};
+            load_tile_raw(t0, r, static_nc, static_fine_bits, rp, cur0);
+            eval_tile_raw_acc_f32<HasF2Tg>(t0, cur0, lut2, r, half_base, prev_lane, static_nc, static_fine_bits, true,
+                                           row0.fine_delta, rp, lut_shift, lut_mask, f2_tg, f3_tg, xv, ra0);
+        }
+        if (valid_tr1) {
+            device const uint *t1 = base1 + ulong(k) * stride_words;
+            RawTileWords cur1{};
+            load_tile_raw(t1, r, static_nc, static_fine_bits, rp, cur1);
+            eval_tile_raw_acc_f32<HasF2Tg>(t1, cur1, lut2, r, half_base, prev_lane, static_nc, static_fine_bits, true,
+                                           row1.fine_delta, rp, lut_shift, lut_mask, f2_tg, f3_tg, xv, ra1);
+        }
     }
 }
 
-inline void moe_gemv_r4_run_lut(device const uint *, ulong,
-                                threadgroup const uint *table_u32, threadgroup const half2 *fine_tg,
-                                device const uint *slot_payload, device const uchar *signs_base,
-                                device const float *x_src, thread const TileRowRate &row,
-                                thread const MetalMoeSlot &sl, constant MetalMoeArgs &ma,
-                                uint r, uint half_base, uint prev_lane, thread const RingRowPlan &rp,
-                                uint ks_id, uint lane, uint ks, uint k_tiles, uint x_limit, bool aligned_x16,
-                                thread GemvRowAcc &ra) {
-    moe_gemv_kloop<true>(slot_payload, signs_base, x_src, row, sl, ma,
-                         table_u32, fine_tg, fine_tg, nullptr, r, half_base,
-                         prev_lane, static_nc, static_fine_bits, rp, lut_shift, lut_mask,
-                         ks_id, lane, ks, false, true, k_tiles, x_limit, aligned_x16, ra);
+inline void moe_gemv_r4_run_pair(constant const uint *lut_pool_base, ulong lut_off_elems,
+                                 threadgroup const uint *, threadgroup const half2 *,
+                                 device const uint *slot_payload, device const float *x_src,
+                                 bool valid_tr0, thread const TileRowRate &row0,
+                                 bool valid_tr1, thread const TileRowRate &row1,
+                                 uint r, uint half_base, uint prev_lane, thread const RingRowPlan &rp,
+                                 uint sg, uint nsg, uint k_tiles, uint x_limit, bool aligned_x16,
+                                 thread GemvRowAcc &ra0, thread GemvRowAcc &ra1) {
+    if (lut_is_e2m1) {
+        constant const uchar *slot_u8 = (constant const uchar *)advance_lut_pool_const(lut_pool_base, lut_off_elems);
+        if (static_fine_bits <= 1u) {
+            moe_gemv_r4_kloop_pair<false>(slot_payload, x_src, valid_tr0, row0, valid_tr1, row1,
+                                          PackedE2M1SubConstLut{slot_u8}, nullptr, nullptr,
+                                          r, half_base, prev_lane, rp, sg, nsg, k_tiles, x_limit, aligned_x16,
+                                          ra0, ra1);
+            ra0.c *= 4096.0f;
+            ra1.c *= 4096.0f;
+        } else {
+            moe_gemv_r4_kloop_pair<false>(slot_payload, x_src, valid_tr0, row0, valid_tr1, row1,
+                                          PackedE2M1NormConstLut{slot_u8}, nullptr, nullptr,
+                                          r, half_base, prev_lane, rp, sg, nsg, k_tiles, x_limit, aligned_x16,
+                                          ra0, ra1);
+        }
+    } else {
+        moe_gemv_r4_kloop_pair<false>(slot_payload, x_src, valid_tr0, row0, valid_tr1, row1,
+                                      lut_pool_base + lut_off_elems, nullptr, nullptr,
+                                      r, half_base, prev_lane, rp, sg, nsg, k_tiles, x_limit, aligned_x16,
+                                      ra0, ra1);
+    }
 }
 
-// Multi-tile-row unrotated MoE decode (4 tile-rows / 64 rows per TG sharing table[256] + fine_tg + slot decode).
+inline void moe_gemv_r4_run_pair(device const uint *, ulong,
+                                 threadgroup const uint *table_u32, threadgroup const half2 *fine_tg,
+                                 device const uint *slot_payload, device const float *x_src,
+                                 bool valid_tr0, thread const TileRowRate &row0,
+                                 bool valid_tr1, thread const TileRowRate &row1,
+                                 uint r, uint half_base, uint prev_lane, thread const RingRowPlan &rp,
+                                 uint sg, uint nsg, uint k_tiles, uint x_limit, bool aligned_x16,
+                                 thread GemvRowAcc &ra0, thread GemvRowAcc &ra1) {
+    moe_gemv_r4_kloop_pair<true>(slot_payload, x_src, valid_tr0, row0, valid_tr1, row1,
+                                 table_u32, fine_tg, fine_tg,
+                                 r, half_base, prev_lane, rp, sg, nsg, k_tiles, x_limit, aligned_x16,
+                                 ra0, ra1);
+}
+
+// Multi-tile-row unrotated MoE decode: 4 tile-rows (64 rows) per TG with 4x intra-simdgroup x-register reuse
+// (uniform 32-lane x broadcast across both half-simdgroups and 2 tile-rows per lane) and uniform barriers.
 template <uint NSG, bool CLUT, typename LutPoolPtr>
 inline void moe_gemv_norot_r4_body(device const uint *payload_words, device const TileRowRate *row_rates_pool,
                                    device const float *scales_pool, LutPoolPtr lut_half2_pool,
@@ -1132,7 +1181,7 @@ inline void moe_gemv_norot_r4_body(device const uint *payload_words, device cons
                                    threadgroup uint4 *table, threadgroup half2 *fine_tg,
                                    threadgroup float *part_flat,
                                    uint2 group, uint sg, uint lane) {
-    constexpr uint KS = NSG / 4u;
+    (void)signs_base;
     uint p = group.y;
     if (p >= ma.n_pairs) return;
     uint t = p / ma.top_k;
@@ -1141,35 +1190,41 @@ inline void moe_gemv_norot_r4_body(device const uint *payload_words, device cons
     int32_t raw_id = *(device const int32_t *)((device const uchar *)ids + ulong(t) * ma.ids_tok_s + ulong(s) * ma.ids_slot_s);
     int slot = moe_resolve_slot(raw_id, expert_to_slot, ma, slots);
 
-    uint tr_local = sg / KS;
-    uint ks_id = sg % KS;
-    uint tr = 4u * group.x + tr_local;
-    uint r = lane & 15u;
-    uint outRow = 16u * tr + r;
+    const uint nthr = 32u * NSG;
+    const uint tid = 32u * sg + lane;
+    const uint tr_base = 4u * group.x;
     device float *y_dst = ma.y_is_rot_buf
                               ? (y + ulong(p) * ma.pr_max)
                               : (device float *)((device uchar *)y + ulong(t) * ma.y_tok_s + ulong(s) * ma.y_slot_s);
     if (slot < 0) {
-        if (!ma.y_is_rot_buf && ((ma.flags & 2u) == 0u) && ks_id == 0u && lane < 16u && outRow < ma.valid_rows) {
-            y_dst[outRow] = 0.0f;
+        if (!ma.y_is_rot_buf && ((ma.flags & 2u) == 0u)) {
+            for (uint idx = tid; idx < 64u; idx += nthr) {
+                uint outRow = 16u * tr_base + idx;
+                if (outRow < ma.valid_rows) y_dst[outRow] = 0.0f;
+            }
         }
         return;
     }
 
     MetalMoeSlot sl = slots[slot];
     uint active_rows = ((sl.flags & 2u) != 0u) ? sl.pr : ma.valid_rows;
-    if (16u * (4u * group.x) >= active_rows) return;
+    if (16u * tr_base >= active_rows) return;
 
-    uint tid = 32u * sg + lane;
     if (!CLUT) {
-        moe_gemv_fill_lut(lut_half2_pool, sl.lut_half2_off_elems, table, fine_tg, tid, 32u * NSG,
+        moe_gemv_fill_lut(lut_half2_pool, sl.lut_half2_off_elems, table, fine_tg, tid, nthr,
                           lut_mask, true, static_fine_bits);
     }
-    if (16u * tr >= active_rows) return;
 
-    TileRowRate row = row_rates_pool[sl.row_rates_off_elems + tr];
-    uint half_base = lane & 16u;
-    uint prev_lane = half_base | ((r - 1u) & 15u);
+    const uint h_id = lane >> 4;
+    const uint r = lane & 15u;
+    const uint half_base = lane & 16u;
+    const uint prev_lane = half_base | ((r - 1u) & 15u);
+    const uint tr0 = tr_base + h_id;
+    const uint tr1 = tr_base + 2u + h_id;
+    const bool valid_tr0 = (16u * tr0 < active_rows);
+    const bool valid_tr1 = (16u * tr1 < active_rows);
+    TileRowRate row0 = valid_tr0 ? row_rates_pool[sl.row_rates_off_elems + tr0] : TileRowRate{};
+    TileRowRate row1 = valid_tr1 ? row_rates_pool[sl.row_rates_off_elems + tr1] : TileRowRate{};
     RingRowPlan rp{};
     if (static_nc != 32u && static_nc <= 48u) rp = make_ring_row_plan(r, static_nc);
 
@@ -1180,56 +1235,58 @@ inline void moe_gemv_norot_r4_body(device const uint *payload_words, device cons
     uint k_tiles = sl.pc / 16u;
     uint x_limit = ma.x_is_rot_buf ? sl.pc : ma.valid_cols;
     bool aligned_x16 = (ulong(x_src) & 15ull) == 0ull;
-    GemvRowAcc ra = gemv_row_acc_zero();
-    moe_gemv_r4_run_lut(lut_half2_pool, sl.lut_half2_off_elems, (threadgroup const uint *)table, fine_tg,
-                        slot_payload, signs_base, x_src, row, sl, ma, r, half_base, prev_lane, rp,
-                        ks_id, lane, KS, k_tiles, x_limit, aligned_x16, ra);
-    float acc = gemv_row_acc_finish(ra, static_fine_bits, true, row.fine_delta);
-    acc += simd_shuffle_xor(acc, 16u);
-    if (KS == 1u) {
-        if (lane < 16u && outRow < active_rows) {
-            y_dst[outRow] = acc * scales_pool[sl.scales_off_elems + outRow];
-        }
-        return;
-    }
-    if (lane < 16u) part_flat[(tr_local * KS + ks_id) * 16u + r] = acc;
+    GemvRowAcc ra0 = gemv_row_acc_zero();
+    GemvRowAcc ra1 = gemv_row_acc_zero();
+    moe_gemv_r4_run_pair(lut_half2_pool, sl.lut_half2_off_elems, (threadgroup const uint *)table, fine_tg,
+                         slot_payload, x_src, valid_tr0, row0, valid_tr1, row1,
+                         r, half_base, prev_lane, rp, sg, NSG, k_tiles, x_limit, aligned_x16, ra0, ra1);
+    float acc0 = valid_tr0 ? gemv_row_acc_finish(ra0, static_fine_bits, true, row0.fine_delta) : 0.0f;
+    float acc1 = valid_tr1 ? gemv_row_acc_finish(ra1, static_fine_bits, true, row1.fine_delta) : 0.0f;
+    part_flat[sg * 64u + h_id * 16u + r] = acc0;
+    part_flat[sg * 64u + (2u + h_id) * 16u + r] = acc1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (ks_id == 0u && lane < 16u && outRow < active_rows) {
-        float sum = 0.0f;
-        for (uint i = 0u; i < KS; ++i) sum += part_flat[(tr_local * KS + i) * 16u + r];
-        y_dst[outRow] = sum * scales_pool[sl.scales_off_elems + outRow];
+    for (uint idx = tid; idx < 64u; idx += nthr) {
+        uint outRow = 16u * tr_base + idx;
+        if (outRow < active_rows) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < NSG; ++i) sum += part_flat[i * 64u + idx];
+            y_dst[outRow] = sum * scales_pool[sl.scales_off_elems + outRow];
+        }
     }
 }
 
 kernel void moe_gemv_f32_uniform_norot_r4_s4(FTQ_MOE_GEMV_ARGS(device const uint *)) {
     threadgroup uint4 table[256];
     threadgroup half2 fine_tg[64];
+    threadgroup float partial[4u][64u];
     (void)nsg;
     moe_gemv_norot_r4_body<4u, false>(payload_words, row_rates_pool, scales_pool, lut_half2_pool, slots, ids,
-                                      expert_to_slot, x, y, signs_base, ma, table, fine_tg, nullptr, group, sg, lane);
+                                      expert_to_slot, x, y, signs_base, ma, table, fine_tg, &partial[0][0], group, sg, lane);
 }
 
 kernel void moe_gemv_f32_uniform_norot_r4_s8(FTQ_MOE_GEMV_ARGS(device const uint *)) {
     threadgroup uint4 table[256];
     threadgroup half2 fine_tg[64];
-    threadgroup float partial[4u][2u][16u];
+    threadgroup float partial[8u][64u];
     (void)nsg;
     moe_gemv_norot_r4_body<8u, false>(payload_words, row_rates_pool, scales_pool, lut_half2_pool, slots, ids,
-                                      expert_to_slot, x, y, signs_base, ma, table, fine_tg, &partial[0][0][0],
+                                      expert_to_slot, x, y, signs_base, ma, table, fine_tg, &partial[0][0],
                                       group, sg, lane);
 }
 
 kernel void moe_gemv_f32_uniform_norot_r4_clut_s4(FTQ_MOE_GEMV_ARGS(constant uint *)) {
+    threadgroup float partial[4u][64u];
     (void)nsg;
     moe_gemv_norot_r4_body<4u, true>(payload_words, row_rates_pool, scales_pool, lut_half2_pool, slots, ids,
-                                     expert_to_slot, x, y, signs_base, ma, nullptr, nullptr, nullptr, group, sg, lane);
+                                     expert_to_slot, x, y, signs_base, ma, nullptr, nullptr, &partial[0][0], group, sg, lane);
 }
 
 kernel void moe_gemv_f32_uniform_norot_r4_clut_s8(FTQ_MOE_GEMV_ARGS(constant uint *)) {
-    threadgroup float partial[4u][2u][16u];
+    threadgroup float partial[8u][64u];
     (void)nsg;
     moe_gemv_norot_r4_body<8u, true>(payload_words, row_rates_pool, scales_pool, lut_half2_pool, slots, ids,
-                                     expert_to_slot, x, y, signs_base, ma, nullptr, nullptr, &partial[0][0][0],
+                                     expert_to_slot, x, y, signs_base, ma, nullptr, nullptr, &partial[0][0],
                                      group, sg, lane);
 }
 #undef FTQ_MOE_GEMV_ARGS
@@ -2582,25 +2639,26 @@ kernel void gemm_f16_split_k(device const uint *payload [[buffer(0)]],
     // Reuse the LUT and two weight tiles as the FP32 output tile after the K loop.
     threadgroup uint4 storage[TM > 64 ? TM * 16 : 1024];
     const uint tid = 32u * sg + lane;
-    storage[tid] = lut[tid];
-    storage[tid + 128u] = lut[tid + 128u];
+    storage[tid] = load_lut_h2x4_dev(lut, tid);
+    storage[tid + 128u] = load_lut_h2x4_dev(lut, tid + 128u);
     const uint m0 = group.y * uint(TM);
     const uint valid = min(uint(TM), cfg.z - m0);
     // Partition whole 32-element MMA steps, including the remainder of uneven splits.
     const uint steps = cfg.x / 2u;
     const uint start = 2u * ((steps * group.z) / cfg.w);
     const uint count = 2u * ((steps * (group.z + 1u)) / cfg.w) - start;
-    const uint stride = 16u + 8u * static_fine_bits;
+    const uint stride = uint(static_nc >> 1u) + 8u * static_fine_bits;
     const uint pc = cfg.x * 16u;
     TileRowRate row = rates[group.x * 4u + sg];
     const uint r = lane & 15u, base = lane & 16u;
     RingRowPlan rp{};
+    if (static_nc != 32u && static_nc <= 48u) rp = make_ring_row_plan(r, static_nc);
     threadgroup float *acc = (threadgroup float *)storage;
     gemm_f16_tensor_kloop<32, TM>(
-        payload + row.word_offset + start * stride, stride, true, row.fine_delta,
-        32u, static_fine_bits, rp, (threadgroup const uint *)storage, 21u, 1023u,
+        payload + row.word_offset + ulong(start) * stride, stride, true, row.fine_delta,
+        uint(static_nc), static_fine_bits, rp, (threadgroup const uint *)storage, 21u, 1023u,
         (threadgroup half *)(storage + 256), (threadgroup half *)(storage + 512),
-        (device half *)(x + m0 * pc + start * 16u), pc, valid, count,
+        (device half *)(x + ulong(m0) * pc + ulong(start) * 16u), pc, valid, count,
         sg, r, lane >> 4, base, base | ((r - 1u) & 15u), acc);
     for (uint i = tid; i < valid * 64u; i += 128u) {
         const uint m = group.z * cfg.z + m0 + (i >> 6);

@@ -302,6 +302,12 @@ static ftq_status cpu_weight_bind(void * /*ctx_impl*/, const ftq_weight_bind_des
             wd->lut = builtin_pair_lut(wd->tensor.fmt.lut_kind, wd->tensor.fmt.lut_id, wd->tensor.fmt.lut_version);
             if (!wd->lut) { free_weight_data(wd); return FTQ_ERROR_UNSUPPORTED; }
         }
+        if (is_lut_dyadic_i8_grid(wd->tensor.fmt.lut_kind)) {
+            resolve_lut_i8(&wd->tensor, wd->i8_lut.a, wd->i8_lut.b, &wd->i8_lut.shift, &wd->i8_lut.mask);
+            wd->i8_lut.max_abs = max_lut_abs_i8_from_raw(
+                wd->tensor.fmt.lut_kind, wd->tensor.fmt.lut_id, wd->tensor.fmt.lut_version, wd->tensor.lut);
+            wd->i8_lut.valid = 1u;
+        }
         wd->padded_rows = padded_rows_for(wd->tensor.fmt);
         wd->padded_cols = padded_cols_for(wd->tensor.fmt);
         wd->caps = compute_weight_caps(wd->tensor.fmt);
@@ -851,7 +857,9 @@ static ftq_status cpu_linear(void *ctx_impl, const ftq_cmd *cmd,
     ftq_cmd eff_cmd = resolve_effective_cmd(ctx, cmd);
     return cpu_linear_impl(&wd->tensor, wd->lut,
                            gd ? &gd->tensor : nullptr, gd ? gd->lut : nullptr,
-                           op, &eff_cmd, false);
+                           op, &eff_cmd, false,
+                           wd->i8_lut.valid ? &wd->i8_lut : nullptr,
+                           (gd && gd->i8_lut.valid) ? &gd->i8_lut : nullptr);
 }
 
 static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
@@ -1449,7 +1457,8 @@ static ftq_status cpu_decode(void *ctx_impl, const ftq_cmd *cmd,
     const auto *ctx = static_cast<const CpuCtxImpl *>(ctx_impl);
     const auto *wd = static_cast<const CpuWeightData *>(w->impl);
     ftq_cmd eff_cmd = resolve_effective_cmd(ctx, cmd);
-    return cpu_decode_impl(&wd->tensor, wd->lut, op, &eff_cmd, false);
+    return cpu_decode_impl(&wd->tensor, wd->lut, op, &eff_cmd, false,
+                           wd->i8_lut.valid ? &wd->i8_lut : nullptr);
 }
 
 static ftq_status cpu_fwht128(void * /*ctx_impl*/, const ftq_cmd * /*cmd*/,

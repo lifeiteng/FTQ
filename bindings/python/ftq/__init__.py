@@ -205,7 +205,9 @@ FTQ_FLAG_VAR_RATE = 1 << 2
 FTQ_FLAG_CUSTOM_LUT = 1 << 3
 FTQ_FLAG_ROW_TILE = 1 << 4
 FTQ_FLAG_PASSTHROUGH = 1 << 5
+FTQ_HAS_ROW_TILE = 1
 FTQ_HAS_PASSTHROUGH = 1
+FTQ_HAS_PACKED_E2M1_LUT = 1
 
 FTQ_PT_E2M1_MXFP4 = 0x10
 FTQ_PT_E2M1_NVFP4_MUL = 0x11
@@ -241,9 +243,35 @@ FTQ_LUT_ID_E2M1_S150 = 2
 FTQ_LUT_ID_E2M1_R165 = 3
 FTQ_LUT_ID_E2M1_P1_ROT = 4
 FTQ_LUT_ID_E2M1_P1_UNROT = 5
+FTQ_LUT_ID_E2M1_P1_ROT_LO = 6
 
 FTQ_LUT_VER_CUSTOM = 0
 FTQ_LUT_VER_V1 = 1
+
+
+def ftq_default_lut_id(lut_kind: int, flags: int, rate_q3: int) -> int:
+    """Return basis- and rate-aware canonical built-in LUT ID matching C `ftq_default_lut_id`."""
+    fl = int(flags)
+    if fl & FTQ_FLAG_CUSTOM_LUT:
+        return FTQ_LUT_ID_CUSTOM
+    if int(lut_kind) == FTQ_LUT_E2M1_1024:
+        if fl & (FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128):
+            rq = int(rate_q3)
+            return FTQ_LUT_ID_E2M1_P1_ROT_LO if (0 < rq <= 18) else FTQ_LUT_ID_E2M1_P1_ROT
+        return FTQ_LUT_ID_E2M1_P1_UNROT
+    return FTQ_LUT_ID_GAUSS_FIB
+
+
+def _validate_lut_id(lut_id: int) -> int:
+    if isinstance(lut_id, (bool, np.bool_)):
+        raise ValueError("lut_id must be a uint16 integer")
+    try:
+        lid = operator.index(lut_id)
+    except TypeError as exc:
+        raise ValueError("lut_id must be a uint16 integer") from exc
+    if not 0 <= lid <= 0xFFFF:
+        raise ValueError(f"lut_id must be in [0, 65535], got {lid}")
+    return lid
 
 FTQ_SCALE_FP16 = 0
 FTQ_SCALE_FP32 = 1
@@ -945,7 +973,7 @@ class FtqError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 def _find_library() -> Path:
-    for env_key in ("FTQ_LIB_PATH", "FTQ_LIB"):
+    for env_key in ("FTQ_LIB_PATH", "FTQ_LIBRARY_PATH", "FTQ_LIB"):
         env_path = os.environ.get(env_key)
         if env_path:
             p = Path(env_path)
@@ -1040,6 +1068,8 @@ def _lib() -> ctypes.CDLL:
         lib.ftq_builtin_lut_fp16_1024.restype = ctypes.POINTER(ctypes.c_uint16)
         lib.ftq_builtin_lut_fp16_512.argtypes = []
         lib.ftq_builtin_lut_fp16_512.restype = ctypes.POINTER(ctypes.c_uint16)
+        lib.ftq_builtin_lut_e2m1_1024.argtypes = []
+        lib.ftq_builtin_lut_e2m1_1024.restype = ctypes.POINTER(ctypes.c_uint8)
         lib.ftq_builtin_lut_int8_scale.argtypes = []
         lib.ftq_builtin_lut_int8_scale.restype = ctypes.c_float
         lib.ftq_lut_byte_size.argtypes = [ctypes.c_uint8]
@@ -1361,6 +1391,29 @@ def _builtin_lut_snapshot(lut_kind: int, lut_id: int, lut_version: int) -> np.nd
     return arr
 
 
+def builtin_lut_resolve(lut_kind: int, lut_id: int, lut_version: int = FTQ_LUT_VER_V1) -> np.ndarray:
+    """Return an owned read-only uint8 snapshot of a canonical built-in LUT from libftq."""
+    if (
+        isinstance(lut_kind, (bool, np.bool_))
+        or isinstance(lut_id, (bool, np.bool_))
+        or isinstance(lut_version, (bool, np.bool_))
+    ):
+        raise ValueError("lut_kind, lut_id, and lut_version must be integers")
+    lk = operator.index(lut_kind)
+    lid = operator.index(lut_id)
+    lver = operator.index(lut_version)
+    if not (0 <= lk <= 0xFF and 0 <= lid <= 0xFFFF and 0 <= lver <= 0xFFFF):
+        raise ValueError(f"built-in LUT identifiers out of wire range: ({lk}, {lid}, {lver})")
+    return _builtin_lut_snapshot(lk, lid, lver)
+
+
+def builtin_lut_e2m1_1024(
+    lut_id: int = FTQ_LUT_ID_GAUSS_FIB, lut_version: int = FTQ_LUT_VER_V1
+) -> np.ndarray:
+    """Return an owned read-only 1024-byte uint8 snapshot of a built-in Packed E2M1 LUT (IDs 1..6)."""
+    return builtin_lut_resolve(FTQ_LUT_E2M1_1024, lut_id, lut_version)
+
+
 def _normalize_custom_lut_np(custom_lut: Union[np.ndarray, memoryview], lut_kind: int) -> np.ndarray:
     """Validate and normalize an externally provided custom LUT to canonical raw uint8 bytes."""
     arr = np.asarray(custom_lut)
@@ -1446,6 +1499,7 @@ class Tensor:
             rates = np.ndarray((count,), dtype=np.uint16, buffer=row_meta,
                                offset=FtqRowMeta.rate_q3.offset, strides=(stride,)).copy()
         sz = FtqBufferSizes()
+        _check(_lib().ftq_format_validate(ctypes.byref(fmt)))
         _check(_lib().ftq_encode_sizes(ctypes.byref(fmt),
                                        rates.ctypes.data if rates is not None else None,
                                        ctypes.byref(sz)))
@@ -1483,8 +1537,8 @@ class Tensor:
             signs_out=signs_out.ctypes.data if signs_out is not None else None,
             row_meta=row_meta.ctypes.data if row_meta is not None else None,
         )
-        if is_pt and not native_validation:
-            # Validate pass-through scale values (O(scales)) on wrap, add_tensor, and write.
+        if not native_validation:
+            # Validate scale values and custom/built-in LUT invariants on wrap, add_tensor, and write.
             _check(_lib().ftq_tensor_validate(ctypes.byref(tv)))
         pinned = tuple(a for a in (payload, scales, lut, signs_in, signs_out, row_meta, owner) if a is not None)
         return tv, pinned
@@ -2253,6 +2307,7 @@ def blob_size_for_format(
     rot_out: Optional[bool] = None,
     row_tile: bool = False,
     lut_kind: Optional[int] = None,
+    lut_id: int = 0,
     scale_kind: int = FTQ_SCALE_FP16,
     custom_lut: Union[bool, np.ndarray, memoryview] = False,
     row_rates_q3: Optional[Sequence[int]] = None,
@@ -2274,10 +2329,13 @@ def blob_size_for_format(
         raise ValueError("rows and cols must be positive uint32 integers")
     if row_bpws is not None and row_rates_q3 is not None:
         raise ValueError("supply only one of row_bpws and row_rates_q3")
+    lid = _validate_lut_id(lut_id)
     rq = 16 if (bpw is None and rate_q3 is None) else _rate_q3(bpw, rate_q3)
     is_custom_bool = custom_lut is None or isinstance(custom_lut, (bool, np.bool_))
     is_custom_arr = not is_custom_bool
     has_custom_lut = is_custom_arr or bool(custom_lut)
+    if has_custom_lut and lid != 0:
+        raise ValueError("lut_id must be 0 when custom_lut is used")
     fmt = FtqFormat()
     _lib().ftq_format_init(ctypes.byref(fmt), rows, cols, rq)
     if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
@@ -2304,6 +2362,9 @@ def blob_size_for_format(
         fmt.flags |= FTQ_FLAG_CUSTOM_LUT
         fmt.lut_id = FTQ_LUT_ID_CUSTOM
         fmt.lut_version = FTQ_LUT_VER_CUSTOM
+    else:
+        fmt.lut_id = ftq_default_lut_id(int(fmt.lut_kind), int(fmt.flags), int(fmt.rate_q3)) if lid == 0 else lid
+        fmt.lut_version = FTQ_LUT_VER_V1
 
     rr_arr = None
     if row_rates is not None:
@@ -2388,6 +2449,7 @@ def encode(
     refine_iters: int = FTQ_DEFAULT_REFINE_ITERS,
     closure_budget: int = 0,
     lut_kind: Optional[int] = None,
+    lut_id: int = 0,
     scale_kind: int = FTQ_SCALE_FP16,
     fit_custom_lut: bool = False,
     custom_lut: Optional[Union[np.ndarray, memoryview]] = None,
@@ -2405,6 +2467,7 @@ def encode(
         quality = 0x10000 + int(closure_budget)
     if fit_custom_lut and custom_lut is not None:
         raise ValueError("fit_custom_lut=True and custom_lut=... are mutually exclusive")
+    lid = _validate_lut_id(lut_id)
     w = np.ascontiguousarray(weights, dtype=np.float32)
     if w.ndim != 2:
         raise ValueError("weights must be a 2D float32 array")
@@ -2439,9 +2502,14 @@ def encode(
         fmt.flags |= FTQ_FLAG_VAR_RATE
     use_custom_lut = fit_custom_lut or (custom_lut is not None)
     if use_custom_lut:
+        if lid != 0:
+            raise ValueError("lut_id must be 0 when fit_custom_lut=True or custom_lut is provided")
         fmt.flags |= FTQ_FLAG_CUSTOM_LUT
         fmt.lut_id = FTQ_LUT_ID_CUSTOM
         fmt.lut_version = FTQ_LUT_VER_CUSTOM
+    else:
+        fmt.lut_id = ftq_default_lut_id(resolved_lut, int(fmt.flags), int(fmt.rate_q3)) if lid == 0 else lid
+        fmt.lut_version = FTQ_LUT_VER_V1
 
     opts = FtqEncodeOpts()
     opts.struct_size = ctypes.sizeof(FtqEncodeOpts)
@@ -2912,12 +2980,21 @@ __all__ = [
     "FTQ_LUT_INT8_512",
     "FTQ_LUT_FP16_1024",
     "FTQ_LUT_FP16_512",
+    "FTQ_LUT_E2M1_1024",
     "FTQ_LUT_DEFAULT",
     "FTQ_DEFAULT_REFINE_ITERS",
     "FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3",
     "default_lut_kind",
+    "ftq_default_lut_id",
+    "builtin_lut_e2m1_1024",
+    "builtin_lut_resolve",
     "FTQ_LUT_ID_CUSTOM",
     "FTQ_LUT_ID_GAUSS_FIB",
+    "FTQ_LUT_ID_E2M1_S150",
+    "FTQ_LUT_ID_E2M1_R165",
+    "FTQ_LUT_ID_E2M1_P1_ROT",
+    "FTQ_LUT_ID_E2M1_P1_UNROT",
+    "FTQ_LUT_ID_E2M1_P1_ROT_LO",
     "FTQ_LUT_VER_CUSTOM",
     "FTQ_LUT_VER_V1",
     "FTQ_SCALE_FP16",
@@ -2931,7 +3008,9 @@ __all__ = [
     "FTQ_FLAG_VAR_RATE",
     "FTQ_FLAG_ROW_TILE",
     "FTQ_FLAG_PASSTHROUGH",
+    "FTQ_HAS_ROW_TILE",
     "FTQ_HAS_PASSTHROUGH",
+    "FTQ_HAS_PACKED_E2M1_LUT",
     "FTQ_PT_E2M1_MXFP4",
     "FTQ_PT_E2M1_NVFP4_MUL",
     "FTQ_PT_E2M1_NVFP4_DIV",

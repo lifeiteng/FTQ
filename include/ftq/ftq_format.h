@@ -121,14 +121,28 @@ static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
     return (rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3) ? FTQ_LUT_FP16_1024 : FTQ_LUT_INT8_1024;
 }
 
-#define FTQ_LUT_ID_CUSTOM         0u
-#define FTQ_LUT_ID_GAUSS_FIB      1u
-#define FTQ_LUT_ID_E2M1_S150      2u  /* Unrotated-optimized 1024B Packed E2M1 codebook (S150) */
-#define FTQ_LUT_ID_E2M1_R165      3u  /* FWHT-128-optimized 1024B Packed E2M1 codebook (R165) */
-#define FTQ_LUT_ID_E2M1_P1_ROT    4u  /* FWHT-128 2-opt Nash-polished 1024B Packed E2M1 codebook */
-#define FTQ_LUT_ID_E2M1_P1_UNROT  5u  /* Unrotated 2-opt Nash-polished 1024B Packed E2M1 codebook */
-#define FTQ_LUT_VER_CUSTOM        0u
-#define FTQ_LUT_VER_V1            1u
+#define FTQ_LUT_ID_CUSTOM          0u
+#define FTQ_LUT_ID_GAUSS_FIB       1u
+#define FTQ_LUT_ID_E2M1_S150       2u  /* Unrotated-optimized 1024B Packed E2M1 codebook (S150) */
+#define FTQ_LUT_ID_E2M1_R165       3u  /* FWHT-128-optimized 1024B Packed E2M1 codebook (R165) */
+#define FTQ_LUT_ID_E2M1_P1_ROT     4u  /* FWHT-128 2-opt Nash-polished 1024B Packed E2M1 codebook */
+#define FTQ_LUT_ID_E2M1_P1_UNROT   5u  /* Unrotated 2-opt Nash-polished 1024B Packed E2M1 codebook */
+#define FTQ_LUT_ID_E2M1_P1_ROT_LO  6u  /* FWHT-128 low-rate (<= 2.25 bpw) 2-opt Nash-polished 1024B Packed E2M1 codebook */
+#define FTQ_LUT_VER_CUSTOM         0u
+#define FTQ_LUT_VER_V1             1u
+
+static inline uint16_t ftq_default_lut_id(uint8_t lut_kind, uint32_t flags, uint16_t rate_q3) {
+    if ((flags & FTQ_FLAG_CUSTOM_LUT) != 0u) return FTQ_LUT_ID_CUSTOM;
+    if (lut_kind == FTQ_LUT_E2M1_1024) {
+        if ((flags & (FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128)) != 0u) {
+            return (rate_q3 > 0u && rate_q3 <= 18u)
+                       ? FTQ_LUT_ID_E2M1_P1_ROT_LO
+                       : FTQ_LUT_ID_E2M1_P1_ROT;
+        }
+        return FTQ_LUT_ID_E2M1_P1_UNROT;
+    }
+    return FTQ_LUT_ID_GAUSS_FIB;
+}
 
 /* Scale storage dtype (append-only; trellis continues to allow only FP16/FP32) */
 #define FTQ_SCALE_FP16          0u
@@ -336,6 +350,34 @@ static inline void ftq_moe_class_desc_init_passthrough(ftq_moe_class_desc *desc,
 
 static inline int ftq_format_is_passthrough(const ftq_format *fmt) {
     return (fmt && (fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u) ? 1 : 0;
+}
+
+static inline void ftq_format_resolve_lut(ftq_format *fmt) {
+    if (!fmt || ftq_format_is_passthrough(fmt)) return;
+    if ((fmt->flags & FTQ_FLAG_CUSTOM_LUT) != 0u) {
+        fmt->lut_id = FTQ_LUT_ID_CUSTOM;
+        fmt->lut_version = FTQ_LUT_VER_CUSTOM;
+        return;
+    }
+    if (fmt->lut_id == FTQ_LUT_ID_CUSTOM) {
+        fmt->lut_id = ftq_default_lut_id(fmt->lut_kind, fmt->flags, fmt->rate_q3);
+    }
+    if (fmt->lut_version == FTQ_LUT_VER_CUSTOM) {
+        fmt->lut_version = FTQ_LUT_VER_V1;
+    }
+}
+
+/* Call after setting fmt->flags and fmt->rate_q3 so ftq_default_lut_id sees final flags/rate. */
+static inline void ftq_format_set_lut_kind(ftq_format *fmt, uint8_t lut_kind) {
+    if (!fmt || ftq_format_is_passthrough(fmt)) return;
+    fmt->lut_kind = lut_kind;
+    if ((fmt->flags & FTQ_FLAG_CUSTOM_LUT) != 0u) {
+        fmt->lut_id = FTQ_LUT_ID_CUSTOM;
+        fmt->lut_version = FTQ_LUT_VER_CUSTOM;
+    } else {
+        fmt->lut_id = ftq_default_lut_id(lut_kind, fmt->flags, fmt->rate_q3);
+        fmt->lut_version = FTQ_LUT_VER_V1;
+    }
 }
 
 static inline uint8_t ftq_format_pt_kind(const ftq_format *fmt) {

@@ -2,12 +2,17 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_internal.hpp"
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <new>
 
 namespace {
@@ -28,17 +33,21 @@ static void generate_packed_signs(uint64_t seed, uint32_t count, uint8_t *out_by
     }
 }
 
-/* Precomputed 65,536-state pair table + compact 4096-entry emitter index for exact Viterbi */
+/* Precomputed 65,536-state pair table + compact emitter indices for exact & beam Viterbi */
 struct StateTable {
     float    v0[65536];
     float    v1[65536];
     uint16_t signed_pair_index[65536];
+    uint8_t  signed_code[65536];
+    alignas(64) uint16_t blocked_pidx[5][65536];
+    alignas(64) uint8_t  blocked_code[5][65536];
     float    lut_a[FTQ_LUT_MAX_ENTRIES];
     float    lut_b[FTQ_LUT_MAX_ENTRIES];
     int8_t   lut_a_i8[FTQ_LUT_MAX_ENTRIES];
     int8_t   lut_b_i8[FTQ_LUT_MAX_ENTRIES];
     uint32_t lut_entries;
     bool     use_i8_lut;
+    bool     is_e2m1;
     float    rms;
     float    max_abs;
 };
@@ -48,6 +57,7 @@ static void build_state_table(const ftq_internal::PairLutF32 &lut, bool use_i8_l
     float mx = 0.0f;
     st.lut_entries = lut.entries;
     st.use_i8_lut = use_i8_lut;
+    st.is_e2m1 = (lut.is_e2m1 != 0u && lut.entries == FTQ_LUT_FIB1024);
     for (uint32_t i = 0; i < lut.entries; i++) {
         st.lut_a[i] = lut.a[i];
         st.lut_b[i] = lut.b[i];
@@ -70,10 +80,60 @@ static void build_state_table(const ftq_internal::PairLutF32 &lut, bool use_i8_l
         st.v0[s] = a;
         st.v1[s] = b;
         st.signed_pair_index[s] = (uint16_t)((m << 2) | (s0 << 1) | s1);
+        if (st.is_e2m1) {
+            uint8_t packed = lut.e2m1_packed[m];
+            uint8_t ca_s = (uint8_t)((packed & 7u) | (s0 << 3u));
+            uint8_t cb_s = (uint8_t)(((packed >> 4u) & 7u) | (s1 << 3u));
+            st.signed_code[s] = (uint8_t)(ca_s | (cb_s << 4u));
+        } else {
+            st.signed_code[s] = 0u;
+        }
         ss += (double)a * a + (double)b * b;
+    }
+    for (uint32_t f = 2u; f <= 6u; ++f) {
+        const uint32_t G = 1u << (16u - f);
+        const uint32_t H = 1u << f;
+        const uint32_t shift_top = 16u - f;
+        uint16_t *blk_p = st.blocked_pidx[f - 2u];
+        uint8_t  *blk_c = st.blocked_code[f - 2u];
+        size_t pos = 0u;
+        for (uint32_t g0 = 0; g0 < G; g0 += 8u) {
+            for (uint32_t hh = 0; hh < H; ++hh) {
+                const uint32_t s_base = g0 | (hh << shift_top);
+                for (uint32_t dg = 0; dg < 8u; ++dg) {
+                    const uint32_t s = s_base + dg;
+                    blk_p[pos] = st.signed_pair_index[s];
+                    blk_c[pos] = st.signed_code[s];
+                    ++pos;
+                }
+            }
+        }
     }
     st.rms = (float)std::sqrt(ss / 131072.0);
     st.max_abs = mx > 0.0f ? mx : (use_i8_lut ? (127.0f * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 3.2f);
+}
+
+static const StateTable *builtin_state_table(uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version) {
+    if (lut_version != FTQ_LUT_VER_V1) return nullptr;
+    int slot = -1;
+    if (lut_id == FTQ_LUT_ID_GAUSS_FIB && lut_kind <= FTQ_LUT_E2M1_1024) {
+        slot = (int)lut_kind;
+    } else if (lut_kind == FTQ_LUT_E2M1_1024 &&
+               lut_id >= FTQ_LUT_ID_E2M1_S150 && lut_id <= FTQ_LUT_ID_E2M1_P1_ROT_LO) {
+        slot = 5 + (int)(lut_id - FTQ_LUT_ID_E2M1_S150);
+    }
+    if (slot < 0 || slot >= 10) return nullptr;
+    static std::once_flag flags[10];
+    static std::unique_ptr<StateTable> tables[10];
+    std::call_once(flags[slot], [slot, lut_kind, lut_id, lut_version]() {
+        const auto *plut = ftq_internal::builtin_pair_lut(lut_kind, lut_id, lut_version);
+        if (!plut) return;
+        std::unique_ptr<StateTable> ptr(new (std::nothrow) StateTable{});
+        if (!ptr) return;
+        build_state_table(*plut, ftq_internal::is_lut_dyadic_i8_grid(lut_kind), *ptr);
+        tables[slot] = std::move(ptr);
+    });
+    return tables[slot].get();
 }
 
 /* Snap step size to grid; fine code range clamping is handled in quant_fine_one. */
@@ -168,18 +228,25 @@ static bool fit_custom_quantile_lut(const float *stored_weights, uint32_t rows_v
     if (ftq_internal::is_lut_e2m1(lut_kind)) {
         float raw_a[FTQ_LUT_MAX_ENTRIES], raw_b[FTQ_LUT_MAX_ENTRIES];
         float mx = 0.0f;
+        double ss = 0.0;
         for (uint32_t m = 0; m < M; m++) {
             raw_a[m] = q_at(((double)m + 0.5) / (double)M);
             raw_b[m] = q_at(std::fmod((double)m * phi + 0.5 / (double)M, 1.0));
             if (raw_a[m] > mx) mx = raw_a[m];
             if (raw_b[m] > mx) mx = raw_b[m];
+            ss += (double)raw_a[m] * raw_a[m] + (double)raw_b[m] * raw_b[m];
         }
-        float inv_q = mx > 0.0f ? (1.5f / mx) : 0.0f;
+        constexpr float kGaussE2M1Scale = 0.25f * 2.053386f;
+        const float raw_rms = (M > 0u && ss > 0.0) ? (float)std::sqrt(ss / (double)(2u * M)) : 1.0f;
+        const float inv_q = mx > 0.0f ? std::max(1.5f / mx, kGaussE2M1Scale / raw_rms) : 0.0f;
         uint8_t *p = static_cast<uint8_t *>(lut_out);
+        out_lut.is_e2m1 = 1u;
         for (uint32_t m = 0; m < M; m++) {
             uint8_t ca = ftq_internal::snap_to_e2m1_dyadic_code(raw_a[m] * inv_q);
             uint8_t cb = ftq_internal::snap_to_e2m1_dyadic_code(raw_b[m] * inv_q);
-            if (p) p[m] = (uint8_t)(ca | (cb << 4u));
+            uint8_t packed = (uint8_t)(ca | (cb << 4u));
+            if (p) p[m] = packed;
+            out_lut.e2m1_packed[m] = packed;
             out_lut.a[m] = ftq_internal::kE2M1DyadicLevelsF32[ca];
             out_lut.b[m] = ftq_internal::kE2M1DyadicLevelsF32[cb];
         }
@@ -263,11 +330,6 @@ static void pack_coarse_stream_row128(const uint16_t states[64], uint32_t nc, ui
 }
 
 /* Pre-allocated per-worker scratch (zero dynamic allocations inside worker threads!) */
-struct BeamCand {
-    float cost;
-    uint32_t meta; /* (parent_idx << 8) | fresh */
-};
-
 struct WorkerScratch {
     float    *open_cost; /* adaptive only, saved before the fixed-boundary pass */
     float    *cost;    /* 65536 (EXACT) */
@@ -280,124 +342,360 @@ struct WorkerScratch {
     float    *cur_co;  /* beam (BEAM) */
     float    *nxt_co;  /* beam (BEAM) */
     uint32_t *hist;    /* 128 * beam (BEAM) */
-    BeamCand *cands;   /* 64 * beam (BEAM) */
+    uint64_t *cands;   /* 64 * beam (BEAM): (cost_u32 << 32) | ((parent_idx << 8) | fresh) */
     float    *w_work;  /* 16 * pc (LDLQ) */
+    uint16_t *beam_best_b; /* 16384 group-dedup table (pre-initialized to 0xFFFF) */
 };
 
-template <uint32_t N_PAIRS>
-static uint32_t viterbi_exact_pass(const StateTable &st,
-                                   const float *y, const float *w_imp,
-                                   uint32_t nc, uint32_t fb, float fine_delta,
-                                   int32_t start_state, bool record_bp,
-                                   WorkerScratch &ws) {
-    float *cost  = ws.cost;
-    float *ncost = ws.ncost;
-    float *gmin  = ws.gmin;
-    uint8_t *garg = ws.garg;
-    uint8_t *bp   = ws.bp;
+static inline uint64_t make_beam_key(float cost, uint32_t meta) {
+    uint32_t bits = 0x7F800000u;
+    if (cost <= 0.0f) {
+        bits = 0u;
+    } else if (cost < std::numeric_limits<float>::infinity()) {
+        std::memcpy(&bits, &cost, sizeof(bits));
+    }
+    return (uint64_t(bits) << 32) | uint64_t(meta);
+}
+
+static inline float beam_key_cost(uint64_t key) {
+    uint32_t bits = (uint32_t)(key >> 32);
+    float c = 0.0f;
+    std::memcpy(&c, &bits, sizeof(c));
+    return c;
+}
+
+static inline void compute_pair_cost_e2m1(float y0, float y1, float w0, float w1,
+                                          uint32_t fb, float fine_delta,
+                                          float inv_d, float fhalf, float max_f, int half_step,
+                                          float *__restrict pair_cost) {
+    alignas(16) float ea[16];
+    alignas(16) float eb[16];
+    if (fb == 0u) {
+        for (uint32_t k = 0; k < 8u; ++k) {
+            const float lv = ftq_internal::kE2M1DyadicLevelsF32[k];
+            const float d0p = lv - y0, d0n = -lv - y0;
+            const float d1p = lv - y1, d1n = -lv - y1;
+            ea[k]      = w0 * d0p * d0p;
+            ea[k + 8u] = w0 * d0n * d0n;
+            eb[k]      = w1 * d1p * d1p;
+            eb[k + 8u] = w1 * d1n * d1n;
+        }
+    } else {
+        for (uint32_t k = 0; k < 8u; ++k) {
+            const float lv = ftq_internal::kE2M1DyadicLevelsF32[k];
+            const int ql = (int)ftq_internal::kE2M1DyadicLevelsI8[k];
+            const float r0p = quant_fine_one( lv, y0, fb, fine_delta, inv_d, fhalf, max_f, true,  ql, half_step, nullptr);
+            const float r0n = quant_fine_one(-lv, y0, fb, fine_delta, inv_d, fhalf, max_f, true, -ql, half_step, nullptr);
+            const float r1p = quant_fine_one( lv, y1, fb, fine_delta, inv_d, fhalf, max_f, true,  ql, half_step, nullptr);
+            const float r1n = quant_fine_one(-lv, y1, fb, fine_delta, inv_d, fhalf, max_f, true, -ql, half_step, nullptr);
+            const float d0p = r0p - y0, d0n = r0n - y0;
+            const float d1p = r1p - y1, d1n = r1n - y1;
+            ea[k]      = w0 * d0p * d0p;
+            ea[k + 8u] = w0 * d0n * d0n;
+            eb[k]      = w1 * d1p * d1p;
+            eb[k + 8u] = w1 * d1n * d1n;
+        }
+    }
+#if defined(__ARM_NEON)
+    const float32x4_t ea0 = vld1q_f32(ea + 0);
+    const float32x4_t ea1 = vld1q_f32(ea + 4);
+    const float32x4_t ea2 = vld1q_f32(ea + 8);
+    const float32x4_t ea3 = vld1q_f32(ea + 12);
+    for (uint32_t b = 0; b < 16u; ++b) {
+        const float32x4_t veb = vdupq_n_f32(eb[b]);
+        float *dst = pair_cost + (b << 4u);
+        vst1q_f32(dst + 0,  vaddq_f32(ea0, veb));
+        vst1q_f32(dst + 4,  vaddq_f32(ea1, veb));
+        vst1q_f32(dst + 8,  vaddq_f32(ea2, veb));
+        vst1q_f32(dst + 12, vaddq_f32(ea3, veb));
+    }
+#else
+    for (uint32_t b = 0; b < 16u; ++b) {
+        const float ebb = eb[b];
+        float *dst = pair_cost + (b << 4u);
+        for (uint32_t a = 0; a < 16u; ++a) dst[a] = ea[a] + ebb;
+    }
+#endif
+}
+
+static inline void compute_step_err_general(const StateTable &st,
+                                            float y0, float y1, float w0, float w1,
+                                            uint32_t fb, float fine_delta,
+                                            float inv_d, float fhalf, float max_f, int half_step,
+                                            float *__restrict step_err) {
+    const uint32_t M = st.lut_entries;
+    if (fb == 0u) {
+        for (uint32_t m = 0; m < M; m++) {
+            const float a = st.lut_a[m], b = st.lut_b[m];
+            const float d0p = a - y0, d0n = -a - y0;
+            const float d1p = b - y1, d1n = -b - y1;
+            const float e0p = w0 * d0p * d0p, e0n = w0 * d0n * d0n;
+            const float e1p = w1 * d1p * d1p, e1n = w1 * d1n * d1n;
+            step_err[4u * m + 0u] = e0p + e1p;
+            step_err[4u * m + 1u] = e0p + e1n;
+            step_err[4u * m + 2u] = e0n + e1p;
+            step_err[4u * m + 3u] = e0n + e1n;
+        }
+    } else {
+        for (uint32_t m = 0; m < M; m++) {
+            const float a = st.lut_a[m], b = st.lut_b[m];
+            const int qa = st.lut_a_i8[m], qb = st.lut_b_i8[m];
+            const float r0p = quant_fine_one( a, y0, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut,  qa, half_step, nullptr);
+            const float r0n = quant_fine_one(-a, y0, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut, -qa, half_step, nullptr);
+            const float r1p = quant_fine_one( b, y1, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut,  qb, half_step, nullptr);
+            const float r1n = quant_fine_one(-b, y1, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut, -qb, half_step, nullptr);
+            const float d0p = r0p - y0, d0n = r0n - y0;
+            const float d1p = r1p - y1, d1n = r1n - y1;
+            const float e0p = w0 * d0p * d0p, e0n = w0 * d0n * d0n;
+            const float e1p = w1 * d1p * d1p, e1n = w1 * d1n * d1n;
+            step_err[4u * m + 0u] = e0p + e1p;
+            step_err[4u * m + 1u] = e0p + e1n;
+            step_err[4u * m + 2u] = e0n + e1p;
+            step_err[4u * m + 3u] = e0n + e1n;
+        }
+    }
+}
+
+template <uint32_t N_PAIRS, bool IS_E2M1>
+static uint32_t viterbi_exact_pass_spec(const StateTable &st,
+                                        const float *y, const float *w_imp,
+                                        uint32_t nc, uint32_t fb, float fine_delta,
+                                        int32_t start_state, bool record_bp,
+                                        bool save_open_cost,
+                                        WorkerScratch &ws) {
+    uint32_t fresh[N_PAIRS];
+    uint32_t prev_end = 0u;
+    for (uint32_t j = 0; j < N_PAIRS; ++j) {
+        const uint32_t end_b = ftq_internal::ftq_pair_end_bit(j, nc);
+        fresh[j] = end_b - prev_end;
+        prev_end = end_b;
+    }
 
     constexpr float INF_COST = std::numeric_limits<float>::infinity();
-    if (start_state < 0) {
-        for (uint32_t s = 0; s < 65536u; s++) cost[s] = 0.0f;
-    } else {
-        for (uint32_t s = 0; s < 65536u; s++) cost[s] = INF_COST;
-        cost[(uint32_t)start_state] = 0.0f;
-    }
+    float *cur_gmin = ws.cost;
+    float *nxt_gmin = ws.ncost;
 
     const int Lf = 1 << fb;
     const float fhalf = fb ? (float)(Lf - 1) * 0.5f : 0.0f;
     const float max_f = (float)(Lf - 1);
     const float inv_d = (fb && fine_delta > 0.0f) ? (1.0f / fine_delta) : 0.0f;
     const int half_step = (st.use_i8_lut && fb) ? (int)std::lrintf(fine_delta * 32.0f) : 0;
-    const uint32_t M = st.lut_entries;
-    const uint16_t *signed_pair_index = st.signed_pair_index;
-    float step_err[4u * FTQ_LUT_MAX_ENTRIES];
 
-    uint32_t prev_end = 0;
-    for (uint32_t j = 0; j < N_PAIRS; j++) {
-        const uint32_t end_b = ftq_internal::ftq_pair_end_bit(j, nc);
-        const uint32_t f = end_b - prev_end;
-        prev_end = end_b;
-        const uint32_t G = 1u << (16u - f);
-        const uint32_t H = 1u << f;
+    alignas(64) float pair_cost[256];
+    alignas(64) float step_err[IS_E2M1 ? 1u : (4u * FTQ_LUT_MAX_ENTRIES)];
 
-        for (uint32_t g = 0; g < G; g++) {
-            float m = INF_COST;
-            uint32_t a = 0;
-            for (uint32_t h = 0; h < H; h++) {
-                float c = cost[g | (h << (16u - f))];
-                if (c < m) { m = c; a = h; }
-            }
-            gmin[g] = m;
-            garg[g] = (uint8_t)a;
-        }
-
-        const float y0 = y[2u * j], y1 = y[2u * j + 1u];
-        const float w0 = w_imp[2u * j], w1 = w_imp[2u * j + 1u];
-        uint8_t *bstep = record_bp ? (bp + (size_t)j * 65536u) : nullptr;
-
-        if (fb == 0u) {
-            for (uint32_t m = 0; m < M; m++) {
-                float a = st.lut_a[m], b = st.lut_b[m];
-                float d0p = a - y0, d0n = -a - y0;
-                float d1p = b - y1, d1n = -b - y1;
-                float e0p = w0 * d0p * d0p, e0n = w0 * d0n * d0n;
-                float e1p = w1 * d1p * d1p, e1n = w1 * d1n * d1n;
-                step_err[4u * m + 0u] = e0p + e1p;
-                step_err[4u * m + 1u] = e0p + e1n;
-                step_err[4u * m + 2u] = e0n + e1p;
-                step_err[4u * m + 3u] = e0n + e1n;
-            }
+    auto build_step = [&](uint32_t j_step) {
+        const float y0 = y[2u * j_step], y1 = y[2u * j_step + 1u];
+        const float w0 = w_imp[2u * j_step], w1 = w_imp[2u * j_step + 1u];
+        if constexpr (IS_E2M1) {
+            compute_pair_cost_e2m1(y0, y1, w0, w1, fb, fine_delta, inv_d, fhalf, max_f, half_step, pair_cost);
         } else {
-            for (uint32_t m = 0; m < M; m++) {
-                float a = st.lut_a[m], b = st.lut_b[m];
-                int qa = st.lut_a_i8[m], qb = st.lut_b_i8[m];
-                float r0p = quant_fine_one( a, y0, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut,  qa, half_step, nullptr);
-                float r0n = quant_fine_one(-a, y0, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut, -qa, half_step, nullptr);
-                float r1p = quant_fine_one( b, y1, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut,  qb, half_step, nullptr);
-                float r1n = quant_fine_one(-b, y1, fb, fine_delta, inv_d, fhalf, max_f, st.use_i8_lut, -qb, half_step, nullptr);
-                float d0p = r0p - y0, d0n = r0n - y0;
-                float d1p = r1p - y1, d1n = r1n - y1;
-                float e0p = w0 * d0p * d0p, e0n = w0 * d0n * d0n;
-                float e1p = w1 * d1p * d1p, e1n = w1 * d1n * d1n;
-                step_err[4u * m + 0u] = e0p + e1p;
-                step_err[4u * m + 1u] = e0p + e1n;
-                step_err[4u * m + 2u] = e0n + e1p;
-                step_err[4u * m + 3u] = e0n + e1n;
-            }
+            compute_step_err_general(st, y0, y1, w0, w1, fb, fine_delta, inv_d, fhalf, max_f, half_step, step_err);
         }
+    };
 
-        if (bstep) {
-            for (uint32_t g = 0; g < G; g++) {
-                float m = gmin[g];
-                uint8_t a = garg[g];
-                uint32_t base = g << f;
-                for (uint32_t k = 0; k < H; k++) {
-                    uint32_t s = base + k;
-                    ncost[s] = m + step_err[signed_pair_index[s]];
-                    bstep[s] = a;
+    const uint32_t f0 = fresh[0];
+    const uint32_t G0 = 1u << (16u - f0);
+    if (start_state < 0) {
+        std::fill_n(cur_gmin, G0, 0.0f);
+    } else {
+        std::fill_n(cur_gmin, G0, INF_COST);
+        const uint32_t s0 = (uint32_t)start_state;
+        const uint32_t g_s = s0 & (G0 - 1u);
+        const uint32_t h_s = s0 >> (16u - f0);
+        cur_gmin[g_s] = 0.0f;
+        if (record_bp) {
+            std::memset(ws.bp, 0, G0);
+            ws.bp[g_s] = (uint8_t)h_s;
+        }
+    }
+
+    build_step(0u);
+    const size_t bp_stride = (nc >= 24u) ? 8192u : 16384u;
+
+    for (uint32_t j = 1u; j < N_PAIRS; ++j) {
+        const uint32_t f_prev = fresh[j - 1u];
+        const uint32_t f_cur  = fresh[j];
+        const uint32_t G_cur  = 1u << (16u - f_cur);
+        const uint32_t H_cur  = 1u << f_cur;
+        const uint32_t shift_top = 16u - f_cur;
+        uint8_t *__restrict bp_row = record_bp ? (ws.bp + (size_t)j * bp_stride) : nullptr;
+        const float *__restrict se = IS_E2M1 ? pair_cost : step_err;
+        const auto *__restrict p_ptr = [&]() {
+            if constexpr (IS_E2M1) return st.blocked_code[f_cur - 2u];
+            else return st.blocked_pidx[f_cur - 2u];
+        }();
+
+#if defined(__ARM_NEON)
+        const float32x4_t vINF = vdupq_n_f32(INF_COST);
+        if (f_prev >= 3u) {
+            for (uint32_t g0 = 0; g0 < G_cur; g0 += 8u) {
+                float32x4_t m_lo = vINF, m_hi = vINF;
+                uint32x4_t a_lo = vdupq_n_u32(0u), a_hi = vdupq_n_u32(0u);
+                for (uint32_t h = 0; h < H_cur; ++h) {
+                    const uint32_t gp = (g0 | (h << shift_top)) >> f_prev;
+                    const float32x4_t c_v = vdupq_n_f32(cur_gmin[gp]);
+                    alignas(16) const float e8[8] = {
+                        se[p_ptr[0]], se[p_ptr[1]], se[p_ptr[2]], se[p_ptr[3]],
+                        se[p_ptr[4]], se[p_ptr[5]], se[p_ptr[6]], se[p_ptr[7]]
+                    };
+                    p_ptr += 8;
+                    const float32x4_t v_lo = vaddq_f32(c_v, vld1q_f32(e8));
+                    const float32x4_t v_hi = vaddq_f32(c_v, vld1q_f32(e8 + 4));
+                    if (bp_row) {
+                        const uint32x4_t vh = vdupq_n_u32(h);
+                        const uint32x4_t cl = vcltq_f32(v_lo, m_lo);
+                        const uint32x4_t ch = vcltq_f32(v_hi, m_hi);
+                        a_lo = vbslq_u32(cl, vh, a_lo);
+                        a_hi = vbslq_u32(ch, vh, a_hi);
+                    }
+                    m_lo = vminq_f32(v_lo, m_lo);
+                    m_hi = vminq_f32(v_hi, m_hi);
+                }
+                vst1q_f32(nxt_gmin + g0, m_lo);
+                vst1q_f32(nxt_gmin + g0 + 4u, m_hi);
+                if (bp_row) {
+                    const uint16x8_t a16 = vcombine_u16(vmovn_u32(a_lo), vmovn_u32(a_hi));
+                    vst1_u8(bp_row + g0, vmovn_u16(a16));
                 }
             }
         } else {
-            for (uint32_t g = 0; g < G; g++) {
-                float m = gmin[g];
-                uint32_t base = g << f;
-                for (uint32_t k = 0; k < H; k++) {
-                    uint32_t s = base + k;
-                    ncost[s] = m + step_err[signed_pair_index[s]];
+            for (uint32_t g0 = 0; g0 < G_cur; g0 += 8u) {
+                float32x4_t m_lo = vINF, m_hi = vINF;
+                uint32x4_t a_lo = vdupq_n_u32(0u), a_hi = vdupq_n_u32(0u);
+                for (uint32_t h = 0; h < H_cur; ++h) {
+                    const uint32_t gp0 = (g0 | (h << shift_top)) >> 2u;
+                    const float32x4_t c_lo = vdupq_n_f32(cur_gmin[gp0]);
+                    const float32x4_t c_hi = vdupq_n_f32(cur_gmin[gp0 + 1u]);
+                    alignas(16) const float e8[8] = {
+                        se[p_ptr[0]], se[p_ptr[1]], se[p_ptr[2]], se[p_ptr[3]],
+                        se[p_ptr[4]], se[p_ptr[5]], se[p_ptr[6]], se[p_ptr[7]]
+                    };
+                    p_ptr += 8;
+                    const float32x4_t v_lo = vaddq_f32(c_lo, vld1q_f32(e8));
+                    const float32x4_t v_hi = vaddq_f32(c_hi, vld1q_f32(e8 + 4));
+                    if (bp_row) {
+                        const uint32x4_t vh = vdupq_n_u32(h);
+                        const uint32x4_t cl = vcltq_f32(v_lo, m_lo);
+                        const uint32x4_t ch = vcltq_f32(v_hi, m_hi);
+                        a_lo = vbslq_u32(cl, vh, a_lo);
+                        a_hi = vbslq_u32(ch, vh, a_hi);
+                    }
+                    m_lo = vminq_f32(v_lo, m_lo);
+                    m_hi = vminq_f32(v_hi, m_hi);
+                }
+                vst1q_f32(nxt_gmin + g0, m_lo);
+                vst1q_f32(nxt_gmin + g0 + 4u, m_hi);
+                if (bp_row) {
+                    const uint16x8_t a16 = vcombine_u16(vmovn_u32(a_lo), vmovn_u32(a_hi));
+                    vst1_u8(bp_row + g0, vmovn_u16(a16));
                 }
             }
         }
-        std::swap(cost, ncost);
+#else
+        for (uint32_t g0 = 0; g0 < G_cur; g0 += 8u) {
+            float m8[8] = {INF_COST, INF_COST, INF_COST, INF_COST, INF_COST, INF_COST, INF_COST, INF_COST};
+            uint8_t a8[8] = {};
+            for (uint32_t h = 0; h < H_cur; ++h) {
+                const uint32_t s_base = g0 | (h << shift_top);
+                for (uint32_t dg = 0; dg < 8u; ++dg) {
+                    const float c = cur_gmin[(s_base + dg) >> f_prev] + se[p_ptr[dg]];
+                    if (c < m8[dg]) { m8[dg] = c; a8[dg] = (uint8_t)h; }
+                }
+                p_ptr += 8;
+            }
+            std::memcpy(nxt_gmin + g0, m8, sizeof(m8));
+            if (bp_row) std::memcpy(bp_row + g0, a8, sizeof(a8));
+        }
+#endif
+        std::swap(cur_gmin, nxt_gmin);
+        build_step(j);
     }
 
     if (start_state >= 0) return (uint32_t)start_state;
-    uint32_t best_s = 0;
+
+    const uint32_t f_last = fresh[N_PAIRS - 1u];
+    const float *__restrict se_last = IS_E2M1 ? pair_cost : step_err;
+    uint32_t best_s = 0u;
     float best_c = FLT_MAX;
-    for (uint32_t s = 0; s < 65536u; s++) {
-        if (cost[s] < best_c) { best_c = cost[s]; best_s = s; }
+    if (save_open_cost) {
+        float *oc = ws.open_cost;
+        for (uint32_t s = 0; s < 65536u; ++s) {
+            const float c = cur_gmin[s >> f_last] +
+                (IS_E2M1 ? se_last[st.signed_code[s]] : se_last[st.signed_pair_index[s]]);
+            oc[s] = c;
+            if (c < best_c) { best_c = c; best_s = s; }
+        }
+        return best_s;
     }
+
+#if defined(__ARM_NEON)
+    float32x4_t bc_lo = vdupq_n_f32(FLT_MAX), bc_hi = vdupq_n_f32(FLT_MAX);
+    uint32x4_t bs_lo = {0u, 1u, 2u, 3u}, bs_hi = {4u, 5u, 6u, 7u};
+    uint32x4_t cur_idx_lo = {0u, 1u, 2u, 3u}, cur_idx_hi = {4u, 5u, 6u, 7u};
+    const uint32x4_t step8 = vdupq_n_u32(8u);
+    for (uint32_t s0 = 0; s0 < 65536u; s0 += 8u) {
+        float32x4_t g_lo, g_hi;
+        if (f_last >= 3u) {
+            g_lo = g_hi = vdupq_n_f32(cur_gmin[s0 >> f_last]);
+        } else {
+            g_lo = vdupq_n_f32(cur_gmin[s0 >> 2u]);
+            g_hi = vdupq_n_f32(cur_gmin[(s0 >> 2u) + 1u]);
+        }
+        alignas(16) float e8[8];
+        if constexpr (IS_E2M1) {
+            const uint8_t *cp = st.signed_code + s0;
+            for (int k = 0; k < 8; ++k) e8[k] = se_last[cp[k]];
+        } else {
+            const uint16_t *pp = st.signed_pair_index + s0;
+            for (int k = 0; k < 8; ++k) e8[k] = se_last[pp[k]];
+        }
+        const float32x4_t c_lo = vaddq_f32(g_lo, vld1q_f32(e8));
+        const float32x4_t c_hi = vaddq_f32(g_hi, vld1q_f32(e8 + 4));
+        const uint32x4_t ml = vcltq_f32(c_lo, bc_lo);
+        const uint32x4_t mh = vcltq_f32(c_hi, bc_hi);
+        bc_lo = vminq_f32(c_lo, bc_lo);
+        bc_hi = vminq_f32(c_hi, bc_hi);
+        bs_lo = vbslq_u32(ml, cur_idx_lo, bs_lo);
+        bs_hi = vbslq_u32(mh, cur_idx_hi, bs_hi);
+        cur_idx_lo = vaddq_u32(cur_idx_lo, step8);
+        cur_idx_hi = vaddq_u32(cur_idx_hi, step8);
+    }
+    alignas(16) float fin_c[8];
+    alignas(16) uint32_t fin_s[8];
+    vst1q_f32(fin_c, bc_lo);
+    vst1q_f32(fin_c + 4, bc_hi);
+    vst1q_u32(fin_s, bs_lo);
+    vst1q_u32(fin_s + 4, bs_hi);
+    for (int k = 0; k < 8; ++k) {
+        if (fin_c[k] < best_c || (fin_c[k] == best_c && fin_s[k] < best_s)) {
+            best_c = fin_c[k];
+            best_s = fin_s[k];
+        }
+    }
+#else
+    for (uint32_t s = 0; s < 65536u; ++s) {
+        const float c = cur_gmin[s >> f_last] +
+            (IS_E2M1 ? se_last[st.signed_code[s]] : se_last[st.signed_pair_index[s]]);
+        if (c < best_c) { best_c = c; best_s = s; }
+    }
+#endif
     return best_s;
+}
+
+template <uint32_t N_PAIRS>
+static uint32_t viterbi_exact_pass(const StateTable &st,
+                                   const float *y, const float *w_imp,
+                                   uint32_t nc, uint32_t fb, float fine_delta,
+                                   int32_t start_state, bool record_bp,
+                                   bool save_open_cost,
+                                   WorkerScratch &ws) {
+    if (st.is_e2m1) {
+        return viterbi_exact_pass_spec<N_PAIRS, true>(st, y, w_imp, nc, fb, fine_delta,
+                                                      start_state, record_bp, save_open_cost, ws);
+    }
+    return viterbi_exact_pass_spec<N_PAIRS, false>(st, y, w_imp, nc, fb, fine_delta,
+                                                   start_state, record_bp, save_open_cost, ws);
 }
 
 template <uint32_t N_PAIRS>
@@ -455,6 +753,42 @@ static double pack_and_recon_tile_impl(const StateTable &st, const uint16_t stat
     return se;
 }
 
+template <uint32_t N_PAIRS>
+static void decode_unit_tile_recon_impl(const StateTable &st, const uint8_t *tile_bytes,
+                                        uint32_t nc, uint32_t fb, float fine_delta,
+                                        float *recon_out) {
+    constexpr uint32_t N_GROUPS = (N_PAIRS == 64u) ? 8u : 16u;
+    const uint32_t coarse_bytes = (N_PAIRS == 64u) ? nc : (2u * nc);
+    uint32_t cw[32] = {};
+    if constexpr (N_PAIRS != 64u) {
+        const uint32_t nwords = nc >> 1;
+        for (uint32_t w = 0u; w < nwords; ++w) cw[w] = ftq_internal::load_le32(tile_bytes + 4u * w);
+    }
+    const uint8_t *fine_base = tile_bytes + coarse_bytes;
+    const float fhalf = fb ? (float)((1u << fb) - 1u) * 0.5f : 0.0f;
+    for (uint32_t grp = 0u; grp < N_GROUPS; ++grp) {
+        uint8_t urow[16] = {};
+        if (fb) ftq_internal::ftq_unpack_fine_group16<N_GROUPS>(fine_base, grp, fb, urow);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t j = grp * 8u + i;
+            uint16_t s = 0u;
+            if constexpr (N_PAIRS == 64u) {
+                s = ftq_internal::ftq_extract_state_row128(tile_bytes, ftq_internal::ftq_pair_end_bit(j, nc), nc);
+            } else {
+                s = ftq_internal::ftq_extract_state_tb(cw, ftq_internal::ftq_pair_end_bit(j, nc), nc);
+            }
+            float v0 = st.v0[s];
+            float v1 = st.v1[s];
+            if (fb) {
+                v0 += fine_delta * ((float)urow[2u * i + 0u] - fhalf);
+                v1 += fine_delta * ((float)urow[2u * i + 1u] - fhalf);
+            }
+            recon_out[grp * 16u + 2u * i + 0u] = v0;
+            recon_out[grp * 16u + 2u * i + 1u] = v1;
+        }
+    }
+}
+
 // The original traceback has already been consumed when the search starts.
 // Each pair emits at least two bits, so at most 16384 predecessor groups
 // need an argmin. This leaves room for all integer costs in the old bp area.
@@ -467,7 +801,7 @@ static_assert(sizeof(ClosureScratch) <= 128u * 65536u, "closure exceeds tracebac
 
 struct ClosureTarget {
     uint32_t budget, stride, cols;
-    const float *src, *scales;
+    const float *src, *scales, *col_imp;
 };
 
 template <uint32_t N>
@@ -546,7 +880,8 @@ static void adaptive_closure(const StateTable &st, const float *y, const float *
             if (c >= target.cols || !weight[i]) continue;
             const float decoded = target.scales[r] * rec[i];
             const double diff = double(decoded) - target.src[(size_t)r * target.stride + c];
-            sum += weight[i] * diff * diff;
+            const double cw = target.col_imp ? double(target.col_imp[c]) : 1.0;
+            sum += cw * diff * diff;
         }
         return sum;
     };
@@ -634,19 +969,22 @@ static double viterbi_exact_tile_impl(const StateTable &st,
                                       uint8_t *out_tile_bytes, float *recon_out,
                                       double *delta_num_out, double *delta_den_out,
                                       const ClosureTarget *target = nullptr) {
-    uint32_t ring_s = viterbi_exact_pass<N_PAIRS>(st, y, w_imp, nc, fb, fine_delta, -1, false, ws);
-    if (target) std::copy_n(ws.cost, 65536u, ws.open_cost);
-    viterbi_exact_pass<N_PAIRS>(st, y, w_imp, nc, fb, fine_delta, (int32_t)ring_s, true, ws);
+    uint32_t ring_s = viterbi_exact_pass<N_PAIRS>(st, y, w_imp, nc, fb, fine_delta, -1, false,
+                                                  target != nullptr, ws);
+    viterbi_exact_pass<N_PAIRS>(st, y, w_imp, nc, fb, fine_delta, (int32_t)ring_s, true,
+                                false, ws);
 
     uint16_t states[N_PAIRS];
     uint32_t cur = ring_s;
+    const size_t bp_stride = (nc >= 24u) ? 8192u : 16384u;
     for (int j = (int)N_PAIRS - 1; j >= 0; j--) {
         states[j] = (uint16_t)cur;
         uint32_t end_b = ftq_internal::ftq_pair_end_bit((uint32_t)j, nc);
         uint32_t prev_b = j ? ftq_internal::ftq_pair_end_bit((uint32_t)(j - 1), nc) : 0u;
         uint32_t f = end_b - prev_b;
-        uint32_t top = ws.bp[(size_t)j * 65536u + cur];
-        cur = (cur >> f) | (top << (16u - f));
+        uint32_t g = cur >> f;
+        uint32_t top = ws.bp[(size_t)j * bp_stride + g];
+        cur = g | (top << (16u - f));
     }
     if (target) adaptive_closure<N_PAIRS>(st, y, w_imp, nc, fb, fine_delta, ws, *target, states);
     return pack_and_recon_tile_impl<N_PAIRS>(st, states, y, w_imp, nc, fb, fine_delta,
@@ -665,13 +1003,19 @@ static uint16_t viterbi_beam_pass(const StateTable &st,
     const float inv_d = (fb && fine_delta > 0.0f) ? (1.0f / fine_delta) : 0.0f;
     const int half_step = (st.use_i8_lut && fb) ? (int)std::lrintf(fine_delta * 32.0f) : 0;
     const uint32_t total_bits = (N_PAIRS == 64u) ? (8u * nc) : (16u * nc);
+    const bool is_e2m1 = st.is_e2m1;
 
     uint16_t *cur_st = ws.cur_st;
     uint16_t *nxt_st = ws.nxt_st;
     float    *cur_co = ws.cur_co;
     float    *nxt_co = ws.nxt_co;
     uint32_t *hist   = ws.hist;
-    BeamCand *cands  = ws.cands;
+    uint64_t *cands  = ws.cands;
+    uint16_t *best_b = ws.beam_best_b;
+
+    alignas(64) float pair_cost[256];
+    alignas(64) float step_err[4u * FTQ_LUT_MAX_ENTRIES];
+    uint16_t uniq_g[2048];
 
     uint32_t nb = 1u;
     cur_st[0] = ring_s;
@@ -700,39 +1044,230 @@ static uint16_t viterbi_beam_pass(const StateTable &st,
 
         const float y0 = y[2u * j], y1 = y[2u * j + 1u];
         const float w0 = w_imp[2u * j], w1 = w_imp[2u * j + 1u];
+        if (is_e2m1) {
+            compute_pair_cost_e2m1(y0, y1, w0, w1, fb, fine_delta, inv_d, fhalf, max_f, half_step, pair_cost);
+        } else {
+            compute_step_err_general(st, y0, y1, w0, w1, fb, fine_delta, inv_d, fhalf, max_f, half_step, step_err);
+        }
+
+        auto clz32_nz = [](uint32_t v) -> uint32_t {
+#if defined(__GNUC__) || defined(__clang__)
+            return (uint32_t)__builtin_clz(v);
+#else
+            uint32_t n = 0u;
+            if ((v & 0xFFFF0000u) == 0u) { n += 16u; v <<= 16; }
+            if ((v & 0xFF000000u) == 0u) { n += 8u;  v <<= 8;  }
+            if ((v & 0xF0000000u) == 0u) { n += 4u;  v <<= 4;  }
+            if ((v & 0xC0000000u) == 0u) { n += 2u;  v <<= 2;  }
+            if ((v & 0x80000000u) == 0u) { n += 1u; }
+            return n;
+#endif
+        };
 
         size_t ncands = 0u;
-        for (uint32_t b = 0; b < nb; b++) {
-            uint32_t base = ((uint32_t)cur_st[b] << f) & 0xFFFFu;
-            float bc = cur_co[b];
-            uint32_t sub = 0u;
-            do {
-                uint32_t h = fval | sub;
-                uint32_t s = base | h;
-                uint16_t pair_index = st.signed_pair_index[s];
-                uint32_t m = pair_index >> 2;
-                int q0 = (pair_index & 2u) ? -st.lut_a_i8[m] : st.lut_a_i8[m];
-                int q1 = (pair_index & 1u) ? -st.lut_b_i8[m] : st.lut_b_i8[m];
-                float r0 = quant_fine_one(st.v0[s], y0, fb, fine_delta, inv_d, fhalf, max_f,
-                                          st.use_i8_lut, q0, half_step, nullptr);
-                float r1 = quant_fine_one(st.v1[s], y1, fb, fine_delta, inv_d, fhalf, max_f,
-                                          st.use_i8_lut, q1, half_step, nullptr);
-                float d0 = r0 - y0, d1 = r1 - y1;
-                cands[ncands++] = { bc + w0 * d0 * d0 + w1 * d1 * d1, (b << 8) | h };
-                sub = (sub - free_m) & free_m;
-            } while (sub != 0u);
+        uint32_t min_hi = 0xFFFFFFFFu, max_hi = 0u;
+        float ub_cost = std::numeric_limits<float>::infinity();
+        const size_t prune_step = (size_t)((beam > 1u) ? beam : 1u);
+        size_t next_prune = (size_t)beam + prune_step;
+
+        auto push_cand = [&](float c, uint32_t meta) {
+            if (c > ub_cost) return;
+            const uint64_t kv = make_beam_key(c, meta);
+            const uint32_t hi = (uint32_t)(kv >> 32);
+            if (hi < min_hi) min_hi = hi;
+            if (hi > max_hi) max_hi = hi;
+            cands[ncands++] = kv;
+        };
+
+        auto maybe_tighten_ub = [&]() {
+            if (ncands < next_prune) return;
+            if (max_hi <= min_hi) {
+                next_prune = ncands + prune_step;
+                return;
+            }
+            const uint32_t sp = max_hi - min_hi;
+            const uint32_t s8 = sp >> 8;
+            const uint32_t sh = s8 ? (32u - clz32_nz(s8)) : 0u;
+            const uint32_t nbk = (sp >> sh) + 1u;
+            uint32_t hb[256] = {};
+            for (size_t i = 0; i < ncands; ++i) {
+                hb[((uint32_t)(cands[i] >> 32) - min_hi) >> sh]++;
+            }
+            uint32_t acc = 0u, cb = 0u;
+            while (cb + 1u < nbk && acc + hb[cb] < beam) {
+                acc += hb[cb];
+                ++cb;
+            }
+            const uint64_t new_ub_hi64 = (uint64_t)min_hi + (((uint64_t)(cb + 1u) << sh) - 1ull);
+            if (new_ub_hi64 < (uint64_t)max_hi) {
+                const uint32_t new_ub_hi = (uint32_t)new_ub_hi64;
+                const float cand_ub = beam_key_cost(uint64_t(new_ub_hi) << 32);
+                if (cand_ub < ub_cost) ub_cost = cand_ub;
+                size_t dst = 0u;
+                uint32_t new_max = min_hi;
+                for (size_t i = 0; i < ncands; ++i) {
+                    const uint64_t kv = cands[i];
+                    const uint32_t hi = (uint32_t)(kv >> 32);
+                    if (hi <= new_ub_hi) {
+                        cands[dst++] = kv;
+                        if (hi > new_max) new_max = hi;
+                    }
+                }
+                ncands = dst;
+                max_hi = new_max;
+            }
+            next_prune = ncands + prune_step;
+        };
+
+        const uint32_t full_m = (1u << f) - 1u;
+        const bool open_step = (free_m == full_m);
+        const uint32_t H_step = 1u << f;
+
+        if (best_b && nb > 1u && nb <= 2048u) {
+            const uint32_t g_mask = (1u << (16u - f)) - 1u;
+            uint32_t n_uniq = 0u;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint32_t g = (uint32_t)cur_st[b] & g_mask;
+                const uint16_t prev = best_b[g];
+                if (prev == 0xFFFFu) {
+                    best_b[g] = (uint16_t)b;
+                    uniq_g[n_uniq++] = (uint16_t)g;
+                } else if (cur_co[b] < cur_co[prev]) {
+                    best_b[g] = (uint16_t)b;
+                }
+            }
+            if (is_e2m1) {
+                const uint8_t *sc256 = st.signed_code;
+                for (uint32_t ui = 0; ui < n_uniq; ++ui) {
+                    const uint32_t g = uniq_g[ui];
+                    const uint32_t b = best_b[g];
+                    best_b[g] = 0xFFFFu;
+                    const float bc = cur_co[b];
+                    if (bc > ub_cost) continue;
+                    const uint32_t base = g << f;
+                    const uint32_t b_sh = b << 8;
+                    if (open_step) {
+                        const uint8_t *scp = sc256 + base;
+                        for (uint32_t h = 0u; h < H_step; ++h) {
+                            push_cand(bc + pair_cost[scp[h]], b_sh | h);
+                        }
+                    } else {
+                        uint32_t sub = 0u;
+                        do {
+                            const uint32_t h = fval | sub;
+                            push_cand(bc + pair_cost[sc256[base | h]], b_sh | h);
+                            sub = (sub - free_m) & free_m;
+                        } while (sub != 0u);
+                    }
+                    maybe_tighten_ub();
+                }
+            } else {
+                const uint16_t *spidx = st.signed_pair_index;
+                for (uint32_t ui = 0; ui < n_uniq; ++ui) {
+                    const uint32_t g = uniq_g[ui];
+                    const uint32_t b = best_b[g];
+                    best_b[g] = 0xFFFFu;
+                    const float bc = cur_co[b];
+                    if (bc > ub_cost) continue;
+                    const uint32_t base = g << f;
+                    const uint32_t b_sh = b << 8;
+                    if (open_step) {
+                        const uint16_t *spp = spidx + base;
+                        for (uint32_t h = 0u; h < H_step; ++h) {
+                            push_cand(bc + step_err[spp[h]], b_sh | h);
+                        }
+                    } else {
+                        uint32_t sub = 0u;
+                        do {
+                            const uint32_t h = fval | sub;
+                            push_cand(bc + step_err[spidx[base | h]], b_sh | h);
+                            sub = (sub - free_m) & free_m;
+                        } while (sub != 0u);
+                    }
+                    maybe_tighten_ub();
+                }
+            }
+        } else {
+            for (uint32_t b = 0; b < nb; b++) {
+                float bc = cur_co[b];
+                if (bc > ub_cost) continue;
+                uint32_t base = ((uint32_t)cur_st[b] << f) & 0xFFFFu;
+                uint32_t sub = 0u;
+                do {
+                    uint32_t h = fval | sub;
+                    uint32_t s = base | h;
+                    float emit = is_e2m1 ? pair_cost[st.signed_code[s]] : step_err[st.signed_pair_index[s]];
+                    push_cand(bc + emit, (b << 8) | h);
+                    sub = (sub - free_m) & free_m;
+                } while (sub != 0u);
+                maybe_tighten_ub();
+            }
         }
         uint32_t keep = (uint32_t)(ncands < beam ? ncands : beam);
-        if (ncands > keep) {
-            std::nth_element(cands, cands + keep, cands + ncands,
-                             [](const BeamCand &a, const BeamCand &b) { return a.cost < b.cost; });
-        }
-        for (uint32_t i = 0; i < keep; i++) {
-            uint32_t p = cands[i].meta >> 8;
-            uint32_t h = cands[i].meta & 0xFFu;
-            nxt_st[i] = (uint16_t)(((cur_st[p] << f) | h) & 0xFFFFu);
-            nxt_co[i] = cands[i].cost;
-            hist[(size_t)j * beam + i] = cands[i].meta;
+        uint32_t *hist_row = hist + (size_t)j * beam;
+        if (ncands <= keep) {
+            for (uint32_t i = 0; i < keep; i++) {
+                const uint64_t kv = cands[i];
+                const uint32_t meta = (uint32_t)(kv & 0xFFFFFFFFull);
+                nxt_st[i] = (uint16_t)(((cur_st[meta >> 8] << f) | (meta & 0xFFu)) & 0xFFFFu);
+                nxt_co[i] = beam_key_cost(kv);
+                hist_row[i] = meta;
+            }
+        } else {
+            const uint32_t span = max_hi - min_hi;
+            if (span == 0u) {
+                for (uint32_t i = 0; i < keep; i++) {
+                    const uint64_t kv = cands[i];
+                    const uint32_t meta = (uint32_t)(kv & 0xFFFFFFFFull);
+                    nxt_st[i] = (uint16_t)(((cur_st[meta >> 8] << f) | (meta & 0xFFu)) & 0xFFFFu);
+                    nxt_co[i] = beam_key_cost(kv);
+                    hist_row[i] = meta;
+                }
+            } else {
+                const uint32_t s11 = span >> 11;
+                const uint32_t shift = s11 ? (32u - clz32_nz(s11)) : 0u;
+                const uint32_t nbkts = (span >> shift) + 1u;
+                uint32_t hist_bkt[2048];
+                std::memset(hist_bkt, 0, nbkts * sizeof(uint32_t));
+                for (size_t i = 0; i < ncands; ++i) {
+                    const uint32_t bkt = ((uint32_t)(cands[i] >> 32) - min_hi) >> shift;
+                    hist_bkt[bkt]++;
+                }
+                uint32_t acc = 0u, cut_b = 0u;
+                while (cut_b + 1u < nbkts && acc + hist_bkt[cut_b] <= keep) {
+                    acc += hist_bkt[cut_b];
+                    ++cut_b;
+                }
+                uint32_t out_k = 0u;
+                size_t n_tie = 0u;
+                for (size_t i = 0; i < ncands; ++i) {
+                    const uint64_t kv = cands[i];
+                    const uint32_t bkt = ((uint32_t)(kv >> 32) - min_hi) >> shift;
+                    if (bkt < cut_b) {
+                        const uint32_t meta = (uint32_t)(kv & 0xFFFFFFFFull);
+                        nxt_st[out_k] = (uint16_t)(((cur_st[meta >> 8] << f) | (meta & 0xFFu)) & 0xFFFFu);
+                        nxt_co[out_k] = beam_key_cost(kv);
+                        hist_row[out_k] = meta;
+                        ++out_k;
+                    } else if (bkt == cut_b) {
+                        cands[n_tie++] = kv;
+                    }
+                }
+                const uint32_t rem = keep - out_k;
+                if (rem > 0u) {
+                    if (n_tie > rem && shift > 0u) {
+                        std::nth_element(cands, cands + rem, cands + n_tie);
+                    }
+                    for (uint32_t t = 0u; t < rem; ++t) {
+                        const uint64_t kv = cands[t];
+                        const uint32_t meta = (uint32_t)(kv & 0xFFFFFFFFull);
+                        nxt_st[out_k] = (uint16_t)(((cur_st[meta >> 8] << f) | (meta & 0xFFu)) & 0xFFFFu);
+                        nxt_co[out_k] = beam_key_cost(kv);
+                        hist_row[out_k] = meta;
+                        ++out_k;
+                    }
+                }
+            }
         }
         nb = keep;
         std::swap(cur_st, nxt_st);
@@ -881,10 +1416,14 @@ struct EncodeCtx {
     float *tile_row_fine_deltas;
     uint8_t *payload;
     uint8_t *worker_ws_base;
+    uint8_t *worker_pl_scratch; /* [n_workers * 2 * max_row_pl_bytes] for incumbent & fixed-point check */
+    uint16_t *worker_beam_seen; /* [n_workers * 16384] pre-filled 0xFFFF for beam group dedup */
+    size_t max_row_pl_bytes;
     size_t per_worker_bytes;
     uint32_t n_workers;
     uint32_t beam;
     bool keep_initial_scales;
+    bool skip_closure;
     bool unrotated_rows;
     bool row_tile;
 };
@@ -896,7 +1435,7 @@ static size_t compute_worker_scratch_bytes(uint32_t quality, uint32_t pc, bool h
     } else {
         uint32_t beam = (quality == FTQ_QUALITY_FAST) ? 512u : 2048u;
         bytes = (size_t)beam * (2u * sizeof(uint16_t) + 2u * sizeof(float) +
-                                128u * sizeof(uint32_t) + 64u * sizeof(BeamCand)) + 4096u;
+                                128u * sizeof(uint32_t) + 64u * sizeof(uint64_t)) + 4096u;
     }
     if (has_ldlq) bytes += (size_t)16u * pc * sizeof(float) + 64u;
     return (bytes + 63u) & ~63ull;
@@ -927,7 +1466,7 @@ static WorkerScratch bind_worker_scratch(uint8_t *base, uint32_t quality, uint32
         align64(); ws.cur_co = reinterpret_cast<float *>(p);    p += (size_t)beam * sizeof(float);
         align64(); ws.nxt_co = reinterpret_cast<float *>(p);    p += (size_t)beam * sizeof(float);
         align64(); ws.hist   = reinterpret_cast<uint32_t *>(p); p += (size_t)128u * beam * sizeof(uint32_t);
-        align64(); ws.cands  = reinterpret_cast<BeamCand *>(p); p += (size_t)64u * beam * sizeof(BeamCand);
+        align64(); ws.cands  = reinterpret_cast<uint64_t *>(p); p += (size_t)64u * beam * sizeof(uint64_t);
     }
     if (has_ldlq) {
         align64(); ws.w_work = reinterpret_cast<float *>(p);
@@ -935,124 +1474,313 @@ static WorkerScratch bind_worker_scratch(uint8_t *base, uint32_t quality, uint32
     return ws;
 }
 
+/* For nc >= 24 (>= 1.5 bpw), f >= 3 on every step so G_cur <= 8192 and state-reduced
+ * 65,536-state NEON exact Viterbi needs only 128 KiB + 1024 KiB = 1.125 MiB, fitting
+ * cleanly inside FTQ_QUALITY_BALANCED's 2.02 MiB beam buffer while solving the exact DP. */
+static WorkerScratch promote_balanced_to_exact_nc24(const WorkerScratch &ws, uint32_t beam, uint32_t nc) {
+    if (ws.cost || beam < 2048u || nc < 24u || !ws.cur_st) return ws;
+    WorkerScratch ews{};
+    uintptr_t u = (reinterpret_cast<uintptr_t>(ws.cur_st) + 63u) & ~uintptr_t(63u);
+    uint8_t *p = reinterpret_cast<uint8_t *>(u);
+    ews.cost  = reinterpret_cast<float *>(p); p += 16384u * sizeof(float);
+    ews.ncost = reinterpret_cast<float *>(p); p += 16384u * sizeof(float);
+    ews.bp    = p;                            /* 128 * 8192 = 1,048,576 B */
+    ews.w_work = ws.w_work;
+    return ews;
+}
+
+static WorkerScratch make_probe_beam_scratch(const WorkerScratch &ws, uint32_t probe_beam) {
+    if (ws.cost) return ws;
+    (void)probe_beam;
+    return ws;
+}
+
+static inline float effective_default_fine_delta(const ftq_rate_spec &rs, const StateTable &st) {
+    if (rs.fine_bits == 0u) return 0.0f;
+    const float scaled = (st.rms > 0.0f) ? (rs.default_delta * st.rms) : rs.default_delta;
+    return st.use_i8_lut ? snap_int8_fine_delta(scaled) : scaled;
+}
+
+static inline float quantize_row_scale_for_fmt(float sc, uint8_t scale_kind) {
+    if (!(sc > 0.0f) || !std::isfinite(sc)) return 0.0f;
+    if (scale_kind == FTQ_SCALE_FP16) {
+        if (sc > 65504.0f) sc = 65504.0f;
+        return ftq_internal::fp16_to_fp32(ftq_internal::fp32_to_fp16(sc));
+    }
+    return sc;
+}
+
+static inline float snap_fp16_neighbor_scale(float cur_sc, double row_num, double row_den) {
+    if (!(row_den > 1e-18) || !(row_num > 0.0)) return cur_sc;
+    const double a_star = row_num / row_den;
+    if (!std::isfinite(a_star) || !(a_star > 0.0)) return cur_sc;
+    const float f_clamped = (a_star > 65504.0) ? 65504.0f : (float)a_star;
+    const uint16_t h_mid = (uint16_t)(ftq_internal::fp32_to_fp16(f_clamped) & 0x7FFFu);
+    const uint16_t cands[3] = {
+        (h_mid > 0u) ? (uint16_t)(h_mid - 1u) : (uint16_t)0u,
+        h_mid,
+        (h_mid < 0x7BFFu) ? (uint16_t)(h_mid + 1u) : (uint16_t)0x7BFFu
+    };
+    float best_a = cur_sc;
+    double best_d2 = ((double)cur_sc - a_star) * ((double)cur_sc - a_star);
+    for (int k = 0; k < 3; ++k) {
+        if (cands[k] == 0u) continue;
+        const float a = ftq_internal::fp16_to_fp32(cands[k]);
+        const double d = (double)a - a_star;
+        const double d2 = d * d;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_a = a;
+        }
+    }
+    return best_a;
+}
+
+static float search_discrete_dyadic_fine_delta(
+    const ftq_format &fmt, const StateTable &st, const float *stored_weights,
+    const float *col_imp, uint32_t pc, uint32_t tile_rows, uint32_t tiles_per_row,
+    const ftq_rate_spec &rs, float def_delta, bool unrotated_rows,
+    WorkerScratch &ws, uint32_t probe_beam)
+{
+    const uint32_t total_tiles = tile_rows * tiles_per_row;
+    if (total_tiles == 0u || rs.fine_bits == 0u) return def_delta;
+
+    const int hs_def = std::max(1, std::min(63, (int)std::lrintf(def_delta * 32.0f)));
+    int cand_hs[18];
+    int n_cands = 0;
+    auto push_hs = [&](int hs) {
+        if (hs < 1) hs = 1;
+        if (hs > 63) hs = 63;
+        for (int i = 0; i < n_cands; ++i) if (cand_hs[i] == hs) return;
+        cand_hs[n_cands++] = hs;
+    };
+    push_hs(hs_def);
+    if (rs.fine_bits == 1u) {
+        const int offs[] = {-4, -2, -1, 1, 2, 4, 6, 10};
+        for (int o : offs) push_hs(hs_def + o);
+        const int fixed_hs[] = {12, 14, 16, 18, 20, 22, 24, 28}; /* h = 2*hs in {24..56} */
+        for (int fh : fixed_hs) push_hs(fh);
+    } else {
+        const int offs[] = {-2, -1, 1, 2};
+        for (int o : offs) push_hs(hs_def + o);
+    }
+    if (n_cands <= 1) return def_delta;
+
+    constexpr uint32_t kMaxSamples = 24u;
+    const uint32_t n_samp = (total_tiles < kMaxSamples) ? total_tiles : kMaxSamples;
+    WorkerScratch pws = promote_balanced_to_exact_nc24(ws, probe_beam, rs.nc);
+    const uint32_t eff_probe_beam = (probe_beam > 512u) ? 512u : probe_beam;
+    uint32_t samp_tr[kMaxSamples];
+    uint32_t samp_tc[kMaxSamples];
+    float samp_base_sc[kMaxSamples][16];
+
+    for (uint32_t s = 0; s < n_samp; ++s) {
+        const uint32_t tidx = (uint32_t)(((uint64_t)s * total_tiles) / n_samp);
+        const uint32_t tr = tidx / tiles_per_row;
+        const uint32_t tc = tidx % tiles_per_row;
+        samp_tr[s] = tr;
+        samp_tc[s] = tc;
+        const uint32_t row0 = tr * FTQ_TILE_DIM;
+        for (uint32_t r = 0; r < 16u; ++r) {
+            if (unrotated_rows && (row0 + r >= fmt.rows)) {
+                samp_base_sc[s][r] = 0.0f;
+                continue;
+            }
+            const float *wr = stored_weights + (size_t)(row0 + r) * pc;
+            double s2 = 0.0, wsum = 0.0;
+            for (uint32_t col = 0; col < pc; ++col) {
+                const float w = col_imp ? col_imp[col] : 1.0f;
+                if (w == 0.0f) continue;
+                s2 += (double)w * (double)wr[col] * (double)wr[col];
+                wsum += (double)w;
+            }
+            const float rms = (wsum > 0.0) ? (float)std::sqrt(s2 / wsum) : 0.0f;
+            const float sc = (st.rms > 0.0f) ? (rms / st.rms) : rms;
+            samp_base_sc[s][r] = quantize_row_scale_for_fmt(sc, fmt.scale_kind);
+        }
+    }
+
+    int best_hs = hs_def;
+    double best_sse = std::numeric_limits<double>::infinity();
+    float y[256], wimp[256], recon[256];
+
+    for (int ci = 0; ci < n_cands; ++ci) {
+        const float cand_delta = (float)(2 * cand_hs[ci]) * ftq_internal::FTQ_INT8_DYADIC_SCALE;
+        double tot_sse = 0.0;
+        for (uint32_t s = 0; s < n_samp; ++s) {
+            const uint32_t tr = samp_tr[s];
+            const uint32_t tc = samp_tc[s];
+            const uint32_t row0 = tr * FTQ_TILE_DIM;
+            float sc[16];
+            std::memcpy(sc, samp_base_sc[s], sizeof(sc));
+
+            for (int pass = 0; pass < 2; ++pass) {
+                float a_max = 0.0f;
+                for (uint32_t r = 0; r < 16u; ++r) {
+                    if (!(unrotated_rows && (row0 + r >= fmt.rows)) && sc[r] > a_max) a_max = sc[r];
+                }
+                for (uint32_t r = 0; r < 16u; ++r) {
+                    const bool row_pad = unrotated_rows && (row0 + r >= fmt.rows);
+                    const float inv_sc = (!row_pad && sc[r] > 0.0f) ? (1.0f / sc[r]) : 0.0f;
+                    const double ratio = (!row_pad && a_max > 0.0f) ? ((double)sc[r] / (double)a_max) : 0.0;
+                    const float rw = row_pad ? 0.0f
+                                   : ((a_max > 0.0f) ? std::max((float)(ratio * ratio), (sc[r] > 0.0f ? 1e-12f : 0.0f)) : 1.0f);
+                    const float *src_r = stored_weights + (size_t)(row0 + r) * pc;
+                    for (uint32_t col = 0; col < 16u; ++col) {
+                        const uint32_t gc = tc * 16u + col;
+                        y[r * 16u + col] = row_pad ? 0.0f : (src_r[gc] * inv_sc);
+                        wimp[r * 16u + col] = row_pad ? 0.0f : ((col_imp ? col_imp[gc] : 1.0f) * rw);
+                    }
+                }
+                if (pws.cost) {
+                    viterbi_exact_tile_impl<128u>(st, y, wimp, rs.nc, rs.fine_bits, cand_delta,
+                                                  pws, nullptr, recon, nullptr, nullptr, nullptr);
+                } else {
+                    viterbi_beam_tile_impl<128u>(st, y, wimp, rs.nc, rs.fine_bits, cand_delta,
+                                                 eff_probe_beam, pws, nullptr, recon, nullptr, nullptr);
+                }
+                for (uint32_t r = 0; r < 16u; ++r) {
+                    if (unrotated_rows && (row0 + r >= fmt.rows)) continue;
+                    const float *src_r = stored_weights + (size_t)(row0 + r) * pc;
+                    double rn = 0.0, rd = 0.0;
+                    for (uint32_t col = 0; col < 16u; ++col) {
+                        const uint32_t gc = tc * 16u + col;
+                        const double wi = col_imp ? (double)col_imp[gc] : 1.0;
+                        if (wi == 0.0) continue;
+                        const double q = (double)recon[r * 16u + col];
+                        rn += wi * q * (double)src_r[gc];
+                        rd += wi * q * q;
+                    }
+                    if (rd > 1e-18 && rn > 0.0) {
+                        sc[r] = quantize_row_scale_for_fmt((float)(rn / rd), fmt.scale_kind);
+                    }
+                    if (pass == 1) {
+                        for (uint32_t col = 0; col < 16u; ++col) {
+                            const uint32_t gc = tc * 16u + col;
+                            const double wi = col_imp ? (double)col_imp[gc] : 1.0;
+                            if (wi == 0.0) continue;
+                            const double diff = (double)src_r[gc] - (double)sc[r] * (double)recon[r * 16u + col];
+                            tot_sse += wi * diff * diff;
+                        }
+                    }
+                }
+            }
+        }
+        if (tot_sse < best_sse) {
+            best_sse = tot_sse;
+            best_hs = cand_hs[ci];
+        }
+    }
+    return (float)(2 * best_hs) * ftq_internal::FTQ_INT8_DYADIC_SCALE;
+}
+
 static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint32_t worker_id) {
     auto *c = static_cast<EncodeCtx *>(vctx);
     uint32_t wid = (worker_id < c->n_workers) ? worker_id : (worker_id % c->n_workers);
     WorkerScratch ws = bind_worker_scratch(c->worker_ws_base + (size_t)wid * c->per_worker_bytes,
                                            c->opts->quality, c->beam, c->pc, c->U_ldlq != nullptr);
+    ws.beam_best_b = c->worker_beam_seen ? (c->worker_beam_seen + (size_t)wid * 16384u) : nullptr;
+    uint8_t *cand_pl = c->worker_pl_scratch + (size_t)wid * 2u * c->max_row_pl_bytes;
+    uint8_t *prev_pl = cand_pl + c->max_row_pl_bytes;
+
     const uint32_t iters = c->opts->refine_iters ? c->opts->refine_iters : FTQ_DEFAULT_REFINE_ITERS;
     const uint32_t tile_rows_block = c->row_tile ? 1u : FTQ_TILE_DIM;
     const uint32_t tile_cols_block = c->row_tile ? FTQ_ROW_TILE_COLS : FTQ_TILE_DIM;
+    const uint32_t probe_beam = (c->beam > 512u) ? 512u : c->beam;
 
     for (uint32_t tr = begin; tr < end; tr++) {
         uint32_t row0 = tr * tile_rows_block;
         uint16_t rq = c->tile_row_rates_q3 ? c->tile_row_rates_q3[tr] : c->fmt->rate_q3;
         ftq_rate_spec rs{};
         ftq_rate_info(rq, &rs);
+        WorkerScratch row_ws = promote_balanced_to_exact_nc24(ws, c->beam, rs.nc);
         const uint64_t tile_bytes = c->row_tile ? (2ull * uint64_t(rq)) : uint64_t(rs.tile_bytes);
+        const size_t row_pl_bytes = (size_t)(c->tiles_per_row * tile_bytes);
 
-        float def_delta = rs.default_delta;
-        if (c->st->use_i8_lut && rs.fine_bits > 0u) {
-            def_delta = snap_int8_fine_delta(rs.default_delta * c->st->rms);
-        }
-        float delta = (c->fmt->fine_delta > 0.0f)
+        const float def_delta = effective_default_fine_delta(rs, *c->st);
+        const float init_delta = (c->fmt->fine_delta > 0.0f)
                     ? (c->st->use_i8_lut && rs.fine_bits > 0u ? snap_int8_fine_delta(c->fmt->fine_delta) : c->fmt->fine_delta)
                     : def_delta;
         uint8_t *tr_payload = c->payload + c->tile_row_byte_offsets[tr];
 
-        if (!c->keep_initial_scales) {
-            bool unrotated = (c->fmt->flags & FTQ_FLAG_ROT_BOTH_128) == 0u;
-            float max_span = c->st->max_abs + (rs.fine_bits ? 0.5f * (float)((1u << rs.fine_bits) - 1u) * delta : 0.0f);
-            for (uint32_t r = 0; r < tile_rows_block; r++) {
-                if (c->unrotated_rows && (row0 + r >= c->fmt->rows)) {
-                    c->row_scales[row0 + r] = 0.0f;
-                    continue;
-                }
-                const float *wr = c->stored_weights + (size_t)(row0 + r) * c->pc;
-                double s2 = 0.0, wsum = 0.0;
-                float amax = 0.0f;
-                for (uint32_t col = 0; col < c->pc; col++) {
-                    float w = c->col_imp ? c->col_imp[col] : 1.0f;
-                    if (w == 0.0f) continue;
-                    s2 += (double)w * (double)wr[col] * (double)wr[col];
-                    wsum += (double)w;
-                    float a = std::fabs(wr[col]);
-                    if (a > amax) amax = a;
-                }
-                float rms = (wsum > 0.0) ? (float)std::sqrt(s2 / wsum) : 0.0f;
-                float sc = (c->st->rms > 0.0f) ? (rms / c->st->rms) : rms;
-                if (unrotated && amax > 2.0f * max_span * sc && max_span > 0.0f) {
-                    sc = amax / (1.5f * max_span);
-                }
-                if (c->fmt->scale_kind == FTQ_SCALE_FP16) {
-                    if (sc > 65504.0f) sc = 65504.0f;
-                    sc = ftq_internal::fp16_to_fp32(ftq_internal::fp32_to_fp16(sc));
-                }
-                c->row_scales[row0 + r] = sc;
-            }
-        }
-
-        for (uint32_t it = 0; it < iters; it++) {
+        auto run_pass = [&](WorkerScratch &pass_ws, const float cur_sc[16], float cur_delta,
+                            uint32_t pass_beam, uint8_t *out_pl, double row_num[16],
+                            double row_den[16], double &dnum, double &dden,
+                            uint32_t tile_stride = 1u) -> double {
             if (c->U_ldlq) {
-                std::memcpy(ws.w_work, c->stored_weights + (size_t)row0 * c->pc, (size_t)tile_rows_block * c->pc * sizeof(float));
+                std::memcpy(pass_ws.w_work, c->stored_weights + (size_t)row0 * c->pc,
+                            (size_t)tile_rows_block * c->pc * sizeof(float));
+                tile_stride = 1u;
             }
-            double row_num[16] = {0}, row_den[16] = {0};
-            double dnum = 0.0, dden = 0.0;
+            if (out_pl) tile_stride = 1u;
+            std::memset(row_num, 0, sizeof(double) * 16u);
+            std::memset(row_den, 0, sizeof(double) * 16u);
+            dnum = 0.0;
+            dden = 0.0;
+            double pass_sse = 0.0;
 
-            for (uint32_t pos = 0; pos < c->tiles_per_row; pos++) {
+            float a_max = 0.0f;
+            if (!c->row_tile) {
+                for (uint32_t r = 0; r < tile_rows_block; r++) {
+                    if (!(c->unrotated_rows && (row0 + r >= c->fmt->rows)) && cur_sc[r] > a_max) {
+                        a_max = cur_sc[r];
+                    }
+                }
+            }
+
+            float row_w_scale[16];
+            for (uint32_t r = 0; r < tile_rows_block; r++) {
+                bool row_pad = c->unrotated_rows && (row0 + r >= c->fmt->rows);
+                if (row_pad) {
+                    row_w_scale[r] = 0.0f;
+                } else if (c->row_tile || !(a_max > 0.0f)) {
+                    row_w_scale[r] = 1.0f;
+                } else {
+                    double ratio = (double)cur_sc[r] / (double)a_max;
+                    row_w_scale[r] = std::max((float)(ratio * ratio), (cur_sc[r] > 0.0f ? 1e-12f : 0.0f));
+                }
+            }
+
+            for (uint32_t pos = 0; pos < c->tiles_per_row; pos += tile_stride) {
                 uint32_t tc = c->tile_col_order ? c->tile_col_order[pos] : pos;
                 float y[256], wimp[256], recon[256];
                 for (uint32_t r = 0; r < tile_rows_block; r++) {
                     bool row_pad = c->unrotated_rows && (row0 + r >= c->fmt->rows);
-                    float sc = c->row_scales[row0 + r];
+                    float sc = cur_sc[r];
                     float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-                    const float *src_r = c->U_ldlq ? (ws.w_work + (size_t)r * c->pc)
+                    float rw = row_w_scale[r];
+                    const float *src_r = c->U_ldlq ? (pass_ws.w_work + (size_t)r * c->pc)
                                                    : (c->stored_weights + (size_t)(row0 + r) * c->pc);
                     for (uint32_t col = 0; col < tile_cols_block; col++) {
                         uint32_t gc = tc * tile_cols_block + col;
                         y[r * tile_cols_block + col] = row_pad ? 0.0f : (src_r[gc] * inv_sc);
-                        wimp[r * tile_cols_block + col] = row_pad ? 0.0f : (c->col_imp ? c->col_imp[gc] : 1.0f);
+                        wimp[r * tile_cols_block + col] = row_pad ? 0.0f : ((c->col_imp ? c->col_imp[gc] : 1.0f) * rw);
                     }
                 }
-                uint8_t *tile_out = (it + 1u == iters) ? (tr_payload + (size_t)tc * tile_bytes) : nullptr;
-                // Auto-fit static fine deltas trigger a separate locked encode.
-                // Spend the budget only once, on the pass retained by the caller.
-                const bool refit = !(c->fmt->flags & FTQ_FLAG_VAR_RATE) && rs.fine_bits && !c->fmt->fine_delta;
-                ClosureTarget target{};
-                if (ws.open_cost && tile_out && !refit) {
-                    target.budget = ftq_internal::closure_budget(c->opts->quality);
-                    target.stride = c->pc;
-                    const uint32_t col = tc * tile_cols_block;
-                    const uint32_t cols = c->fmt->flags & FTQ_FLAG_ROT_IN_128 ? c->pc : c->fmt->cols;
-                    target.cols = cols > col ? std::min(tile_cols_block, cols - col) : 0u;
-                    target.src = (c->U_ldlq ? ws.w_work : c->stored_weights + (size_t)row0 * c->pc) + col;
-                    target.scales = c->row_scales + row0;
-                }
-                const ClosureTarget *search = target.budget && target.cols ? &target : nullptr;
+                uint8_t *tile_out = out_pl ? (out_pl + (size_t)tc * tile_bytes) : nullptr;
                 if (c->row_tile) {
-                    if (ws.cost) {
-                        viterbi_exact_tile_impl<64u>(*c->st, y, wimp, rs.nc, rs.fine_bits, delta,
-                                                     ws, tile_out, recon, &dnum, &dden, search);
+                    if (pass_ws.cost) {
+                        viterbi_exact_tile_impl<64u>(*c->st, y, wimp, rs.nc, rs.fine_bits, cur_delta,
+                                                     pass_ws, tile_out, recon, &dnum, &dden, nullptr);
                     } else {
-                        viterbi_beam_tile_impl<64u>(*c->st, y, wimp, rs.nc, rs.fine_bits, delta,
-                                                    c->beam, ws, tile_out, recon, &dnum, &dden);
+                        viterbi_beam_tile_impl<64u>(*c->st, y, wimp, rs.nc, rs.fine_bits, cur_delta,
+                                                    pass_beam, pass_ws, tile_out, recon, &dnum, &dden);
                     }
                 } else {
-                    if (ws.cost) {
-                        viterbi_exact_tile_impl<128u>(*c->st, y, wimp, rs.nc, rs.fine_bits, delta,
-                                                      ws, tile_out, recon, &dnum, &dden, search);
+                    if (pass_ws.cost) {
+                        viterbi_exact_tile_impl<128u>(*c->st, y, wimp, rs.nc, rs.fine_bits, cur_delta,
+                                                      pass_ws, tile_out, recon, &dnum, &dden, nullptr);
                     } else {
-                        viterbi_beam_tile_impl<128u>(*c->st, y, wimp, rs.nc, rs.fine_bits, delta,
-                                                     c->beam, ws, tile_out, recon, &dnum, &dden);
+                        viterbi_beam_tile_impl<128u>(*c->st, y, wimp, rs.nc, rs.fine_bits, cur_delta,
+                                                     pass_beam, pass_ws, tile_out, recon, &dnum, &dden);
                     }
                 }
 
-                /* Block-LDLQ error feedback to future tile columns in tile_col_order using RAW error (W_orig - W_hat) * U[j, k] */
                 if (c->U_ldlq && pos + 1u < c->tiles_per_row) {
                     for (uint32_t r = 0; r < tile_rows_block; r++) {
-                        float sc = c->row_scales[row0 + r];
+                        float sc = cur_sc[r];
                         const float *orig_r = c->stored_weights + (size_t)(row0 + r) * c->pc;
-                        float *wr = ws.w_work + (size_t)r * c->pc;
+                        float *wr = pass_ws.w_work + (size_t)r * c->pc;
                         for (uint32_t j = 0; j < tile_cols_block; j++) {
                             uint32_t gj = tc * tile_cols_block + j;
                             float err = orig_r[gj] - sc * recon[r * tile_cols_block + j];
@@ -1068,41 +1796,337 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
 
                 for (uint32_t r = 0; r < tile_rows_block; r++) {
                     if (c->unrotated_rows && (row0 + r >= c->fmt->rows)) continue;
-                    const float *orig_r = c->U_ldlq ? (ws.w_work + (size_t)r * c->pc)
+                    const float *orig_r = c->U_ldlq ? (pass_ws.w_work + (size_t)r * c->pc)
                                                     : (c->stored_weights + (size_t)(row0 + r) * c->pc);
+                    const double sc_d = (double)cur_sc[r];
                     for (uint32_t col = 0; col < tile_cols_block; col++) {
                         uint32_t gc = tc * tile_cols_block + col;
                         double wi = c->col_imp ? (double)c->col_imp[gc] : 1.0;
                         if (wi == 0.0) continue;
+                        double orig_v = (double)orig_r[gc];
                         double q = (double)recon[r * tile_cols_block + col];
-                        row_num[r] += wi * q * (double)orig_r[gc];
+                        row_num[r] += wi * q * orig_v;
                         row_den[r] += wi * q * q;
+                        double diff = orig_v - sc_d * q;
+                        pass_sse += wi * diff * diff;
                     }
                 }
             }
+            return pass_sse;
+        };
 
-            if (it + 1u < iters) {
-                for (uint32_t r = 0; r < tile_rows_block; r++) {
-                    if (row_den[r] > 1e-18 && row_num[r] > 0.0) {
-                        float sc = (float)(row_num[r] / row_den[r]);
-                        if (c->fmt->scale_kind == FTQ_SCALE_FP16) {
-                            if (sc > 65504.0f) sc = 65504.0f;
-                            sc = ftq_internal::fp16_to_fp32(ftq_internal::fp32_to_fp16(sc));
-                        }
-                        if (sc > 0.0f && std::isfinite(sc)) c->row_scales[row0 + r] = sc;
+        auto step_update = [&](float sc[16], float &dlt, const double row_num[16],
+                               const double row_den[16], double dnum, double dden,
+                               bool *out_changed = nullptr) -> float {
+            float max_rel = 0.0f;
+            bool changed = false;
+            for (uint32_t r = 0; r < tile_rows_block; r++) {
+                if (row_den[r] > 1e-18 && row_num[r] > 0.0) {
+                    float nsc = quantize_row_scale_for_fmt((float)(row_num[r] / row_den[r]), c->fmt->scale_kind);
+                    if (nsc > 0.0f && std::isfinite(nsc)) {
+                        if (nsc != sc[r]) changed = true;
+                        float rel = std::fabs(nsc - sc[r]) / (std::fabs(sc[r]) + 1e-30f);
+                        if (rel > max_rel) max_rel = rel;
+                        sc[r] = nsc;
                     }
                 }
-                if (rs.fine_bits > 0u && c->fmt->fine_delta == 0.0f && dden > 1e-12 && dnum > 0.0) {
-                    float new_d = (float)(dnum / dden);
-                    float lo_d = 0.50f * def_delta;
-                    float hi_d = 2.00f * def_delta;
-                    if (new_d < lo_d) new_d = lo_d;
-                    if (new_d > hi_d) new_d = hi_d;
-                    delta = c->st->use_i8_lut ? snap_int8_fine_delta(new_d) : new_d;
+            }
+            if (rs.fine_bits > 0u && c->fmt->fine_delta == 0.0f && dden > 1e-12 && dnum > 0.0) {
+                float new_d = (float)(dnum / dden);
+                float lo_d = 0.50f * def_delta;
+                float hi_d = 2.00f * def_delta;
+                if (new_d < lo_d) new_d = lo_d;
+                if (new_d > hi_d) new_d = hi_d;
+                float snapped_d = c->st->use_i8_lut ? snap_int8_fine_delta(new_d) : new_d;
+                if (snapped_d != dlt) changed = true;
+                dlt = snapped_d;
+            }
+            if (out_changed) *out_changed = changed;
+            return max_rel;
+        };
+
+        double best_sse = std::numeric_limits<double>::infinity();
+        float best_scales[16] = {};
+        double best_rnum[16] = {}, best_rden[16] = {};
+        float best_delta = init_delta;
+        bool has_best = false;
+
+        auto consider_incumbent = [&](double sse, const float sc[16], float dlt,
+                                      const uint8_t *pl, const double rn[16], const double rd[16]) {
+            if (!has_best || sse < best_sse) {
+                best_sse = sse;
+                best_delta = dlt;
+                has_best = true;
+                std::memcpy(best_scales, sc, tile_rows_block * sizeof(float));
+                std::memcpy(best_rnum, rn, tile_rows_block * sizeof(double));
+                std::memcpy(best_rden, rd, tile_rows_block * sizeof(double));
+                std::memcpy(tr_payload, pl, row_pl_bytes);
+            }
+        };
+
+        float pure_rms_sc[16] = {};
+        float default_init_sc[16] = {};
+        float row_amax[16] = {};
+        const float max_span = c->st->max_abs + (rs.fine_bits ? 0.5f * (float)((1u << rs.fine_bits) - 1u) * init_delta : 0.0f);
+        if (c->keep_initial_scales) {
+            std::memcpy(default_init_sc, c->row_scales + row0, tile_rows_block * sizeof(float));
+            std::memcpy(pure_rms_sc, c->row_scales + row0, tile_rows_block * sizeof(float));
+        } else {
+            bool unrotated = (c->fmt->flags & FTQ_FLAG_ROT_BOTH_128) == 0u;
+            for (uint32_t r = 0; r < tile_rows_block; r++) {
+                if (c->unrotated_rows && (row0 + r >= c->fmt->rows)) {
+                    pure_rms_sc[r] = 0.0f;
+                    default_init_sc[r] = 0.0f;
+                    row_amax[r] = 0.0f;
+                    continue;
+                }
+                const float *wr = c->stored_weights + (size_t)(row0 + r) * c->pc;
+                double s2 = 0.0, wsum = 0.0;
+                float amax = 0.0f;
+                for (uint32_t col = 0; col < c->pc; col++) {
+                    float w = c->col_imp ? c->col_imp[col] : 1.0f;
+                    if (w == 0.0f) continue;
+                    s2 += (double)w * (double)wr[col] * (double)wr[col];
+                    wsum += (double)w;
+                    float a = std::fabs(wr[col]);
+                    if (a > amax) amax = a;
+                }
+                row_amax[r] = amax;
+                float rms = (wsum > 0.0) ? (float)std::sqrt(s2 / wsum) : 0.0f;
+                float base_sc = (c->st->rms > 0.0f) ? (rms / c->st->rms) : rms;
+                pure_rms_sc[r] = quantize_row_scale_for_fmt(base_sc, c->fmt->scale_kind);
+                float out_sc = base_sc;
+                if (unrotated && amax > 2.0f * max_span * out_sc && max_span > 0.0f) {
+                    out_sc = amax / (1.5f * max_span);
+                }
+                default_init_sc[r] = quantize_row_scale_for_fmt(out_sc, c->fmt->scale_kind);
+            }
+        }
+
+        float cur_sc[16] = {};
+        float cur_delta = init_delta;
+        uint32_t rem_iters = iters;
+        bool have_prev_pl = false;
+
+        const bool wide_fast_fit = (!c->U_ldlq && !c->row_tile && c->tiles_per_row > 16u);
+        const uint32_t seed_stride = (c->tiles_per_row > 32u) ? (c->tiles_per_row / 32u) : 1u;
+        const uint32_t seed_beam = (probe_beam > 256u) ? 256u : probe_beam;
+
+        if (!c->keep_initial_scales && iters >= 4u && !c->row_tile &&
+            !(c->opts->quality == FTQ_QUALITY_FAST && iters <= FTQ_DEFAULT_REFINE_ITERS)) {
+            WorkerScratch pws = make_probe_beam_scratch(row_ws, seed_beam);
+            const bool full_exact_seeds =
+                (c->opts->quality == FTQ_QUALITY_EXACT || ftq_internal::closure_budget(c->opts->quality) > 0u);
+            float seed_list[7][16] = {};
+            uint32_t n_seeds = 0u;
+            if (full_exact_seeds) {
+                constexpr float kExactMults[5] = {0.50f, 0.70710678f, 0.88f, 1.00f, 1.18920712f};
+                for (float m : kExactMults) {
+                    for (uint32_t r = 0; r < tile_rows_block; ++r) {
+                        seed_list[n_seeds][r] = quantize_row_scale_for_fmt(m * pure_rms_sc[r], c->fmt->scale_kind);
+                    }
+                    ++n_seeds;
+                }
+                if (max_span > 0.0f) {
+                    for (uint32_t r = 0; r < tile_rows_block; ++r) {
+                        const float peak_sc = (row_amax[r] > 0.0f) ? (row_amax[r] / max_span) : pure_rms_sc[r];
+                        seed_list[n_seeds][r] = quantize_row_scale_for_fmt(peak_sc, c->fmt->scale_kind);
+                    }
+                    ++n_seeds;
+                }
+                for (uint32_t r = 0; r < tile_rows_block; ++r) {
+                    seed_list[n_seeds][r] = default_init_sc[r];
+                }
+                ++n_seeds;
+            } else {
+                for (uint32_t r = 0; r < tile_rows_block; ++r) {
+                    seed_list[0][r] = quantize_row_scale_for_fmt(0.88f * pure_rms_sc[r], c->fmt->scale_kind);
+                    seed_list[1][r] = quantize_row_scale_for_fmt(std::max(1.04f * pure_rms_sc[r], default_init_sc[r]),
+                                                                c->fmt->scale_kind);
+                }
+                n_seeds = 2u;
+            }
+
+            double best_seed_sse = std::numeric_limits<double>::infinity();
+            for (uint32_t si = 0u; si < n_seeds; ++si) {
+                float sci[16];
+                std::memcpy(sci, seed_list[si], tile_rows_block * sizeof(float));
+                float di = init_delta;
+                double rnum[16], rden[16], dnum = 0.0, dden = 0.0;
+                double ssei = run_pass(pws, sci, di, seed_beam, nullptr, rnum, rden, dnum, dden, seed_stride);
+                step_update(sci, di, rnum, rden, dnum, dden);
+                ssei = run_pass(pws, sci, di, seed_beam, nullptr, rnum, rden, dnum, dden, seed_stride);
+                step_update(sci, di, rnum, rden, dnum, dden);
+                if (ssei < best_seed_sse) {
+                    best_seed_sse = ssei;
+                    std::memcpy(cur_sc, sci, tile_rows_block * sizeof(float));
+                    cur_delta = di;
+                }
+            }
+            have_prev_pl = false;
+            rem_iters = iters - 2u;
+        } else {
+            std::memcpy(cur_sc, default_init_sc, tile_rows_block * sizeof(float));
+            cur_delta = init_delta;
+            rem_iters = iters;
+        }
+
+        if (wide_fast_fit && rem_iters > 2u) {
+            WorkerScratch pws = make_probe_beam_scratch(row_ws, seed_beam);
+            const uint32_t pre_iters = rem_iters - 2u;
+            const uint32_t fit_stride = (c->tiles_per_row > 64u) ? (c->tiles_per_row / 64u) : 1u;
+            for (uint32_t pit = 0; pit < pre_iters; ++pit) {
+                double rnum[16], rden[16], dnum = 0.0, dden = 0.0;
+                run_pass(pws, cur_sc, cur_delta, seed_beam, nullptr, rnum, rden, dnum, dden, fit_stride);
+                bool changed = false;
+                const float max_rel = step_update(cur_sc, cur_delta, rnum, rden, dnum, dden, &changed);
+                if (!changed || max_rel < 1.2e-3f) break;
+            }
+            rem_iters = 2u;
+        }
+
+        for (uint32_t it = 0; it < rem_iters; it++) {
+            double rnum[16], rden[16], dnum = 0.0, dden = 0.0;
+            double sse = run_pass(row_ws, cur_sc, cur_delta, c->beam, cand_pl, rnum, rden, dnum, dden);
+            consider_incumbent(sse, cur_sc, cur_delta, cand_pl, rnum, rden);
+            if (it + 1u >= rem_iters) break;
+
+            const float prev_delta = cur_delta;
+            bool params_changed = false;
+            const float max_rel_da = step_update(cur_sc, cur_delta, rnum, rden, dnum, dden, &params_changed);
+            if (!params_changed) {
+                break;
+            }
+            if (have_prev_pl && max_rel_da < 1e-4f &&
+                std::fabs(cur_delta - prev_delta) <= 1e-6f &&
+                std::memcmp(cand_pl, prev_pl, row_pl_bytes) == 0) {
+                break;
+            }
+            std::memcpy(prev_pl, cand_pl, row_pl_bytes);
+            have_prev_pl = true;
+        }
+
+        if (!c->U_ldlq) {
+            for (uint32_t r = 0; r < tile_rows_block; r++) {
+                if (c->unrotated_rows && (row0 + r >= c->fmt->rows)) continue;
+                if (c->fmt->scale_kind == FTQ_SCALE_FP16) {
+                    best_scales[r] = snap_fp16_neighbor_scale(best_scales[r], best_rnum[r], best_rden[r]);
+                } else if (best_rden[r] > 1e-18 && best_rnum[r] > 0.0) {
+                    const float ls_sc = (float)(best_rnum[r] / best_rden[r]);
+                    if (ls_sc > 0.0f && std::isfinite(ls_sc)) best_scales[r] = ls_sc;
                 }
             }
         }
-        c->tile_row_fine_deltas[tr] = rs.fine_bits ? delta : 0.0f;
+        std::memcpy(c->row_scales + row0, best_scales, tile_rows_block * sizeof(float));
+        c->tile_row_fine_deltas[tr] = rs.fine_bits ? best_delta : 0.0f;
+
+        /* Spend adaptive closure budget once on the finalized scales & fine_delta. */
+        if (ws.open_cost && !c->skip_closure) {
+            const uint32_t budget = ftq_internal::closure_budget(c->opts->quality);
+            if (budget > 0u) {
+                if (c->U_ldlq) {
+                    std::memcpy(ws.w_work, c->stored_weights + (size_t)row0 * c->pc,
+                                (size_t)tile_rows_block * c->pc * sizeof(float));
+                }
+                float a_max = 0.0f;
+                if (!c->row_tile) {
+                    for (uint32_t r = 0; r < tile_rows_block; r++) {
+                        if (!(c->unrotated_rows && (row0 + r >= c->fmt->rows)) && best_scales[r] > a_max) {
+                            a_max = best_scales[r];
+                        }
+                    }
+                }
+                for (uint32_t pos = 0; pos < c->tiles_per_row; pos++) {
+                    uint32_t tc = c->tile_col_order ? c->tile_col_order[pos] : pos;
+                    float y[256], wimp[256], recon[256], base_recon[256], inc_recon[256];
+                    for (uint32_t r = 0; r < tile_rows_block; r++) {
+                        bool row_pad = c->unrotated_rows && (row0 + r >= c->fmt->rows);
+                        float sc = best_scales[r];
+                        float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                        float rw = row_pad ? 0.0f
+                                 : ((c->row_tile || !(a_max > 0.0f)) ? 1.0f
+                                    : std::max((float)(((double)sc / (double)a_max) * ((double)sc / (double)a_max)),
+                                               (sc > 0.0f ? 1e-12f : 0.0f)));
+                        const float *src_r = c->U_ldlq ? (ws.w_work + (size_t)r * c->pc)
+                                                       : (c->stored_weights + (size_t)(row0 + r) * c->pc);
+                        for (uint32_t col = 0; col < tile_cols_block; col++) {
+                            uint32_t gc = tc * tile_cols_block + col;
+                            y[r * tile_cols_block + col] = row_pad ? 0.0f : (src_r[gc] * inv_sc);
+                            wimp[r * tile_cols_block + col] = row_pad ? 0.0f : ((c->col_imp ? c->col_imp[gc] : 1.0f) * rw);
+                        }
+                    }
+                    const uint32_t col0 = tc * tile_cols_block;
+                    const uint32_t valid_cols_total = (c->fmt->flags & FTQ_FLAG_ROT_IN_128) ? c->pc : c->fmt->cols;
+                    ClosureTarget target{};
+                    target.budget = budget;
+                    target.stride = c->pc;
+                    target.cols = (valid_cols_total > col0) ? std::min(tile_cols_block, valid_cols_total - col0) : 0u;
+                    target.src = (c->U_ldlq ? ws.w_work : c->stored_weights + (size_t)row0 * c->pc) + col0;
+                    target.scales = c->row_scales + row0;
+                    target.col_imp = c->col_imp ? (c->col_imp + col0) : nullptr;
+                    const ClosureTarget *search = target.cols ? &target : nullptr;
+                    uint8_t *tile_out = tr_payload + (size_t)tc * tile_bytes;
+                    uint8_t base_tile[384] = {}, cand_tile[384] = {};
+                    if (c->row_tile) {
+                        if (!c->U_ldlq) decode_unit_tile_recon_impl<64u>(*c->st, tile_out, rs.nc, rs.fine_bits, best_delta, inc_recon);
+                        viterbi_exact_tile_impl<64u>(*c->st, y, wimp, rs.nc, rs.fine_bits, best_delta,
+                                                     ws, base_tile, base_recon, nullptr, nullptr, nullptr);
+                        viterbi_exact_tile_impl<64u>(*c->st, y, wimp, rs.nc, rs.fine_bits, best_delta,
+                                                     ws, cand_tile, recon, nullptr, nullptr, search);
+                    } else {
+                        if (!c->U_ldlq) decode_unit_tile_recon_impl<128u>(*c->st, tile_out, rs.nc, rs.fine_bits, best_delta, inc_recon);
+                        viterbi_exact_tile_impl<128u>(*c->st, y, wimp, rs.nc, rs.fine_bits, best_delta,
+                                                      ws, base_tile, base_recon, nullptr, nullptr, nullptr);
+                        viterbi_exact_tile_impl<128u>(*c->st, y, wimp, rs.nc, rs.fine_bits, best_delta,
+                                                      ws, cand_tile, recon, nullptr, nullptr, search);
+                    }
+                    auto tile_phys_loss = [&](const float *rec_t) -> double {
+                        double s = 0.0;
+                        for (uint32_t r = 0; r < tile_rows_block; ++r) {
+                            if (c->unrotated_rows && (row0 + r >= c->fmt->rows)) continue;
+                            const float sc = best_scales[r];
+                            const float *src_r = target.src + (size_t)r * target.stride;
+                            for (uint32_t col = 0; col < target.cols; ++col) {
+                                const double d = (double)(sc * rec_t[r * tile_cols_block + col]) - (double)src_r[col];
+                                const double cw = target.col_imp ? (double)target.col_imp[col] : 1.0;
+                                s += cw * d * d;
+                            }
+                        }
+                        return s;
+                    };
+                    const double cand_loss = tile_phys_loss(recon);
+                    const double base_loss = tile_phys_loss(base_recon);
+                    const uint8_t *best_new_tile = (cand_loss <= base_loss) ? cand_tile : base_tile;
+                    const float *best_new_rec = (cand_loss <= base_loss) ? recon : base_recon;
+                    const double best_new_loss = (cand_loss <= base_loss) ? cand_loss : base_loss;
+                    if (c->U_ldlq != nullptr || best_new_loss < tile_phys_loss(inc_recon)) {
+                        std::memcpy(tile_out, best_new_tile, (size_t)tile_bytes);
+                        if (best_new_rec != recon) {
+                            std::memcpy(recon, best_new_rec, (size_t)(tile_rows_block * tile_cols_block) * sizeof(float));
+                        }
+                    } else {
+                        std::memcpy(recon, inc_recon, (size_t)(tile_rows_block * tile_cols_block) * sizeof(float));
+                    }
+                    if (c->U_ldlq && pos + 1u < c->tiles_per_row) {
+                        for (uint32_t r = 0; r < tile_rows_block; r++) {
+                            float sc = best_scales[r];
+                            const float *orig_r = c->stored_weights + (size_t)(row0 + r) * c->pc;
+                            float *wr = ws.w_work + (size_t)r * c->pc;
+                            for (uint32_t j = 0; j < tile_cols_block; j++) {
+                                uint32_t gj = tc * tile_cols_block + j;
+                                float err = orig_r[gj] - sc * recon[r * tile_cols_block + j];
+                                const float *uj = c->U_ldlq + (size_t)gj * c->pc;
+                                for (uint32_t fpos = pos + 1u; fpos < c->tiles_per_row; fpos++) {
+                                    uint32_t ftc = c->tile_col_order ? c->tile_col_order[fpos] : fpos;
+                                    uint32_t fc0 = ftc * tile_cols_block;
+                                    for (uint32_t k = 0; k < tile_cols_block; k++) wr[fc0 + k] += err * uj[fc0 + k];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1110,10 +2134,17 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
 
 extern "C" {
 
-FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *opts_in,
+FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt_in, const ftq_encode_opts *opts_in,
                                   const float *src, ptrdiff_t src_row_stride_bytes,
                                   ftq_encode_out *out, const ftq_exec *exec) {
-    if (fmt && (fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (!fmt_in) return FTQ_ERROR_INVALID_ARG;
+    ftq_format eff_fmt = *fmt_in;
+    if (eff_fmt.struct_size == FTQ1_WIRE_FORMAT_SIZE &&
+        eff_fmt.abi_version == FTQ_ABI_VERSION) {
+        if ((eff_fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) return FTQ_ERROR_UNSUPPORTED;
+        ftq_format_resolve_lut(&eff_fmt);
+    }
+    const ftq_format *fmt = &eff_fmt;
     ftq_status st = ftq_format_validate(fmt);
     if (st != FTQ_OK) return st;
     if (!src || !out || !out->payload || !out->scales) return FTQ_ERROR_INVALID_ARG;
@@ -1249,7 +2280,10 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     float *row_scales = nullptr;
     uint64_t *tile_row_byte_offsets = nullptr;
     float *tile_row_fine_deltas = nullptr;
-    StateTable *st_tab = nullptr;
+    uint8_t *worker_pl_scratch = nullptr;
+    uint16_t *worker_beam_seen = nullptr;
+    std::unique_ptr<StateTable> st_tab_owned;
+    const StateTable *st_tab = nullptr;
     ftq_status ret = FTQ_OK;
 
     auto cleanup = [&]() {
@@ -1259,7 +2293,9 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         std::free(row_scales);
         std::free(tile_row_byte_offsets);
         std::free(tile_row_fine_deltas);
-        std::free(st_tab);
+        std::free(worker_pl_scratch);
+        std::free(worker_beam_seen);
+        st_tab_owned.reset();
         if (own_ws) std::free(ws_raw);
     };
 
@@ -1340,8 +2376,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     row_scales  = static_cast<float *>(std::calloc(pr, sizeof(float)));
     tile_row_byte_offsets = static_cast<uint64_t *>(std::calloc(tile_rows, sizeof(uint64_t)));
     tile_row_fine_deltas  = static_cast<float *>(std::calloc(tile_rows, sizeof(float)));
-    st_tab      = static_cast<StateTable *>(std::malloc(sizeof(StateTable)));
-    if (!row_scales || !tile_row_byte_offsets || !tile_row_fine_deltas || !st_tab) { cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
+    if (!row_scales || !tile_row_byte_offsets || !tile_row_fine_deltas) { cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
 
     const uint32_t valid_r = rot_out ? pr : fmt->rows;
     const uint32_t valid_c = rot_in  ? pc : fmt->cols;
@@ -1352,33 +2387,91 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         row_scales[r] = (float)std::sqrt(s2 / (double)valid_c);
     }
 
-    ftq_internal::PairLutF32 lut_f32{};
-    if (opts.fit_custom_lut) {
-        if (!fit_custom_quantile_lut(stored_weights, valid_r, valid_c, pr, pc, row_scales,
-                                     fmt->lut_kind, out->lut_out, lut_f32)) {
-            cleanup();
-            return FTQ_ERROR_OUT_OF_MEMORY;
+    const bool use_i8_lut = ftq_internal::is_lut_dyadic_i8_grid(fmt->lut_kind);
+    if (!opts.fit_custom_lut && !(fmt->flags & FTQ_FLAG_CUSTOM_LUT)) {
+        st_tab = builtin_state_table(fmt->lut_kind, fmt->lut_id, fmt->lut_version);
+    }
+    if (!st_tab) {
+        ftq_internal::PairLutF32 lut_f32{};
+        if (opts.fit_custom_lut) {
+            if (!fit_custom_quantile_lut(stored_weights, valid_r, valid_c, pr, pc, row_scales,
+                                         fmt->lut_kind, out->lut_out, lut_f32)) {
+                cleanup();
+                return FTQ_ERROR_OUT_OF_MEMORY;
+            }
+        } else if ((fmt->flags & FTQ_FLAG_CUSTOM_LUT) && out->lut_out) {
+            ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, out->lut_out, lut_f32);
+        } else {
+            const void *builtin_lut = ftq_builtin_lut_resolve(fmt->lut_kind, fmt->lut_id, fmt->lut_version);
+            if (!builtin_lut) { cleanup(); return FTQ_ERROR_UNSUPPORTED; }
+            ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, builtin_lut, lut_f32);
         }
-    } else if ((fmt->flags & FTQ_FLAG_CUSTOM_LUT) && out->lut_out) {
-        ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, out->lut_out, lut_f32);
-    } else {
-        const void *builtin_lut = ftq_builtin_lut_resolve(fmt->lut_kind, fmt->lut_id, fmt->lut_version);
-        if (!builtin_lut) { cleanup(); return FTQ_ERROR_UNSUPPORTED; }
-        ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, builtin_lut, lut_f32);
+        st_tab_owned.reset(new (std::nothrow) StateTable{});
+        if (!st_tab_owned) { cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
+        build_state_table(lut_f32, use_i8_lut, *st_tab_owned);
+        st_tab = st_tab_owned.get();
     }
 
-    const bool use_i8_lut = ftq_internal::is_lut_dyadic_i8_grid(fmt->lut_kind);
-    build_state_table(lut_f32, use_i8_lut, *st_tab);
-
     uint64_t acc_off = 0;
+    size_t max_row_pl_bytes = 0u;
     for (uint32_t tr = 0; tr < tile_rows; tr++) {
         tile_row_byte_offsets[tr] = acc_off;
         uint16_t rq = (fmt->flags & FTQ_FLAG_VAR_RATE) ? (opts.row_rates_q3 ? opts.row_rates_q3[tr] : fmt->rate_q3) : fmt->rate_q3;
-        acc_off += (uint64_t)tiles_per_row * (row_tile ? 2ull : 4ull) * (uint64_t)rq;
+        const uint64_t row_pl = (uint64_t)tiles_per_row * (row_tile ? 2ull : 4ull) * (uint64_t)rq;
+        if ((size_t)row_pl > max_row_pl_bytes) max_row_pl_bytes = (size_t)row_pl;
+        acc_off += row_pl;
+    }
+    if (max_row_pl_bytes == 0u) max_row_pl_bytes = 64u;
+
+    size_t pl_scratch_total = 0u;
+    if (!ftq_internal::safe_mul_size((size_t)n_workers * 2u, max_row_pl_bytes, &pl_scratch_total)) {
+        cleanup();
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    worker_pl_scratch = static_cast<uint8_t *>(std::malloc(pl_scratch_total));
+    if (!worker_pl_scratch) { cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
+
+    const bool is_beam_mode = !(opts.quality == FTQ_QUALITY_EXACT || ftq_internal::closure_budget(opts.quality));
+    if (is_beam_mode) {
+        size_t seen_elems = 0u, seen_bytes = 0u;
+        if (!ftq_internal::safe_mul_size((size_t)n_workers, 16384u, &seen_elems) ||
+            !ftq_internal::safe_mul_size(seen_elems, sizeof(uint16_t), &seen_bytes)) {
+            cleanup();
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+        worker_beam_seen = static_cast<uint16_t *>(std::malloc(seen_bytes));
+        if (!worker_beam_seen) { cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
+        std::memset(worker_beam_seen, 0xFF, seen_bytes);
     }
 
+    ftq_rate_spec rs_nom{};
+    ftq_rate_info(fmt->rate_q3, &rs_nom);
+    const uint32_t eff_iters = opts.refine_iters ? opts.refine_iters : FTQ_DEFAULT_REFINE_ITERS;
+    const uint32_t beam_width = (opts.quality == FTQ_QUALITY_FAST) ? 512u : 2048u;
+    const bool unrotated_rows = !rot_out && !row_tile;
+
+    float final_delta = (fmt->fine_delta > 0.0f)
+                      ? (use_i8_lut && rs_nom.fine_bits > 0u ? snap_int8_fine_delta(fmt->fine_delta) : fmt->fine_delta)
+                      : effective_default_fine_delta(rs_nom, *st_tab);
+
+    ftq_format fmt_prelocked = *fmt;
+    bool prelocked_delta = false;
+    if (!(fmt->flags & FTQ_FLAG_VAR_RATE) && rs_nom.fine_bits > 0u && fmt->fine_delta == 0.0f &&
+        use_i8_lut && !row_tile && !has_ldlq && eff_iters >= 2u) {
+        WorkerScratch ws0 = bind_worker_scratch(worker_ws_base, opts.quality, beam_width, pc, false);
+        ws0.beam_best_b = worker_beam_seen;
+        final_delta = search_discrete_dyadic_fine_delta(
+            *fmt, *st_tab, stored_weights, col_imp, pc, tile_rows, tiles_per_row,
+            rs_nom, final_delta, unrotated_rows, ws0, beam_width);
+        fmt_prelocked.fine_delta = final_delta;
+        prelocked_delta = true;
+    }
+
+    const bool need_second_pass = !(fmt->flags & FTQ_FLAG_VAR_RATE) && rs_nom.fine_bits > 0u &&
+                                  fmt->fine_delta == 0.0f && !prelocked_delta;
+
     EncodeCtx ectx{};
-    ectx.fmt = fmt;
+    ectx.fmt = prelocked_delta ? &fmt_prelocked : fmt;
     ectx.opts = &opts;
     ectx.st = st_tab;
     ectx.stored_weights = stored_weights;
@@ -1395,11 +2488,15 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     ectx.tile_row_fine_deltas = tile_row_fine_deltas;
     ectx.payload = out->payload;
     ectx.worker_ws_base = worker_ws_base;
+    ectx.worker_pl_scratch = worker_pl_scratch;
+    ectx.worker_beam_seen = worker_beam_seen;
+    ectx.max_row_pl_bytes = max_row_pl_bytes;
     ectx.per_worker_bytes = per_worker;
     ectx.n_workers = n_workers;
-    ectx.beam = (opts.quality == FTQ_QUALITY_FAST) ? 512u : 2048u;
+    ectx.beam = beam_width;
     ectx.keep_initial_scales = false;
-    ectx.unrotated_rows = !rot_out && !row_tile;
+    ectx.skip_closure = need_second_pass;
+    ectx.unrotated_rows = unrotated_rows;
     ectx.row_tile = row_tile;
 
     if (exec && exec->pfor && tile_rows > 1u) {
@@ -1408,13 +2505,9 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         encode_tile_row_task(&ectx, 0u, tile_rows, 0u);
     }
 
-    /* For static rate with fine_bits > 0, reconcile one consistent tensor fine_delta */
-    ftq_rate_spec rs_nom{};
-    ftq_rate_info(fmt->rate_q3, &rs_nom);
-    float final_delta = (fmt->fine_delta > 0.0f)
-                      ? (use_i8_lut && rs_nom.fine_bits > 0u ? snap_int8_fine_delta(fmt->fine_delta) : fmt->fine_delta)
-                      : (use_i8_lut && rs_nom.fine_bits > 0u ? snap_int8_fine_delta(rs_nom.default_delta * st_tab->rms) : rs_nom.default_delta);
-    if (!(fmt->flags & FTQ_FLAG_VAR_RATE) && rs_nom.fine_bits > 0u && fmt->fine_delta == 0.0f) {
+    /* For static rate with fine_bits > 0 (when not pre-locked via discrete dyadic search),
+     * reconcile one consistent tensor fine_delta and run 3 post-lock LS scale refit + fine snap passes. */
+    if (need_second_pass) {
         double dsum = 0.0;
         for (uint32_t tr = 0; tr < tile_rows; tr++) dsum += tile_row_fine_deltas[tr];
         final_delta = (float)(dsum / (double)tile_rows);
@@ -1422,10 +2515,11 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         ftq_format fmt_locked = *fmt;
         fmt_locked.fine_delta = final_delta;
         ftq_encode_opts opts_final = opts;
-        opts_final.refine_iters = 1u;
+        opts_final.refine_iters = (eff_iters > 1u) ? 3u : 1u;
         ectx.fmt = &fmt_locked;
         ectx.opts = &opts_final;
         ectx.keep_initial_scales = true;
+        ectx.skip_closure = false;
         if (exec && exec->pfor && tile_rows > 1u) {
             exec->pfor(exec->pfor_ctx, encode_tile_row_task, &ectx, tile_rows);
         } else {

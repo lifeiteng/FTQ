@@ -35,6 +35,7 @@ from . import (
     FTQ_FLAG_ROT_OUT_128,
     FTQ_FLAG_ROW_TILE,
     FTQ_FLAG_VAR_RATE,
+    FTQ_LUT_E2M1_1024,
     FTQ_LUT_FIB512,
     FTQ_LUT_FIB1024,
     FTQ_LUT_FP16_512,
@@ -47,9 +48,13 @@ from . import (
     FtqFormat,
     FtqRowMeta,
     Tensor,
+    _builtin_lut_snapshot,
+    _infer_custom_lut_kind,
     _lib,
     _normalize_custom_lut_np,
     _rate_q3,
+    _validate_lut_id,
+    ftq_default_lut_id,
     rate_info,
     default_lut_kind,
 )
@@ -217,16 +222,71 @@ def _fwht128_cols(W: torch.Tensor, signs_out: torch.Tensor) -> torch.Tensor:
 # Built-in & Empirical LUTs + Reverse-Cholesky LDLQ
 # ---------------------------------------------------------------------------
 
+_E2M1_DYADIC_I8 = np.array([0, 8, 16, 24, 32, 48, 64, 96], dtype=np.int8)
+_E2M1_DYADIC_F32 = np.array([0.0, 0.125, 0.25, 0.375, 0.5, 0.75, 1.0, 1.5], dtype=np.float32)
+
+
 def _is_lut_int8(lut_kind: int) -> bool:
     return lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512)
 
 
+def _is_lut_e2m1(lut_kind: int) -> bool:
+    return lut_kind == FTQ_LUT_E2M1_1024
+
+
+def _is_lut_dyadic_i8_grid(lut_kind: int) -> bool:
+    return _is_lut_int8(lut_kind) or _is_lut_e2m1(lut_kind)
+
+
 def _lut_entries(lut_kind: int) -> int:
-    if lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024):
+    if lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024, FTQ_LUT_E2M1_1024):
         return FTQ_LUT_FIB1024
     if lut_kind in (FTQ_LUT_INT8_512, FTQ_LUT_FP16_512):
         return FTQ_LUT_FIB512
     raise ValueError(f"unsupported lut_kind={lut_kind}")
+
+
+def _snap_to_e2m1_dyadic_code_np(x: np.ndarray) -> np.ndarray:
+    """Bit-exact NumPy mirror of C `ftq_internal::snap_to_e2m1_dyadic_code`."""
+    xf = np.asarray(x, dtype=np.float32)
+    pos = xf > np.float32(0.0625)
+    return (
+        pos.astype(np.uint8)
+        + (pos & (xf >= np.float32(0.1875))).astype(np.uint8)
+        + (pos & (xf >= np.float32(0.3125))).astype(np.uint8)
+        + (pos & (xf >= np.float32(0.4375))).astype(np.uint8)
+        + (pos & (xf >= np.float32(0.6250))).astype(np.uint8)
+        + (pos & (xf >= np.float32(0.8750))).astype(np.uint8)
+        + (pos & (xf >= np.float32(1.2500))).astype(np.uint8)
+    )
+
+
+def _unpack_lut_bytes(
+    raw_u8: np.ndarray, lut_kind: int
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Unpack canonical raw uint8 LUT bytes into (a_f32, b_f32, qa_i8, qb_i8)."""
+    M = _lut_entries(lut_kind)
+    if _is_lut_e2m1(lut_kind):
+        u8 = np.ascontiguousarray(raw_u8, dtype=np.uint8).reshape(M)
+        ca = u8 & np.uint8(0x07)
+        cb = (u8 >> np.uint8(4)) & np.uint8(0x07)
+        qa = _E2M1_DYADIC_I8[ca].copy()
+        qb = _E2M1_DYADIC_I8[cb].copy()
+        a = _E2M1_DYADIC_F32[ca].copy()
+        b = _E2M1_DYADIC_F32[cb].copy()
+        return a, b, qa, qb
+    if _is_lut_int8(lut_kind):
+        pairs = np.ascontiguousarray(raw_u8, dtype=np.uint8).view(np.int8).reshape(M, 2)
+        qa = pairs[:, 0].copy()
+        qb = pairs[:, 1].copy()
+        a = qa.astype(np.float32) * _DYADIC_SCALE
+        b = qb.astype(np.float32) * _DYADIC_SCALE
+        return a, b, qa, qb
+    f16 = np.ascontiguousarray(raw_u8, dtype=np.uint8).view("<f2").reshape(M, 2).astype(np.float32)
+    a, b = np.abs(f16[:, 0]).copy(), np.abs(f16[:, 1]).copy()
+    qa = np.clip(np.rint(a * 64.0), 0, 127).astype(np.int8)
+    qb = np.clip(np.rint(b * 64.0), 0, 127).astype(np.int8)
+    return a, b, qa, qb
 
 
 def _snap_int8_fine_delta(d_dyadic: float) -> float:
@@ -234,35 +294,19 @@ def _snap_int8_fine_delta(d_dyadic: float) -> float:
     return float(2 * hs) * _DYADIC_SCALE
 
 
-def _get_builtin_lut(lut_kind: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _get_builtin_lut(
+    lut_kind: int,
+    lut_id: int = 0,
+    lut_version: int = FTQ_LUT_VER_V1,
+    *,
+    flags: int = 0,
+    rate_q3: int = 16,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Read canonical built-in LUT directly from libftq so CPU/GPU/Torch stay 100% identical."""
-    lib = _lib()
-    M = _lut_entries(lut_kind)
-    if lut_kind == FTQ_LUT_INT8_1024:
-        fn = lib.ftq_builtin_lut_int8_1024
-        fn.restype = ctypes.POINTER(ctypes.c_int8)
-        raw = np.ctypeslib.as_array(fn(), shape=(M, 2)).copy()
-        a = raw[:, 0].astype(np.float32) * _DYADIC_SCALE
-        b = raw[:, 1].astype(np.float32) * _DYADIC_SCALE
-        return a, b, raw[:, 0], raw[:, 1]
-    if lut_kind == FTQ_LUT_INT8_512:
-        fn = lib.ftq_builtin_lut_int8_512
-        fn.restype = ctypes.POINTER(ctypes.c_int8)
-        raw = np.ctypeslib.as_array(fn(), shape=(M, 2)).copy()
-        a = raw[:, 0].astype(np.float32) * _DYADIC_SCALE
-        b = raw[:, 1].astype(np.float32) * _DYADIC_SCALE
-        return a, b, raw[:, 0], raw[:, 1]
-    if lut_kind == FTQ_LUT_FP16_1024:
-        fn = lib.ftq_builtin_lut_fp16_1024
-    else:
-        fn = lib.ftq_builtin_lut_fp16_512
-    fn.restype = ctypes.POINTER(ctypes.c_uint16)
-    raw = np.ctypeslib.as_array(fn(), shape=(M, 2)).copy()
-    f16 = raw.view(np.float16).astype(np.float32)
-    a, b = np.abs(f16[:, 0]), np.abs(f16[:, 1])
-    qa = np.clip(np.rint(a * 64.0), 0, 127).astype(np.int8)
-    qb = np.clip(np.rint(b * 64.0), 0, 127).astype(np.int8)
-    return a, b, qa, qb
+    _ = _lut_entries(lut_kind)
+    resolved_id = ftq_default_lut_id(lut_kind, flags, rate_q3) if int(lut_id) == 0 else int(lut_id)
+    raw_u8 = _builtin_lut_snapshot(int(lut_kind), resolved_id, int(lut_version))
+    return _unpack_lut_bytes(raw_u8, int(lut_kind))
 
 
 def _row_rms(
@@ -311,7 +355,18 @@ def _fit_custom_lut_torch(
     raw_a = np.interp(u * (ns - 1), np.arange(ns), samp)
     raw_b = np.interp(v * (ns - 1), np.arange(ns), samp)
 
-    if _is_lut_int8(lut_kind):
+    if _is_lut_e2m1(lut_kind):
+        mx = float(max(float(raw_a.max()), float(raw_b.max())))
+        ss = float(np.sum(raw_a.astype(np.float64) ** 2) + np.sum(raw_b.astype(np.float64) ** 2))
+        raw_rms = math.sqrt(ss / float(2 * M)) if (M > 0 and ss > 0.0) else 1.0
+        gauss_e2m1_scale = 0.25 * 2.053386
+        inv_q = np.float32(max(1.5 / mx, gauss_e2m1_scale / raw_rms)) if mx > 0.0 else np.float32(0.0)
+        ca = _snap_to_e2m1_dyadic_code_np(raw_a.astype(np.float32) * inv_q)
+        cb = _snap_to_e2m1_dyadic_code_np(raw_b.astype(np.float32) * inv_q)
+        raw_u8 = (ca | (cb << np.uint8(4))).astype(np.uint8).copy()
+        a, b, qa, qb = _unpack_lut_bytes(raw_u8, lut_kind)
+        return a, b, qa, qb, raw_u8
+    elif _is_lut_int8(lut_kind):
         mx = float(max(raw_a.max(), raw_b.max(), 1e-12))
         qa = np.clip(np.rint(raw_a * (127.0 / mx)), 0, 127).astype(np.int8)
         qb = np.clip(np.rint(raw_b * (127.0 / mx)), 0, 127).astype(np.int8)
@@ -328,6 +383,60 @@ def _fit_custom_lut_torch(
         qa = np.clip(np.rint(a * 64.0), 0, 127).astype(np.int8)
         qb = np.clip(np.rint(b * 64.0), 0, 127).astype(np.int8)
         return a, b, qa, qb, raw_h.view(np.uint8).reshape(-1).copy()
+
+
+def _resolve_encode_lut(
+    *,
+    lut_kind: Optional[int],
+    lut_id: int = 0,
+    flags: int = 0,
+    rate_q3: int = 16,
+    fit_custom_lut: bool = False,
+    custom_lut: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    stored_weights: Optional[torch.Tensor] = None,
+    valid_r: int = 0,
+    valid_c: int = 0,
+    amax: Optional[torch.Tensor] = None,
+) -> Tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Resolve `(lut_kind, lut_id, lut_version, a, b, qa, qb, custom_lut_np)` for `encode_torch`."""
+    if fit_custom_lut and custom_lut is not None:
+        raise ValueError("fit_custom_lut=True and custom_lut=... are mutually exclusive")
+    lid = _validate_lut_id(lut_id)
+    raw_custom_in = (
+        custom_lut.detach().cpu().numpy() if isinstance(custom_lut, torch.Tensor) else custom_lut
+    )
+    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
+        resolved_kind = (
+            _infer_custom_lut_kind(raw_custom_in) if raw_custom_in is not None else default_lut_kind(rate_q3)
+        )
+    else:
+        resolved_kind = int(lut_kind)
+    _ = _lut_entries(resolved_kind)
+
+    use_custom = fit_custom_lut or (raw_custom_in is not None)
+    if use_custom:
+        if lid != 0:
+            raise ValueError("lut_id must be 0 when fit_custom_lut=True or custom_lut is provided")
+        if raw_custom_in is not None:
+            custom_lut_np = _normalize_custom_lut_np(raw_custom_in, resolved_kind)
+            la, lb, lqa, lqb = _unpack_lut_bytes(custom_lut_np, resolved_kind)
+        else:
+            if stored_weights is None or amax is None:
+                raise ValueError("stored_weights and amax are required when fit_custom_lut=True")
+            valid_weights = stored_weights[:valid_r, :valid_c]
+            init_rms = _row_rms(valid_weights, amax[:valid_r])
+            la, lb, lqa, lqb, custom_lut_np = _fit_custom_lut_torch(
+                stored_weights, valid_r, valid_c, init_rms, resolved_kind
+            )
+        return resolved_kind, FTQ_LUT_ID_CUSTOM, FTQ_LUT_VER_CUSTOM, la, lb, lqa, lqb, custom_lut_np
+
+    eff_flags = int(flags) & ~FTQ_FLAG_CUSTOM_LUT
+    resolved_id = ftq_default_lut_id(resolved_kind, eff_flags, rate_q3) if lid == 0 else lid
+    resolved_ver = FTQ_LUT_VER_V1
+    la, lb, lqa, lqb = _get_builtin_lut(
+        resolved_kind, resolved_id, resolved_ver, flags=eff_flags, rate_q3=rate_q3
+    )
+    return resolved_kind, resolved_id, resolved_ver, la, lb, lqa, lqb, None
 
 
 def _factor_ldlq_torch(
@@ -504,6 +613,7 @@ def encode_torch(
     rot_out: Optional[bool] = None,
     row_tile: bool = False,
     lut_kind: Optional[int] = None,
+    lut_id: int = 0,
     scale_kind: int = FTQ_SCALE_FP16,
     fit_custom_lut: bool = False,
     custom_lut: Optional[Union[np.ndarray, torch.Tensor]] = None,
@@ -561,24 +671,24 @@ def encode_torch(
     if rows == 0 or cols == 0:
         raise ValueError("weights must have positive dimensions")
     rq = 16 if (bpw is None and rate_q3 is None) else _rate_q3(bpw, rate_q3)
-    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
-        if custom_lut is not None:
-            is_f16 = (custom_lut.dtype == torch.float16) if isinstance(custom_lut, torch.Tensor) else (np.asarray(custom_lut).dtype == np.float16)
-            m0 = custom_lut.shape[0] if len(custom_lut.shape) >= 1 else FTQ_LUT_FIB1024
-            if is_f16:
-                lut_kind = FTQ_LUT_FP16_512 if m0 == FTQ_LUT_FIB512 else FTQ_LUT_FP16_1024
-            else:
-                lut_kind = FTQ_LUT_INT8_512 if m0 == FTQ_LUT_FIB512 else FTQ_LUT_INT8_1024
-        else:
-            lut_kind = default_lut_kind(rq)
-    else:
-        lut_kind = int(lut_kind)
-    spec = rate_info(rate_q3=rq)
-    nc, fb = int(spec.nc), int(spec.fine_bits)
-
     if fit_custom_lut and custom_lut is not None:
         raise ValueError("fit_custom_lut=True and custom_lut=... are mutually exclusive")
+    lid = _validate_lut_id(lut_id)
     use_custom_lut = fit_custom_lut or (custom_lut is not None)
+    if use_custom_lut and lid != 0:
+        raise ValueError("lut_id must be 0 when fit_custom_lut=True or custom_lut is provided")
+    raw_custom_probe = (
+        custom_lut.detach().cpu().numpy() if isinstance(custom_lut, torch.Tensor) else custom_lut
+    )
+    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
+        lut_kind = (
+            _infer_custom_lut_kind(raw_custom_probe) if raw_custom_probe is not None else default_lut_kind(rq)
+        )
+    else:
+        lut_kind = int(lut_kind)
+    _ = _lut_entries(lut_kind)
+    spec = rate_info(rate_q3=rq)
+    nc, fb = int(spec.nc), int(spec.fine_bits)
     use_rot_in = hadamard if rot_in is None else bool(rot_in)
     use_rot_out = (False if row_tile else hadamard) if rot_out is None else bool(rot_out)
     if row_tile and use_rot_out:
@@ -670,30 +780,19 @@ def encode_torch(
     if not bool(torch.isfinite(amax).all()):
         raise ValueError("rotated weights contain non-finite values")
 
-    use_i8_lut = _is_lut_int8(lut_kind)
-    custom_lut_np: Optional[np.ndarray] = None
-    if custom_lut is not None:
-        raw_in = custom_lut.detach().cpu().numpy() if isinstance(custom_lut, torch.Tensor) else custom_lut
-        custom_lut_np = _normalize_custom_lut_np(raw_in, int(lut_kind))
-        M_c = _lut_entries(lut_kind)
-        if use_i8_lut:
-            q_pairs = custom_lut_np.view(np.int8).reshape(M_c, 2)
-            lqa = q_pairs[:, 0].copy()
-            lqb = q_pairs[:, 1].copy()
-            la = lqa.astype(np.float32) * _DYADIC_SCALE
-            lb = lqb.astype(np.float32) * _DYADIC_SCALE
-        else:
-            f_pairs = custom_lut_np.view("<f2").reshape(M_c, 2).astype(np.float32)
-            la = f_pairs[:, 0].copy()
-            lb = f_pairs[:, 1].copy()
-            lqa = np.clip(np.rint(la * 64.0), 0, 127).astype(np.int8)
-            lqb = np.clip(np.rint(lb * 64.0), 0, 127).astype(np.int8)
-    elif fit_custom_lut:
-        valid_weights = stored_weights[:valid_r, :valid_c]
-        init_rms = _row_rms(valid_weights, amax[:valid_r])
-        la, lb, lqa, lqb, custom_lut_np = _fit_custom_lut_torch(stored_weights, valid_r, valid_c, init_rms, lut_kind)
-    else:
-        la, lb, lqa, lqb = _get_builtin_lut(lut_kind)
+    lut_kind, resolved_lut_id, resolved_lut_ver, la, lb, lqa, lqb, custom_lut_np = _resolve_encode_lut(
+        lut_kind=lut_kind,
+        lut_id=lid,
+        flags=flags,
+        rate_q3=rq,
+        fit_custom_lut=fit_custom_lut,
+        custom_lut=custom_lut,
+        stored_weights=stored_weights,
+        valid_r=valid_r,
+        valid_c=valid_c,
+        amax=amax,
+    )
+    use_i8_lut = _is_lut_dyadic_i8_grid(lut_kind)
 
     lut_a = torch.from_numpy(la).to(dev)
     lut_b = torch.from_numpy(lb).to(dev)
@@ -718,8 +817,11 @@ def encode_torch(
     lut_max = float(max(lut_a.max().item(), lut_b.max().item(), 1e-6))
 
     def_delta = float(spec.default_delta)
-    if use_i8_lut and fb > 0:
-        def_delta = _snap_int8_fine_delta(def_delta * lut_rms)
+    if fb > 0:
+        if use_i8_lut:
+            def_delta = _snap_int8_fine_delta(def_delta * lut_rms)
+        elif use_custom_lut and lut_rms > 0.0:
+            def_delta = def_delta * lut_rms
     delta = def_delta
 
     # Initial row scales
@@ -905,8 +1007,8 @@ def encode_torch(
         fmt.lut_id = FTQ_LUT_ID_CUSTOM
         fmt.lut_version = FTQ_LUT_VER_CUSTOM
     else:
-        fmt.lut_id = FTQ_LUT_ID_GAUSS_FIB
-        fmt.lut_version = FTQ_LUT_VER_V1
+        fmt.lut_id = int(resolved_lut_id)
+        fmt.lut_version = int(resolved_lut_ver)
 
     return Tensor(
         fmt=fmt,

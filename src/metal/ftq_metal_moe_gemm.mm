@@ -727,7 +727,7 @@ static ftq_status encode_moe_gemm_f32_impl(
             const bool is_fp4_grouped =
                 (!use_w8a8) && (grouped_pipe == tbl->moe_grouped_fp4_tensor_uniform);
             const bool bind_e2m1_grouped =
-                (!use_w8a8) && tbl->uniform_rate && tbl->all_e2m1 && (tbl->lut_e2m1_pool != nil);
+                (!use_w8a8) && (is_fp4_grouped || (tbl->uniform_rate && tbl->bind_e2m1_grouped && (tbl->lut_e2m1_pool != nil)));
             [e setComputePipelineState:grouped_pipe];
             if (use_tensor_grouped) {
                 const NSUInteger tg_len =
@@ -867,7 +867,7 @@ static ftq_status encode_moe_gemm_f32_impl(
                 }
             }
             const bool bind_e2m1_gemv =
-                tbl->uniform_rate && tbl->all_e2m1 && (tbl->lut_e2m1_pool != nil);
+                tbl->uniform_rate && tbl->bind_e2m1_gemv && (tbl->lut_e2m1_pool != nil);
             [e setComputePipelineState:gemv_pipe];
             [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
             [e setBuffer:tbl->row_rates_pool offset:0 atIndex:1];

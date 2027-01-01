@@ -247,6 +247,30 @@ inline Row u8_to_row_f32(uint8x16_t bytes) {
              vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi))), vcvtq_f32_u32(vmovl_high_u16(hi))}};
 }
 
+inline uint8x16_t e2m1_states_to_codes16(const uint32_t states[8], const uint8_t *e2m1_packed) {
+    uint8_t sb[8];
+    for (unsigned i = 0; i < 8u; ++i) {
+        const uint32_t h = states[i] * FTQ_FIB_HASH;
+        const uint8_t raw = e2m1_packed[(h >> 21) & 1023u];
+        const uint8_t signs = static_cast<uint8_t>(((h >> 12) & 0x08u) | ((h >> 24) & 0x80u));
+        sb[i] = static_cast<uint8_t>(raw | signs);
+    }
+    uint64_t p64 = 0;
+    std::memcpy(&p64, sb, sizeof(p64));
+    const uint8x8_t raw8 = vcreate_u8(p64);
+    const uint8x8_t lo_nib = vand_u8(raw8, vdup_n_u8(0x0Fu));
+    const uint8x8_t hi_nib = vshr_n_u8(raw8, 4);
+    return vcombine_u8(vzip1_u8(lo_nib, hi_nib), vzip2_u8(lo_nib, hi_nib));
+}
+
+inline int8x16_t e2m1_states_to_s8(const uint32_t states[8], const uint8_t *e2m1_packed) {
+    static const int8x16_t kE2M1SignedI8 = {
+        0, 8, 16, 24, 32, 48, 64, 96,
+        0, -8, -16, -24, -32, -48, -64, -96
+    };
+    return vqtbl1q_s8(kE2M1SignedI8, e2m1_states_to_codes16(states, e2m1_packed));
+}
+
 void decode_tile_f32_neon(const uint8_t *tile, uint32_t nc, uint32_t fb, float delta,
                           const PairLutF32 &lut, const float *scales, float *dst, ptrdiff_t stride,
                           uint32_t rows, uint32_t cols) {
@@ -284,110 +308,178 @@ inline void fma_row4(Vec &acc, const Row &v, const Vec &x0, const Vec &x1,
     acc = multiply_add(acc, v.part[3], x3);
 }
 
-template <RingMode Mode, unsigned Fb>
-void gemv_tile_row_spec(const uint8_t *tiles, uint32_t count, uint32_t nc, float delta,
-                        const PairLutF32 &lut, const float *scales, const float *x,
-                        float *y, uint32_t rows) {
+template <RingMode Mode, unsigned Fb, unsigned NB>
+void gemm_tile_row_spec(const uint8_t *tiles, uint32_t count, uint32_t nc, float delta,
+                        const PairLutF32 &lut, const float *scales,
+                        const float *const *x_ptrs, float *const *y_ptrs, uint32_t rows) {
     const unsigned words = nc >> 1;
     const size_t tile_bytes = size_t(4u * words) + size_t(32u * Fb);
     const CpuRingRowPlan *plans = (Mode == RingMode::Plans) ? ring_plans_for_nc(nc) : nullptr;
     constexpr uint32_t K_BLK = 64u;
 
     if constexpr (Fb == 0u) {
-        Vec coarse_all[16]{};
+        Vec coarse_all[NB][16]{};
         for (uint32_t t0 = 0; t0 < count; t0 += K_BLK) {
             const uint32_t t1 = (t0 + K_BLK < count) ? (t0 + K_BLK) : count;
             if constexpr (Mode == RingMode::Nc32) {
                 if (rows == 16u) {
-                    for (uint32_t r0 = 0; r0 < 16u; r0 += 4u) {
-                        Vec a0{}, a1{}, a2{}, a3{};
-                        for (uint32_t t = t0; t < t1; ++t) {
-                            const uint8_t *tile = tiles + size_t(t) * tile_bytes;
-                            const float *xp = x + size_t(t) * 16u;
-                            const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
-                            const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
-                            fma_row4(a0, coarse_row_lut<Mode>(tile, nc, r0 + 0u, plans, lut), x0, x1, x2, x3);
-                            fma_row4(a1, coarse_row_lut<Mode>(tile, nc, r0 + 1u, plans, lut), x0, x1, x2, x3);
-                            fma_row4(a2, coarse_row_lut<Mode>(tile, nc, r0 + 2u, plans, lut), x0, x1, x2, x3);
-                            fma_row4(a3, coarse_row_lut<Mode>(tile, nc, r0 + 3u, plans, lut), x0, x1, x2, x3);
+                    if constexpr (NB == 1u) {
+                        for (uint32_t r0 = 0; r0 < 16u; r0 += 4u) {
+                            Vec a0{}, a1{}, a2{}, a3{};
+                            for (uint32_t t = t0; t < t1; ++t) {
+                                const uint8_t *tile = tiles + size_t(t) * tile_bytes;
+                                const float *xp = x_ptrs[0] + size_t(t) * 16u;
+                                const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
+                                const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
+                                fma_row4(a0, coarse_row_lut<Mode>(tile, nc, r0 + 0u, plans, lut), x0, x1, x2, x3);
+                                fma_row4(a1, coarse_row_lut<Mode>(tile, nc, r0 + 1u, plans, lut), x0, x1, x2, x3);
+                                fma_row4(a2, coarse_row_lut<Mode>(tile, nc, r0 + 2u, plans, lut), x0, x1, x2, x3);
+                                fma_row4(a3, coarse_row_lut<Mode>(tile, nc, r0 + 3u, plans, lut), x0, x1, x2, x3);
+                            }
+                            coarse_all[0][r0 + 0u] = vaddq_f32(coarse_all[0][r0 + 0u], a0);
+                            coarse_all[0][r0 + 1u] = vaddq_f32(coarse_all[0][r0 + 1u], a1);
+                            coarse_all[0][r0 + 2u] = vaddq_f32(coarse_all[0][r0 + 2u], a2);
+                            coarse_all[0][r0 + 3u] = vaddq_f32(coarse_all[0][r0 + 3u], a3);
                         }
-                        coarse_all[r0 + 0u] = vaddq_f32(coarse_all[r0 + 0u], a0);
-                        coarse_all[r0 + 1u] = vaddq_f32(coarse_all[r0 + 1u], a1);
-                        coarse_all[r0 + 2u] = vaddq_f32(coarse_all[r0 + 2u], a2);
-                        coarse_all[r0 + 3u] = vaddq_f32(coarse_all[r0 + 3u], a3);
+                    } else {
+                        for (uint32_t r0 = 0; r0 < 16u; r0 += 2u) {
+                            Vec a0[NB]{}, a1[NB]{};
+                            for (uint32_t t = t0; t < t1; ++t) {
+                                const uint8_t *tile = tiles + size_t(t) * tile_bytes;
+                                const Row w0 = coarse_row_lut<Mode>(tile, nc, r0 + 0u, plans, lut);
+                                const Row w1 = coarse_row_lut<Mode>(tile, nc, r0 + 1u, plans, lut);
+                                for (unsigned b = 0; b < NB; ++b) {
+                                    const float *xp = x_ptrs[b] + size_t(t) * 16u;
+                                    const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
+                                    const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
+                                    fma_row4(a0[b], w0, x0, x1, x2, x3);
+                                    fma_row4(a1[b], w1, x0, x1, x2, x3);
+                                }
+                            }
+                            for (unsigned b = 0; b < NB; ++b) {
+                                coarse_all[b][r0 + 0u] = vaddq_f32(coarse_all[b][r0 + 0u], a0[b]);
+                                coarse_all[b][r0 + 1u] = vaddq_f32(coarse_all[b][r0 + 1u], a1[b]);
+                            }
+                        }
                     }
                 } else {
                     for (uint32_t t = t0; t < t1; ++t) {
                         const uint8_t *tile = tiles + size_t(t) * tile_bytes;
-                        const float *xp = x + size_t(t) * 16u;
-                        const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
-                        const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
                         for (uint32_t r = 0; r < rows; ++r) {
-                            fma_row4(coarse_all[r], coarse_row_lut<Mode>(tile, nc, r, plans, lut), x0, x1, x2, x3);
+                            const Row w = coarse_row_lut<Mode>(tile, nc, r, plans, lut);
+                            for (unsigned b = 0; b < NB; ++b) {
+                                const float *xp = x_ptrs[b] + size_t(t) * 16u;
+                                fma_row4(coarse_all[b][r], w,
+                                         vld1q_f32(xp + 0), vld1q_f32(xp + 4),
+                                         vld1q_f32(xp + 8), vld1q_f32(xp + 12));
+                            }
                         }
                     }
                 }
             } else {
                 for (uint32_t t = t0; t < t1; ++t) {
                     const uint8_t *tile = tiles + size_t(t) * tile_bytes;
-                    const float *xp = x + size_t(t) * 16u;
-                    const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
-                    const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
                     for (uint32_t r = 0; r < rows; ++r) {
-                        fma_row4(coarse_all[r], coarse_row_lut<Mode>(tile, nc, r, plans, lut), x0, x1, x2, x3);
+                        const Row w = coarse_row_lut<Mode>(tile, nc, r, plans, lut);
+                        for (unsigned b = 0; b < NB; ++b) {
+                            const float *xp = x_ptrs[b] + size_t(t) * 16u;
+                            fma_row4(coarse_all[b][r], w,
+                                     vld1q_f32(xp + 0), vld1q_f32(xp + 4),
+                                     vld1q_f32(xp + 8), vld1q_f32(xp + 12));
+                        }
                     }
                 }
             }
         }
-        for (unsigned r = 0; r < rows; ++r) y[r] = scales[r] * sum(coarse_all[r]);
+        for (unsigned b = 0; b < NB; ++b) {
+            for (unsigned r = 0; r < rows; ++r) {
+                y_ptrs[b][r] = scales[r] * sum(coarse_all[b][r]);
+            }
+        }
     } else {
-        Vec coarse_all[16]{}, fine_all[16]{};
-        Vec xsum = vdupq_n_f32(0.0f);
+        Vec coarse_all[NB][16]{}, fine_all[NB][16]{};
+        Vec xsum[NB]{};
+        for (unsigned b = 0; b < NB; ++b) xsum[b] = vdupq_n_f32(0.0f);
         for (uint32_t t0 = 0; t0 < count; t0 += K_BLK) {
             const uint32_t t1 = (t0 + K_BLK < count) ? (t0 + K_BLK) : count;
             if constexpr (Mode == RingMode::Nc32) {
                 if (rows == 16u) {
-                    for (uint32_t r0 = 0; r0 < 16u; r0 += 4u) {
-                        Vec c0{}, c1{}, c2{}, c3{};
-                        Vec f0{}, f1{}, f2{}, f3{};
-                        for (uint32_t t = t0; t < t1; ++t) {
-                            const uint8_t *tile = tiles + size_t(t) * tile_bytes;
-                            const uint8_t *fine_base = tile + 4u * words;
-                            const float *xp = x + size_t(t) * 16u;
-                            const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
-                            const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
-                            if (r0 == 0u) {
-                                xsum = vaddq_f32(xsum, vaddq_f32(vaddq_f32(x0, x1), vaddq_f32(x2, x3)));
+                    if constexpr (NB == 1u) {
+                        for (uint32_t r0 = 0; r0 < 16u; r0 += 4u) {
+                            Vec c0{}, c1{}, c2{}, c3{};
+                            Vec f0{}, f1{}, f2{}, f3{};
+                            for (uint32_t t = t0; t < t1; ++t) {
+                                const uint8_t *tile = tiles + size_t(t) * tile_bytes;
+                                const uint8_t *fine_base = tile + 4u * words;
+                                const float *xp = x_ptrs[0] + size_t(t) * 16u;
+                                const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
+                                const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
+                                if (r0 == 0u) {
+                                    xsum[0] = vaddq_f32(xsum[0], vaddq_f32(vaddq_f32(x0, x1), vaddq_f32(x2, x3)));
+                                }
+                                fma_row4(c0, coarse_row_lut<Mode>(tile, nc, r0 + 0u, plans, lut), x0, x1, x2, x3);
+                                fma_row4(f0, u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r0 + 0u)), x0, x1, x2, x3);
+                                fma_row4(c1, coarse_row_lut<Mode>(tile, nc, r0 + 1u, plans, lut), x0, x1, x2, x3);
+                                fma_row4(f1, u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r0 + 1u)), x0, x1, x2, x3);
+                                fma_row4(c2, coarse_row_lut<Mode>(tile, nc, r0 + 2u, plans, lut), x0, x1, x2, x3);
+                                fma_row4(f2, u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r0 + 2u)), x0, x1, x2, x3);
+                                fma_row4(c3, coarse_row_lut<Mode>(tile, nc, r0 + 3u, plans, lut), x0, x1, x2, x3);
+                                fma_row4(f3, u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r0 + 3u)), x0, x1, x2, x3);
                             }
-                            fma_row4(c0, coarse_row_lut<Mode>(tile, nc, r0 + 0u, plans, lut), x0, x1, x2, x3);
-                            fma_row4(f0, u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r0 + 0u)), x0, x1, x2, x3);
-                            fma_row4(c1, coarse_row_lut<Mode>(tile, nc, r0 + 1u, plans, lut), x0, x1, x2, x3);
-                            fma_row4(f1, u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r0 + 1u)), x0, x1, x2, x3);
-                            fma_row4(c2, coarse_row_lut<Mode>(tile, nc, r0 + 2u, plans, lut), x0, x1, x2, x3);
-                            fma_row4(f2, u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r0 + 2u)), x0, x1, x2, x3);
-                            fma_row4(c3, coarse_row_lut<Mode>(tile, nc, r0 + 3u, plans, lut), x0, x1, x2, x3);
-                            fma_row4(f3, u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r0 + 3u)), x0, x1, x2, x3);
+                            coarse_all[0][r0 + 0u] = vaddq_f32(coarse_all[0][r0 + 0u], c0);
+                            coarse_all[0][r0 + 1u] = vaddq_f32(coarse_all[0][r0 + 1u], c1);
+                            coarse_all[0][r0 + 2u] = vaddq_f32(coarse_all[0][r0 + 2u], c2);
+                            coarse_all[0][r0 + 3u] = vaddq_f32(coarse_all[0][r0 + 3u], c3);
+                            fine_all[0][r0 + 0u] = vaddq_f32(fine_all[0][r0 + 0u], f0);
+                            fine_all[0][r0 + 1u] = vaddq_f32(fine_all[0][r0 + 1u], f1);
+                            fine_all[0][r0 + 2u] = vaddq_f32(fine_all[0][r0 + 2u], f2);
+                            fine_all[0][r0 + 3u] = vaddq_f32(fine_all[0][r0 + 3u], f3);
                         }
-                        coarse_all[r0 + 0u] = vaddq_f32(coarse_all[r0 + 0u], c0);
-                        coarse_all[r0 + 1u] = vaddq_f32(coarse_all[r0 + 1u], c1);
-                        coarse_all[r0 + 2u] = vaddq_f32(coarse_all[r0 + 2u], c2);
-                        coarse_all[r0 + 3u] = vaddq_f32(coarse_all[r0 + 3u], c3);
-                        fine_all[r0 + 0u] = vaddq_f32(fine_all[r0 + 0u], f0);
-                        fine_all[r0 + 1u] = vaddq_f32(fine_all[r0 + 1u], f1);
-                        fine_all[r0 + 2u] = vaddq_f32(fine_all[r0 + 2u], f2);
-                        fine_all[r0 + 3u] = vaddq_f32(fine_all[r0 + 3u], f3);
+                    } else {
+                        for (uint32_t r = 0; r < 16u; ++r) {
+                            Vec cb[NB]{}, fb_acc[NB]{};
+                            for (uint32_t t = t0; t < t1; ++t) {
+                                const uint8_t *tile = tiles + size_t(t) * tile_bytes;
+                                const uint8_t *fine_base = tile + 4u * words;
+                                const Row wc = coarse_row_lut<Mode>(tile, nc, r, plans, lut);
+                                const Row wf = u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r));
+                                for (unsigned b = 0; b < NB; ++b) {
+                                    const float *xp = x_ptrs[b] + size_t(t) * 16u;
+                                    const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
+                                    const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
+                                    if (r == 0u) {
+                                        xsum[b] = vaddq_f32(xsum[b], vaddq_f32(vaddq_f32(x0, x1), vaddq_f32(x2, x3)));
+                                    }
+                                    fma_row4(cb[b], wc, x0, x1, x2, x3);
+                                    fma_row4(fb_acc[b], wf, x0, x1, x2, x3);
+                                }
+                            }
+                            for (unsigned b = 0; b < NB; ++b) {
+                                coarse_all[b][r] = vaddq_f32(coarse_all[b][r], cb[b]);
+                                fine_all[b][r] = vaddq_f32(fine_all[b][r], fb_acc[b]);
+                            }
+                        }
                     }
                 } else {
                     for (uint32_t t = t0; t < t1; ++t) {
                         const uint8_t *tile = tiles + size_t(t) * tile_bytes;
                         const uint8_t *fine_base = tile + 4u * words;
-                        const float *xp = x + size_t(t) * 16u;
-                        const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
-                        const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
-                        xsum = vaddq_f32(xsum, vaddq_f32(vaddq_f32(x0, x1), vaddq_f32(x2, x3)));
+                        for (unsigned b = 0; b < NB; ++b) {
+                            const float *xp = x_ptrs[b] + size_t(t) * 16u;
+                            xsum[b] = vaddq_f32(xsum[b], vaddq_f32(
+                                vaddq_f32(vld1q_f32(xp + 0), vld1q_f32(xp + 4)),
+                                vaddq_f32(vld1q_f32(xp + 8), vld1q_f32(xp + 12))));
+                        }
                         for (uint32_t r = 0; r < rows; ++r) {
-                            fma_row4(coarse_all[r], coarse_row_lut<Mode>(tile, nc, r, plans, lut), x0, x1, x2, x3);
-                            fma_row4(fine_all[r], u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r)), x0, x1, x2, x3);
+                            const Row wc = coarse_row_lut<Mode>(tile, nc, r, plans, lut);
+                            const Row wf = u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r));
+                            for (unsigned b = 0; b < NB; ++b) {
+                                const float *xp = x_ptrs[b] + size_t(t) * 16u;
+                                const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
+                                const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
+                                fma_row4(coarse_all[b][r], wc, x0, x1, x2, x3);
+                                fma_row4(fine_all[b][r], wf, x0, x1, x2, x3);
+                            }
                         }
                     }
                 }
@@ -395,50 +487,71 @@ void gemv_tile_row_spec(const uint8_t *tiles, uint32_t count, uint32_t nc, float
                 for (uint32_t t = t0; t < t1; ++t) {
                     const uint8_t *tile = tiles + size_t(t) * tile_bytes;
                     const uint8_t *fine_base = tile + 4u * words;
-                    const float *xp = x + size_t(t) * 16u;
-                    const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
-                    const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
-                    xsum = vaddq_f32(xsum, vaddq_f32(vaddq_f32(x0, x1), vaddq_f32(x2, x3)));
+                    for (unsigned b = 0; b < NB; ++b) {
+                        const float *xp = x_ptrs[b] + size_t(t) * 16u;
+                        xsum[b] = vaddq_f32(xsum[b], vaddq_f32(
+                            vaddq_f32(vld1q_f32(xp + 0), vld1q_f32(xp + 4)),
+                            vaddq_f32(vld1q_f32(xp + 8), vld1q_f32(xp + 12))));
+                    }
                     for (uint32_t r = 0; r < rows; ++r) {
-                        fma_row4(coarse_all[r], coarse_row_lut<Mode>(tile, nc, r, plans, lut), x0, x1, x2, x3);
-                        fma_row4(fine_all[r], u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r)), x0, x1, x2, x3);
+                        const Row wc = coarse_row_lut<Mode>(tile, nc, r, plans, lut);
+                        const Row wf = u8_to_row_f32(unpack_fine_u8_static<Fb>(fine_base, r));
+                        for (unsigned b = 0; b < NB; ++b) {
+                            const float *xp = x_ptrs[b] + size_t(t) * 16u;
+                            const Vec x0 = vld1q_f32(xp + 0), x1 = vld1q_f32(xp + 4);
+                            const Vec x2 = vld1q_f32(xp + 8), x3 = vld1q_f32(xp + 12);
+                            fma_row4(coarse_all[b][r], wc, x0, x1, x2, x3);
+                            fma_row4(fine_all[b][r], wf, x0, x1, x2, x3);
+                        }
                     }
                 }
             }
         }
-        const float bias = (0.5f * float((1u << Fb) - 1u)) * sum(xsum);
-        for (unsigned r = 0; r < rows; ++r) {
-            const float dot = sum(coarse_all[r]) + delta * (sum(fine_all[r]) - bias);
-            y[r] = scales[r] * dot;
+        const float half_f = 0.5f * float((1u << Fb) - 1u);
+        for (unsigned b = 0; b < NB; ++b) {
+            const float bias = half_f * sum(xsum[b]);
+            for (unsigned r = 0; r < rows; ++r) {
+                const float dot = sum(coarse_all[b][r]) + delta * (sum(fine_all[b][r]) - bias);
+                y_ptrs[b][r] = scales[r] * dot;
+            }
         }
     }
 }
 
-template <RingMode Mode>
-void gemv_dispatch_fb(const uint8_t *tiles, uint32_t count, uint32_t nc, uint32_t fb,
-                      float delta, const PairLutF32 &lut, const float *scales, const float *x,
-                      float *y, uint32_t rows) {
+template <RingMode Mode, unsigned NB>
+void gemm_dispatch_fb(const uint8_t *tiles, uint32_t count, uint32_t nc, uint32_t fb,
+                      float delta, const PairLutF32 &lut, const float *scales,
+                      const float *const *x_ptrs, float *const *y_ptrs, uint32_t rows) {
     switch (fb) {
-        case 0u: gemv_tile_row_spec<Mode, 0u>(tiles, count, nc, delta, lut, scales, x, y, rows); break;
-        case 1u: gemv_tile_row_spec<Mode, 1u>(tiles, count, nc, delta, lut, scales, x, y, rows); break;
-        case 2u: gemv_tile_row_spec<Mode, 2u>(tiles, count, nc, delta, lut, scales, x, y, rows); break;
-        case 3u: gemv_tile_row_spec<Mode, 3u>(tiles, count, nc, delta, lut, scales, x, y, rows); break;
-        case 4u: gemv_tile_row_spec<Mode, 4u>(tiles, count, nc, delta, lut, scales, x, y, rows); break;
-        case 5u: gemv_tile_row_spec<Mode, 5u>(tiles, count, nc, delta, lut, scales, x, y, rows); break;
-        default: gemv_tile_row_spec<Mode, 6u>(tiles, count, nc, delta, lut, scales, x, y, rows); break;
+        case 0u: gemm_tile_row_spec<Mode, 0u, NB>(tiles, count, nc, delta, lut, scales, x_ptrs, y_ptrs, rows); break;
+        case 1u: gemm_tile_row_spec<Mode, 1u, NB>(tiles, count, nc, delta, lut, scales, x_ptrs, y_ptrs, rows); break;
+        case 2u: gemm_tile_row_spec<Mode, 2u, NB>(tiles, count, nc, delta, lut, scales, x_ptrs, y_ptrs, rows); break;
+        case 3u: gemm_tile_row_spec<Mode, 3u, NB>(tiles, count, nc, delta, lut, scales, x_ptrs, y_ptrs, rows); break;
+        case 4u: gemm_tile_row_spec<Mode, 4u, NB>(tiles, count, nc, delta, lut, scales, x_ptrs, y_ptrs, rows); break;
+        case 5u: gemm_tile_row_spec<Mode, 5u, NB>(tiles, count, nc, delta, lut, scales, x_ptrs, y_ptrs, rows); break;
+        default: gemm_tile_row_spec<Mode, 6u, NB>(tiles, count, nc, delta, lut, scales, x_ptrs, y_ptrs, rows); break;
+    }
+}
+
+template <unsigned NB>
+void gemm_dispatch_mode(const uint8_t *tiles, uint32_t count, uint32_t nc, uint32_t fb,
+                        float delta, const PairLutF32 &lut, const float *scales,
+                        const float *const *x_ptrs, float *const *y_ptrs, uint32_t rows) {
+    if (nc == 32u) {
+        gemm_dispatch_fb<RingMode::Nc32, NB>(tiles, count, nc, fb, delta, lut, scales, x_ptrs, y_ptrs, rows);
+    } else if (ring_plans_for_nc(nc) != nullptr) {
+        gemm_dispatch_fb<RingMode::Plans, NB>(tiles, count, nc, fb, delta, lut, scales, x_ptrs, y_ptrs, rows);
+    } else {
+        gemm_dispatch_fb<RingMode::Generic, NB>(tiles, count, nc, fb, delta, lut, scales, x_ptrs, y_ptrs, rows);
     }
 }
 
 void gemv_tile_row_f32_neon(const uint8_t *tiles, uint32_t count, uint32_t nc, uint32_t fb,
                             float delta, const PairLutF32 &lut, const float *scales, const float *x,
                             float *y, uint32_t rows) {
-    if (nc == 32u) {
-        gemv_dispatch_fb<RingMode::Nc32>(tiles, count, nc, fb, delta, lut, scales, x, y, rows);
-    } else if (ring_plans_for_nc(nc) != nullptr) {
-        gemv_dispatch_fb<RingMode::Plans>(tiles, count, nc, fb, delta, lut, scales, x, y, rows);
-    } else {
-        gemv_dispatch_fb<RingMode::Generic>(tiles, count, nc, fb, delta, lut, scales, x, y, rows);
-    }
+    const float *x1[1] = {x};
+    float *y1[1] = {y};
+    gemm_dispatch_mode<1u>(tiles, count, nc, fb, delta, lut, scales, x1, y1, rows);
 }
 
 void f32_to_f16_row_neon(const float *src, uint16_t *dst, uint32_t count) {
@@ -518,11 +631,36 @@ void dequant_i8_grid_impl(const uint8_t *tile_row_bytes, uint32_t tiles_per_row,
                           uint32_t i8_shift, uint32_t i8_mask,
                           int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
                           uint32_t valid_rows, uint32_t valid_cols,
-                          uint16_t *out_absmax_mask) {
+                          uint16_t *out_absmax_mask,
+                          const uint8_t *e2m1_packed) {
     const uint32_t words = nc >> 1;
     const uint32_t tile_bytes = 4u * words + 32u * fb;
     const int Lf_m1 = (1 << fb) - 1;
     const CpuRingRowPlan *plans = Nc32 ? nullptr : ring_plans_for_nc(nc);
+
+    if (e2m1_packed && fb == 0u) {
+        for (uint32_t tc = 0; tc < tiles_per_row; ++tc) {
+            const uint32_t col0 = tc * 16u;
+            if (col0 >= valid_cols) break;
+            const uint32_t vcols = (valid_cols - col0 < 16u) ? (valid_cols - col0) : 16u;
+            const uint8_t *tb = tile_row_bytes + (size_t)tc * tile_bytes;
+            for (uint32_t r = 0; r < valid_rows; ++r) {
+                uint32_t states[8];
+                extract_row_states_from_tile<Nc32>(tb, nc, r, plans, states);
+                const int8x16_t q8 = e2m1_states_to_s8(states, e2m1_packed);
+                int8_t *out_r = dst_q8 + (ptrdiff_t)r * dst_row_stride_bytes + col0;
+                if (vcols == 16u) {
+                    vst1q_s8(out_r, q8);
+                } else {
+                    int8_t tmp[16];
+                    vst1q_s8(tmp, q8);
+                    std::memcpy(out_r, tmp, vcols);
+                }
+            }
+        }
+        *out_absmax_mask = 0u;
+        return;
+    }
 
     const int16x8_t lf16_v = vdupq_n_s16(static_cast<int16_t>(Lf_m1));
     const int16x8_t vmin16 = vdupq_n_s16(-127);
@@ -546,14 +684,21 @@ void dequant_i8_grid_impl(const uint8_t *tile_row_bytes, uint32_t tiles_per_row,
 
             int8_t *out_r = dst_q8 + (ptrdiff_t)r * dst_row_stride_bytes + col0;
             if constexpr (UseI16) {
-                uint64_t pack[4];
-                for (unsigned i = 0; i < 4u; ++i) {
-                    const uint32_t p0 = lookup_pair_i16_packed(states[2u * i], lut_a, lut_b, i8_shift, i8_mask);
-                    const uint32_t p1 = lookup_pair_i16_packed(states[2u * i + 1u], lut_a, lut_b, i8_shift, i8_mask);
-                    pack[i] = uint64_t(p0) | (uint64_t(p1) << 32);
+                int16x8_t q0, q1;
+                if (e2m1_packed) {
+                    const int8x16_t q8 = e2m1_states_to_s8(states, e2m1_packed);
+                    q0 = vmovl_s8(vget_low_s8(q8));
+                    q1 = vmovl_high_s8(q8);
+                } else {
+                    uint64_t pack[4];
+                    for (unsigned i = 0; i < 4u; ++i) {
+                        const uint32_t p0 = lookup_pair_i16_packed(states[2u * i], lut_a, lut_b, i8_shift, i8_mask);
+                        const uint32_t p1 = lookup_pair_i16_packed(states[2u * i + 1u], lut_a, lut_b, i8_shift, i8_mask);
+                        pack[i] = uint64_t(p0) | (uint64_t(p1) << 32);
+                    }
+                    q0 = vreinterpretq_s16_u64(vcombine_u64(vcreate_u64(pack[0]), vcreate_u64(pack[1])));
+                    q1 = vreinterpretq_s16_u64(vcombine_u64(vcreate_u64(pack[2]), vcreate_u64(pack[3])));
                 }
-                int16x8_t q0 = vreinterpretq_s16_u64(vcombine_u64(vcreate_u64(pack[0]), vcreate_u64(pack[1])));
-                int16x8_t q1 = vreinterpretq_s16_u64(vcombine_u64(vcreate_u64(pack[2]), vcreate_u64(pack[3])));
 
                 if (fb) {
                     const uint8x16_t ub = unpack_fine_u8_dyn(fine_base, fb, r);
@@ -647,30 +792,31 @@ void dequant_i8_tile_row_grid_neon(const uint8_t *tile_row_bytes, uint32_t tiles
                                    uint32_t i8_shift, uint32_t i8_mask,
                                    int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
                                    uint32_t valid_rows, uint32_t valid_cols,
-                                   uint16_t *out_absmax_mask) {
+                                   uint16_t *out_absmax_mask,
+                                   const uint8_t *e2m1_packed) {
     const bool use_i16 = (half_step >= -128 && half_step <= 128 && fb <= 7u);
     if (nc == 32u) {
         if (use_i16) {
             dequant_i8_grid_impl<true, true>(tile_row_bytes, tiles_per_row, nc, fb, half_step,
                                              lut_a, lut_b, i8_shift, i8_mask, dst_q8,
                                              dst_row_stride_bytes, valid_rows, valid_cols,
-                                             out_absmax_mask);
+                                             out_absmax_mask, e2m1_packed);
         } else {
             dequant_i8_grid_impl<true, false>(tile_row_bytes, tiles_per_row, nc, fb, half_step,
                                               lut_a, lut_b, i8_shift, i8_mask, dst_q8,
                                               dst_row_stride_bytes, valid_rows, valid_cols,
-                                              out_absmax_mask);
+                                              out_absmax_mask, e2m1_packed);
         }
     } else if (use_i16) {
         dequant_i8_grid_impl<false, true>(tile_row_bytes, tiles_per_row, nc, fb, half_step,
                                           lut_a, lut_b, i8_shift, i8_mask, dst_q8,
                                           dst_row_stride_bytes, valid_rows, valid_cols,
-                                          out_absmax_mask);
+                                          out_absmax_mask, e2m1_packed);
     } else {
         dequant_i8_grid_impl<false, false>(tile_row_bytes, tiles_per_row, nc, fb, half_step,
                                            lut_a, lut_b, i8_shift, i8_mask, dst_q8,
                                            dst_row_stride_bytes, valid_rows, valid_cols,
-                                           out_absmax_mask);
+                                           out_absmax_mask, e2m1_packed);
     }
 }
 
@@ -838,6 +984,22 @@ void fwht128_cols_f32_neon(float *data, uint32_t n_row_blocks, uint32_t col_begi
 }
 
 } // namespace
+
+void gemm_tile_row_f32_neon(const uint8_t *tiles, uint32_t count, uint32_t nc, uint32_t fb,
+                            float delta, const PairLutF32 &lut, const float *scales,
+                            uint32_t n_batch, const float *const *x_ptrs,
+                            float *const *y_ptrs, uint32_t rows) {
+    uint32_t b = 0u;
+    for (; b + 4u <= n_batch; b += 4u) {
+        gemm_dispatch_mode<4u>(tiles, count, nc, fb, delta, lut, scales, x_ptrs + b, y_ptrs + b, rows);
+    }
+    for (; b + 2u <= n_batch; b += 2u) {
+        gemm_dispatch_mode<2u>(tiles, count, nc, fb, delta, lut, scales, x_ptrs + b, y_ptrs + b, rows);
+    }
+    for (; b < n_batch; ++b) {
+        gemm_dispatch_mode<1u>(tiles, count, nc, fb, delta, lut, scales, x_ptrs + b, y_ptrs + b, rows);
+    }
+}
 
 void register_neon_kernels(KernelTable &kt) {
     kt.isa_bits |= FTQ_CPU_NEON;

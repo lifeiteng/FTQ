@@ -33,6 +33,8 @@ from . import (
     FTQ_FLAG_ROW_TILE,
     FTQ_FLAG_VAR_RATE,
     FTQ_FORMAT_VERSION,
+    FTQ_LUT_E2M1_1024,
+    FTQ_LUT_FIB1024,
     FTQ_LUT_FP16_512,
     FTQ_LUT_FP16_1024,
     FTQ_LUT_INT8_512,
@@ -196,6 +198,10 @@ class SafetensorsWriter:
                 raise ValueError(f"physical safetensors key collision: {shared_signs_out!r}")
 
         is_pt = _is_passthrough(fmt)
+        if not is_pt and (flags & FTQ_FLAG_CUSTOM_LUT) and int(fmt.lut_kind) == FTQ_LUT_E2M1_1024:
+            lut_raw = np.ascontiguousarray(tensor.lut).view(np.uint8).reshape(-1)[:FTQ_LUT_FIB1024]
+            if bool((lut_raw & np.uint8(0x88)).any()):
+                raise ValueError(f"corrupt custom E2M1 LUT for {name!r}: sign bits 0x88 must be zero")
         local_suffixes = ["payload", "scales"] if is_pt else ["payload", "scales", "lut", "row_meta"]
         if not is_pt:
             if shared_signs_in is None:
@@ -372,13 +378,23 @@ class SafetensorsWriter:
                 if flags & FTQ_FLAG_CUSTOM_LUT:
                     k_lut = f"{name}.ftq.lut"
                     lk = int(fmt.lut_kind)
-                    M = 1024 if lk in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
-                    if lk in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512):
+                    if lk == FTQ_LUT_E2M1_1024:
+                        lut_bytes = raw_exact_bytes(t.lut, FTQ_LUT_FIB1024)
+                        if bool((np.frombuffer(lut_bytes, dtype=np.uint8) & np.uint8(0x88)).any()):
+                            raise ValueError(
+                                f"corrupt custom E2M1 LUT for {name!r}: sign bits 0x88 must be zero"
+                            )
+                        queue_chunk(k_lut, "U8", [FTQ_LUT_FIB1024], lut_bytes, req_align=1)
+                    elif lk in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512):
+                        M = 1024 if lk == FTQ_LUT_INT8_1024 else 512
                         lut_bytes = raw_exact_bytes(t.lut, M * 2)
                         queue_chunk(k_lut, "I8", [M, 2], lut_bytes, req_align=1)
-                    else:
+                    elif lk in (FTQ_LUT_FP16_1024, FTQ_LUT_FP16_512):
+                        M = 1024 if lk == FTQ_LUT_FP16_1024 else 512
                         lut_bytes = raw_exact_bytes(t.lut, M * 4)
                         queue_chunk(k_lut, "F16", [M, 2], lut_bytes, req_align=2)
+                    else:
+                        raise ValueError(f"unsupported custom lut_kind={lk} for {name!r}")
                     comps["lut"] = k_lut
 
                 if flags & FTQ_FLAG_ROT_IN_128:
@@ -936,10 +952,22 @@ class FtqReader:
 
             lut = None
             if fmt.flags & FTQ_FLAG_CUSTOM_LUT:
-                lut_dtype = "I8" if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else "F16"
-                lut_align = 1 if lut_dtype == "I8" else 2
-                M = 1024 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
-                lut = self._slice_st(_req_comp("lut"), lut_dtype, lut_align, expect_shape=[M, 2], zero_copy=zero_copy)
+                if fmt.lut_kind == FTQ_LUT_E2M1_1024:
+                    lut = self._slice_st(
+                        _req_comp("lut"), "U8", 1, expect_shape=[FTQ_LUT_FIB1024], zero_copy=zero_copy
+                    )
+                    if bool((lut & np.uint8(0x88)).any()):
+                        raise ValueError(
+                            f"corrupt custom E2M1 LUT for {name!r}: sign bits 0x88 must be zero"
+                        )
+                elif fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512):
+                    M = 1024 if fmt.lut_kind == FTQ_LUT_INT8_1024 else 512
+                    lut = self._slice_st(_req_comp("lut"), "I8", 1, expect_shape=[M, 2], zero_copy=zero_copy)
+                elif fmt.lut_kind in (FTQ_LUT_FP16_1024, FTQ_LUT_FP16_512):
+                    M = 1024 if fmt.lut_kind == FTQ_LUT_FP16_1024 else 512
+                    lut = self._slice_st(_req_comp("lut"), "F16", 2, expect_shape=[M, 2], zero_copy=zero_copy)
+                else:
+                    raise ValueError(f"unsupported custom lut_kind={int(fmt.lut_kind)} for {name!r}")
 
             signs_in = self._slice_st(
                 _req_sign_comp("signs_in", "signs_in_key"), "U8", 1, expect_shape=[pc // 8], zero_copy=zero_copy

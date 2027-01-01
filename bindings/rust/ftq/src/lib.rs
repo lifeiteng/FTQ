@@ -621,11 +621,12 @@ impl OwnedTensor {
             fmt.lut_id = sys::FTQ_LUT_ID_CUSTOM;
             fmt.lut_version = sys::FTQ_LUT_VER_CUSTOM;
         }
-        fmt.lut_kind = if opts.lut_kind == FTQ_LUT_DEFAULT {
+        let resolved_lut_kind = if opts.lut_kind == FTQ_LUT_DEFAULT {
             default_lut_kind(opts.rate_q3)
         } else {
             opts.lut_kind
         };
+        sys::ftq_format_set_lut_kind(&mut fmt, resolved_lut_kind);
         fmt.scale_kind = opts.scale_kind;
 
         let mut eopts = MaybeUninit::<sys::ftq_encode_opts>::uninit();
@@ -1691,5 +1692,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_e2m1_safe_encode_default_lut_routing() {
+        let rows = 128u32;
+        let cols = 128u32;
+        let w_host: Vec<f32> = (0..(rows * cols))
+            .map(|i| ((i as f32) * 0.11).sin() * 0.5)
+            .collect();
+
+        let mut opts_unrot = EncodeOptions::default();
+        opts_unrot.rate_q3 = 16;
+        opts_unrot.lut_kind = sys::FTQ_LUT_E2M1_1024;
+        opts_unrot.quality = sys::FTQ_QUALITY_FAST;
+        opts_unrot.refine_iters = 1;
+        let t_unrot = OwnedTensor::encode_f32(&w_host, rows, cols, &opts_unrot, None).unwrap();
+        assert_eq!(t_unrot.fmt().lut_id, sys::FTQ_LUT_ID_E2M1_P1_UNROT);
+
+        let mut opts_rot_lo = opts_unrot.clone();
+        opts_rot_lo.rot_in = true;
+        opts_rot_lo.rot_out = true;
+        let t_rot_lo = OwnedTensor::encode_f32(&w_host, rows, cols, &opts_rot_lo, None).unwrap();
+        assert_eq!(t_rot_lo.fmt().lut_id, sys::FTQ_LUT_ID_E2M1_P1_ROT_LO);
+
+        let mut opts_rot_hi = opts_rot_lo.clone();
+        opts_rot_hi.rate_q3 = 20;
+        let t_rot_hi = OwnedTensor::encode_f32(&w_host, rows, cols, &opts_rot_hi, None).unwrap();
+        assert_eq!(t_rot_hi.fmt().lut_id, sys::FTQ_LUT_ID_E2M1_P1_ROT);
     }
 }

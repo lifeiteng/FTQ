@@ -243,7 +243,8 @@ inline OwnedTensor encode_f32(
     ThreadPool *pool = nullptr,
     const ftq_encode_opts *custom_opts = nullptr,
     uint8_t lut_kind = FTQ_LUT_DEFAULT,
-    uint8_t scale_kind = FTQ_SCALE_FP16)
+    uint8_t scale_kind = FTQ_SCALE_FP16,
+    uint16_t lut_id = 0u)
 {
     OwnedTensor out;
     ftq_format_init(&out.fmt, rows, cols, rate_q3);
@@ -259,9 +260,15 @@ inline OwnedTensor encode_f32(
     }
 
     if ((flags & FTQ_FLAG_CUSTOM_LUT) && !opts.fit_custom_lut) opts.fit_custom_lut = 1u;
-    if (out.fmt.flags & FTQ_FLAG_CUSTOM_LUT) {
+    if ((out.fmt.flags & FTQ_FLAG_CUSTOM_LUT) || opts.fit_custom_lut) {
+        out.fmt.flags |= FTQ_FLAG_CUSTOM_LUT;
         out.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
         out.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+    } else {
+        out.fmt.lut_id = (lut_id == 0u)
+                             ? ftq_default_lut_id(out.fmt.lut_kind, out.fmt.flags, rate_q3)
+                             : lut_id;
+        out.fmt.lut_version = FTQ_LUT_VER_V1;
     }
 
     ftq_buffer_sizes sz{};

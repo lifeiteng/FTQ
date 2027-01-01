@@ -1139,6 +1139,49 @@ inline void decode_row_pairs_from_words_tg(threadgroup const float2 *lut, thread
     decode_row_pairs_from_words_dyn_tg(lut, lut_shift, lut_mask, st, plane, r, fb, delta, pairs);
 }
 
+inline void decode_row_pairs_from_words_tg(threadgroup const uint *lut_h2, thread const uint st[8],
+                                           device const uint *plane, uint r, uint fb, float delta,
+                                           thread float2 pairs[8]) {
+    #pragma clang fp contract(off)
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
+    if (fb & 4u) {
+        f4_lo = plane[r];
+        f4_hi = plane[16u + r];
+        plane += 32;
+    }
+    if (fb & 2u) {
+        f2_w = plane[r];
+        plane += 16;
+    }
+    if (fb & 1u) {
+        f1_m = ((device const ushort *)plane)[r];
+    }
+    float bias = float((1u << fb) - 1u) * 0.5f;
+    #pragma unroll
+    for (uint p = 0; p < 8u; ++p) {
+        uint h = st[p] * 0x61C88647u;
+        uint vp = lut_h2[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+        float2 v = float2(as_type<half2>(vp));
+        if (fb) {
+            uint2 u(0);
+            if (fb & 4u) {
+                uint w = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(w, w >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w = f2_w >> (4u * p);
+                u |= (uint2(w, w >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint w = f1_m >> (2u * p);
+                u |= (uint2(w, w >> 1u) & 1u) << (fb & 6u);
+            }
+            v += (float2(u) - bias) * float2(delta);
+        }
+        pairs[p] = v;
+    }
+}
+
 template<typename X, typename Y>
 inline void precise_gemv(device const uint *payload, device const TileRowRate *tile_row_rates,
                          device const float *stored_row_scales, device const X *x, device Y *y,
@@ -1637,10 +1680,10 @@ kernel void decode_f32_stored(device const uint *payload [[buffer(0)]], device c
                               uint2 group [[threadgroup_position_in_grid]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float2 tg_lut[1024];
+    threadgroup uint tg_lut[1024];
     threadgroup float tg[16][132];
     uint tid = 32u * sg + lane;
-    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = as_type<uint>(half2(lut[i]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     TileRowRate row = tile_row_rates[group.y];
     uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
@@ -1811,10 +1854,10 @@ kernel void decode_f16_rot_in(device const uint *payload [[buffer(0)]], device c
                               uint lane [[thread_index_in_simdgroup]],
                               uint sg [[simdgroup_index_in_threadgroup]]) {
     // cfg = {tiles, out_rows, out_cols, dst_stride_elems}
-    threadgroup float2 tg_lut[1024];
+    threadgroup uint tg_lut[1024];
     threadgroup float tg[16][132];
     uint tid = 32u * sg + lane;
-    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = as_type<uint>(half2(lut[i]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     TileRowRate row = tile_row_rates[group.y];
     uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
@@ -1862,10 +1905,10 @@ kernel void decode_f32_rot_in_T(device const uint *payload [[buffer(0)]], device
                                 uint lane [[thread_index_in_simdgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
     // dims = {tiles, pr}
-    threadgroup float2 tg_lut[1024];
+    threadgroup uint tg_lut[1024];
     threadgroup float tg[16][132];
     uint tid = 32u * sg + lane;
-    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = as_type<uint>(half2(lut[i]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     TileRowRate row = tile_row_rates[group.y];
     uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
@@ -1914,10 +1957,10 @@ kernel void decode_f32_stored_T(device const uint *payload [[buffer(0)]], device
                                 uint lane [[thread_index_in_simdgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
     // dims = {tiles, pr}
-    threadgroup float2 tg_lut[1024];
+    threadgroup uint tg_lut[1024];
     threadgroup float tg[16][132];
     uint tid = 32u * sg + lane;
-    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = as_type<uint>(half2(lut[i]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     TileRowRate row = tile_row_rates[group.y];
     uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
@@ -1992,10 +2035,10 @@ kernel void decode_f32_rot_in(device const uint *payload [[buffer(0)]], device c
                               uint2 group [[threadgroup_position_in_grid]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float2 tg_lut[1024];
+    threadgroup uint tg_lut[1024];
     threadgroup float tg[16][132];
     uint tid = 32u * sg + lane;
-    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = as_type<uint>(half2(lut[i]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     TileRowRate row = tile_row_rates[group.y];
     uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
