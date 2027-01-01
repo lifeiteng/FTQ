@@ -80,8 +80,8 @@ ftq::OwnedTensor make_synth(uint32_t rows, uint32_t cols, uint16_t rate_q3,
                             uint32_t flags, uint8_t lk, uint8_t sk, uint32_t seed) {
     ftq::OwnedTensor t;
     ftq_format_init(&t.fmt, rows, cols, rate_q3);
-    t.fmt.flags = flags;
-    const uint8_t resolved_lk = (lk == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind(rate_q3) : lk;
+    ftq_format_set_flags(&t.fmt, flags);
+    const uint8_t resolved_lk = (lk == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind_for(flags, rate_q3) : lk;
     ftq_format_set_lut_kind(&t.fmt, resolved_lk);
     t.fmt.scale_kind = sk;
     ftq_buffer_sizes sz{};

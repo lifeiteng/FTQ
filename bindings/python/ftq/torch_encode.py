@@ -57,6 +57,7 @@ from . import (
     ftq_default_lut_id,
     rate_info,
     default_lut_kind,
+    default_lut_kind_for,
 )
 from .triton_viterbi import (
     _DYADIC_SCALE,
@@ -75,6 +76,12 @@ _E2M1_TABLE = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 )
+
+
+def _to_f32_on(t: torch.Tensor, target_dev: torch.device) -> torch.Tensor:
+    if target_dev.type == "mps" and t.device.type != "mps" and t.is_floating_point() and t.element_size() == 1:
+        return t.to(dtype=torch.float32).to(device=target_dev)
+    return t.to(device=target_dev, dtype=torch.float32)
 
 
 def dequantize_input_to_f32(
@@ -117,10 +124,10 @@ def dequantize_input_to_f32(
             e8m0 = input_scale.to(device=weights.device, dtype=torch.int32)
             sc = torch.ldexp(torch.ones(e8m0.shape, dtype=torch.float32, device=weights.device), e8m0 - 127)
         else:
-            sc = input_scale.to(device=weights.device, dtype=torch.float32)
+            sc = _to_f32_on(input_scale, weights.device)
         w = w * sc.repeat_interleave(block, dim=-1)[:, :cols]
         if isinstance(tensor_scale, torch.Tensor):
-            w = w * tensor_scale.to(device=weights.device, dtype=torch.float32).reshape(())
+            w = w * _to_f32_on(tensor_scale, weights.device).reshape(())
         elif tensor_scale is not None:
             w = w * float(tensor_scale)
         return w.contiguous()
@@ -130,7 +137,7 @@ def dequantize_input_to_f32(
 
     w = weights.to(torch.float32)
     if input_scale is not None:
-        sc = input_scale.to(device=w.device, dtype=torch.float32)
+        sc = _to_f32_on(input_scale, w.device)
         if sc.ndim == 0:
             w = w * sc
         elif sc.ndim == 1 and sc.shape[0] == w.shape[0]:
@@ -407,7 +414,7 @@ def _resolve_encode_lut(
     )
     if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
         resolved_kind = (
-            _infer_custom_lut_kind(raw_custom_in) if raw_custom_in is not None else default_lut_kind(rate_q3)
+            _infer_custom_lut_kind(raw_custom_in) if raw_custom_in is not None else default_lut_kind_for(flags, rate_q3)
         )
     else:
         resolved_kind = int(lut_kind)
@@ -657,8 +664,14 @@ def encode_torch(
     else:
         dev = torch.device(device)
 
+    w_dev = (
+        _to_f32_on(weights, dev)
+        if (dev.type == "mps" and input_format is None and weights.device.type != "mps"
+            and weights.is_floating_point() and weights.element_size() == 1)
+        else weights.to(dev)
+    )
     W_in = dequantize_input_to_f32(
-        weights.to(dev),
+        w_dev,
         input_scale=input_scale,
         input_format=input_format,
         block_size=block_size,
@@ -677,16 +690,6 @@ def encode_torch(
     use_custom_lut = fit_custom_lut or (custom_lut is not None)
     if use_custom_lut and lid != 0:
         raise ValueError("lut_id must be 0 when fit_custom_lut=True or custom_lut is provided")
-    raw_custom_probe = (
-        custom_lut.detach().cpu().numpy() if isinstance(custom_lut, torch.Tensor) else custom_lut
-    )
-    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
-        lut_kind = (
-            _infer_custom_lut_kind(raw_custom_probe) if raw_custom_probe is not None else default_lut_kind(rq)
-        )
-    else:
-        lut_kind = int(lut_kind)
-    _ = _lut_entries(lut_kind)
     spec = rate_info(rate_q3=rq)
     nc, fb = int(spec.nc), int(spec.fine_bits)
     use_rot_in = hadamard if rot_in is None else bool(rot_in)
@@ -702,6 +705,16 @@ def encode_torch(
         flags |= FTQ_FLAG_CUSTOM_LUT
     if row_tile:
         flags |= FTQ_FLAG_ROW_TILE
+    raw_custom_probe = (
+        custom_lut.detach().cpu().numpy() if isinstance(custom_lut, torch.Tensor) else custom_lut
+    )
+    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
+        lut_kind = (
+            _infer_custom_lut_kind(raw_custom_probe) if raw_custom_probe is not None else default_lut_kind_for(flags, rq)
+        )
+    else:
+        lut_kind = int(lut_kind)
+    _ = _lut_entries(lut_kind)
 
     rmult = 1 if row_tile else (128 if use_rot_out else 16)
     cmult = 128 if (row_tile or use_rot_in) else 16

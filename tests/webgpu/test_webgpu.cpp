@@ -88,8 +88,8 @@ struct EncodedTensorOwned {
                      uint8_t lut_kind, uint8_t scale_kind, uint64_t seed) {
         ftq_format fmt{};
         ftq_format_init(&fmt, rows, cols, rate_q3);
-        fmt.flags = flags;
-        ftq_format_set_lut_kind(&fmt, lut_kind);
+        ftq_format_set_flags(&fmt, flags);
+        ftq_format_set_lut_kind(&fmt, (lut_kind == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind_for(flags, rate_q3) : lut_kind);
         fmt.scale_kind = scale_kind;
         ftq_rate_spec rspec{};
         if (ftq_rate_info(rate_q3, &rspec) == FTQ_OK && rspec.fine_bits > 0u) {
@@ -443,11 +443,14 @@ int test_runtime_and_abi(ftq_ctx *ctx) {
 int test_decode_matrix(ftq_ctx *ctx) {
     // 1. Sweep all 57 rates (rate_q3 = 8..64) on odd shape 19x131 (kept small for fast sweep).
     for (uint16_t q3 = FTQ_RATE_Q3_MIN; q3 <= FTQ_RATE_Q3_MAX; ++q3) {
-        const uint8_t lk = (q3 & 1u) ? FTQ_LUT_INT8_512 : ftq_default_lut_kind(q3);
-        const uint8_t sk = (q3 % 3u == 0u) ? FTQ_SCALE_FP32 : FTQ_SCALE_FP16;
         const uint32_t fl = (q3 % 4u == 1u) ? FTQ_FLAG_ROT_IN_128 :
                             (q3 % 4u == 2u) ? FTQ_FLAG_ROT_OUT_128 :
                             (q3 % 4u == 3u) ? FTQ_FLAG_ROT_BOTH_128 : 0u;
+        const uint8_t fl_lk = (fl == 0u && q3 <= FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3)
+                                  ? FTQ_LUT_E2M1_1024
+                                  : ftq_default_lut_kind_for(fl, q3);
+        const uint8_t lk = (q3 & 1u) ? FTQ_LUT_INT8_512 : fl_lk;
+        const uint8_t sk = (q3 % 3u == 0u) ? FTQ_SCALE_FP32 : FTQ_SCALE_FP16;
         EncodedTensorOwned enc;
         const bool anchor = (q3 == 8u || q3 == 16u || q3 == 24u || q3 == 32u || q3 == 48u || q3 == 64u);
         CHECK(anchor ? enc.build(19, 131, q3, fl, lk, sk, 1000u + q3)
@@ -631,7 +634,7 @@ int test_gemv_and_gemm(ftq_ctx *ctx) {
         const uint32_t fl = (q3 == 24u) ? FTQ_FLAG_ROT_BOTH_128 : ((q3 == 32u) ? FTQ_FLAG_ROT_IN_128 : 0u);
         const uint32_t gemv_rows = (q3 == 16u || q3 == 40u || q3 == 56u) ? 54u : 53u;
         EncodedTensorOwned enc;
-        CHECK(enc.build(gemv_rows, 197, q3, fl, ftq_default_lut_kind(q3), FTQ_SCALE_FP16, 2000u + q3), "enc gemv");
+        CHECK(enc.build(gemv_rows, 197, q3, fl, ftq_default_lut_kind_for(fl, q3), FTQ_SCALE_FP16, 2000u + q3), "enc gemv");
         ftq_weight *wt = nullptr;
         CHECK(ftq_webgpu_tensor_create(ctx, &enc.view, &wt) == FTQ_OK, "gemv tensor");
 
@@ -1766,7 +1769,8 @@ int test_multithread_ieee_f16_and_static_gemm(ftq_ctx *ctx) {
         ftq_test::Rng rng{9200u};
         for (uint16_t q3 : {uint16_t(16), uint16_t(19), uint16_t(24), uint16_t(32), uint16_t(48), uint16_t(64)}) {
             EncodedTensorOwned enc;
-            CHECK(enc.build(64, 160, q3, FTQ_FLAG_ROT_IN_128, ftq_default_lut_kind(q3), FTQ_SCALE_FP16, 9200u + q3),
+            CHECK(enc.build(64, 160, q3, FTQ_FLAG_ROT_IN_128,
+                            ftq_default_lut_kind_for(FTQ_FLAG_ROT_IN_128, q3), FTQ_SCALE_FP16, 9200u + q3),
                   "static gemm enc");
             ftq_weight *wt = nullptr;
             CHECK(ftq_webgpu_tensor_create(ctx, &enc.view, &wt) == FTQ_OK, "static gemm wt");

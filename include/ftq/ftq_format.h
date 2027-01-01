@@ -116,9 +116,23 @@ typedef int32_t ftq_status;
 #define FTQ_LUT_DEFAULT                    0xFFu
 #define FTQ_DEFAULT_REFINE_ITERS           32u
 #define FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3   44u
+/* Highest rate_q3 that defaults to FTQ_LUT_E2M1_1024 (0 disables the E2M1 default for that layout). */
+#define FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3 19u  /* unrotated: 1.000..2.375 bpw */
+#define FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3   0u   /* FTQ_FLAG_ROT_IN_128 / FTQ_FLAG_ROT_OUT_128: never */
 
+/* Canonical default built-in LUT kind for (flags, rate_q3):
+ * FP16_1024 at >= 5.5 bpw, E2M1_1024 at low rates on the layouts enabled above, else INT8_1024. */
+static inline uint8_t ftq_default_lut_kind_for(uint32_t flags, uint16_t rate_q3) {
+    if (rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3) return FTQ_LUT_FP16_1024;
+    const uint16_t e2m1_max = ((flags & (FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128)) != 0u)
+                                  ? (uint16_t)FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3
+                                  : (uint16_t)FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3;
+    return (rate_q3 >= FTQ_RATE_Q3_MIN && rate_q3 <= e2m1_max) ? FTQ_LUT_E2M1_1024 : FTQ_LUT_INT8_1024;
+}
+
+/* Default LUT kind for an unrotated tensor; prefer ftq_default_lut_kind_for() once flags are known. */
 static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
-    return (rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3) ? FTQ_LUT_FP16_1024 : FTQ_LUT_INT8_1024;
+    return ftq_default_lut_kind_for(0u, rate_q3);
 }
 
 #define FTQ_LUT_ID_CUSTOM          0u
@@ -322,9 +336,9 @@ static inline void ftq_moe_class_desc_init(ftq_moe_class_desc *desc) {
     desc->cols = 0u;
     desc->flags = 0u;
     desc->rate_q3 = FTQ_BPW_4_000;
-    desc->lut_kind = FTQ_LUT_INT8_1024;
+    desc->lut_kind = ftq_default_lut_kind_for(desc->flags, desc->rate_q3);
     desc->scale_kind = FTQ_SCALE_FP16;
-    desc->lut_id = FTQ_LUT_ID_GAUSS_FIB;
+    desc->lut_id = ftq_default_lut_id(desc->lut_kind, desc->flags, desc->rate_q3);
     desc->lut_version = FTQ_LUT_VER_V1;
     desc->reserved[0] = 0u;
     desc->reserved[1] = 0u;
@@ -376,6 +390,25 @@ static inline void ftq_format_set_lut_kind(ftq_format *fmt, uint8_t lut_kind) {
         fmt->lut_version = FTQ_LUT_VER_CUSTOM;
     } else {
         fmt->lut_id = ftq_default_lut_id(lut_kind, fmt->flags, fmt->rate_q3);
+        fmt->lut_version = FTQ_LUT_VER_V1;
+    }
+}
+
+/* Replace fmt->flags. A format still on the default LUT (kind and id as ftq_format_init or a previous
+ * ftq_format_set_flags left them) follows the default for the new flags; an explicitly chosen lut_kind /
+ * lut_id is preserved. Pass-through formats and FTQ_FLAG_PASSTHROUGH are not handled here. */
+static inline void ftq_format_set_flags(ftq_format *fmt, uint32_t flags) {
+    if (!fmt || ftq_format_is_passthrough(fmt) || (flags & FTQ_FLAG_PASSTHROUGH) != 0u) return;
+    const int on_default_kind = fmt->lut_kind == ftq_default_lut_kind_for(fmt->flags, fmt->rate_q3);
+    const int on_default_id = fmt->lut_id == FTQ_LUT_ID_CUSTOM ||
+                              fmt->lut_id == ftq_default_lut_id(fmt->lut_kind, fmt->flags, fmt->rate_q3);
+    fmt->flags = flags;
+    if (on_default_kind && on_default_id) fmt->lut_kind = ftq_default_lut_kind_for(flags, fmt->rate_q3);
+    if ((flags & FTQ_FLAG_CUSTOM_LUT) != 0u) {
+        fmt->lut_id = FTQ_LUT_ID_CUSTOM;
+        fmt->lut_version = FTQ_LUT_VER_CUSTOM;
+    } else if (on_default_id || (fmt->lut_kind != FTQ_LUT_E2M1_1024 && fmt->lut_id > FTQ_LUT_ID_GAUSS_FIB)) {
+        fmt->lut_id = ftq_default_lut_id(fmt->lut_kind, flags, fmt->rate_q3);
         fmt->lut_version = FTQ_LUT_VER_V1;
     }
 }

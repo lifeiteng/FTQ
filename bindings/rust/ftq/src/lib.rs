@@ -75,13 +75,15 @@ pub fn rate_info(rate_q3: u16) -> Result<sys::ftq_rate_spec, Error> {
 
 pub const FTQ_LUT_DEFAULT: u8 = 0xFF;
 pub const FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3: u16 = 44;
+pub const FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3: u16 = 19;
+pub const FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3: u16 = 0;
+
+pub fn default_lut_kind_for(flags: u32, rate_q3: u16) -> u8 {
+    sys::ftq_default_lut_kind_for(flags, rate_q3)
+}
 
 pub fn default_lut_kind(rate_q3: u16) -> u8 {
-    if rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 {
-        sys::FTQ_LUT_FP16_1024 as u8
-    } else {
-        sys::FTQ_LUT_INT8_1024 as u8
-    }
+    default_lut_kind_for(0, rate_q3)
 }
 
 #[derive(Clone, Debug)]
@@ -607,22 +609,22 @@ impl OwnedTensor {
         }
         let mut fmt = sys::ftq_format::default();
         unsafe { sys::ftq_format_init(&mut fmt, rows, cols, opts.rate_q3) };
+        let mut flags = 0u32;
         if opts.rot_in {
-            fmt.flags |= sys::FTQ_FLAG_ROT_IN_128;
+            flags |= sys::FTQ_FLAG_ROT_IN_128;
         }
         if opts.rot_out {
-            fmt.flags |= sys::FTQ_FLAG_ROT_OUT_128;
+            flags |= sys::FTQ_FLAG_ROT_OUT_128;
         }
         if tile_row_rates_q3.is_some() {
-            fmt.flags |= sys::FTQ_FLAG_VAR_RATE;
+            flags |= sys::FTQ_FLAG_VAR_RATE;
         }
         if opts.fit_custom_lut {
-            fmt.flags |= sys::FTQ_FLAG_CUSTOM_LUT;
-            fmt.lut_id = sys::FTQ_LUT_ID_CUSTOM;
-            fmt.lut_version = sys::FTQ_LUT_VER_CUSTOM;
+            flags |= sys::FTQ_FLAG_CUSTOM_LUT;
         }
+        sys::ftq_format_set_flags(&mut fmt, flags);
         let resolved_lut_kind = if opts.lut_kind == FTQ_LUT_DEFAULT {
-            default_lut_kind(opts.rate_q3)
+            default_lut_kind_for(flags, opts.rate_q3)
         } else {
             opts.lut_kind
         };
@@ -1231,26 +1233,37 @@ mod tests {
             }
             let rel = (num / (den + 1e-12)).sqrt();
             assert!(rel < 1e-5, "GEMV parity failed: rel={:.3e}", rel);
-            let expected_lut = if q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 {
-                sys::FTQ_LUT_FP16_1024 as u8
-            } else {
-                sys::FTQ_LUT_INT8_1024 as u8
-            };
+            let expected_lut = default_lut_kind(q3);
             assert_eq!(view.raw.fmt.lut_kind, expected_lut);
         }
     }
 
     #[test]
-    fn default_lut_kind_switches_at_55_bpw() {
+    fn default_lut_kind_switches_at_cutoff_and_55_bpw() {
+        assert_eq!(default_lut_kind(19), sys::FTQ_LUT_E2M1_1024 as u8);
+        assert_eq!(default_lut_kind(20), sys::FTQ_LUT_INT8_1024 as u8);
         assert_eq!(default_lut_kind(43), sys::FTQ_LUT_INT8_1024 as u8);
         assert_eq!(default_lut_kind(44), sys::FTQ_LUT_FP16_1024 as u8);
-        let w = gen_normal(16 * 16, 77);
-        for &(q3, expected) in &[(43u16, sys::FTQ_LUT_INT8_1024 as u8), (44u16, sys::FTQ_LUT_FP16_1024 as u8)] {
+        assert_eq!(
+            default_lut_kind_for(sys::FTQ_FLAG_ROT_BOTH_128, 16),
+            sys::FTQ_LUT_INT8_1024 as u8
+        );
+        let w = gen_normal(128 * 128, 77);
+        for &(rot, q3, expected, expected_id) in &[
+            (false, 19u16, sys::FTQ_LUT_E2M1_1024 as u8, sys::FTQ_LUT_ID_E2M1_P1_UNROT),
+            (false, 20u16, sys::FTQ_LUT_INT8_1024 as u8, sys::FTQ_LUT_ID_GAUSS_FIB),
+            (true, 16u16, sys::FTQ_LUT_INT8_1024 as u8, sys::FTQ_LUT_ID_GAUSS_FIB),
+            (false, 43u16, sys::FTQ_LUT_INT8_1024 as u8, sys::FTQ_LUT_ID_GAUSS_FIB),
+            (false, 44u16, sys::FTQ_LUT_FP16_1024 as u8, sys::FTQ_LUT_ID_GAUSS_FIB),
+        ] {
             let mut opts = EncodeOptions::default();
             opts.rate_q3 = q3;
+            opts.rot_in = rot;
+            opts.rot_out = rot;
             opts.quality = sys::FTQ_QUALITY_FAST;
-            let t = OwnedTensor::encode_f32(&w, 16, 16, &opts, None).unwrap();
+            let t = OwnedTensor::encode_f32(&w, 128, 128, &opts, None).unwrap();
             assert_eq!(t.as_view().raw.fmt.lut_kind, expected);
+            assert_eq!(t.as_view().raw.fmt.lut_id, expected_id);
         }
         let mut opts = EncodeOptions::default();
         opts.rate_q3 = 44;

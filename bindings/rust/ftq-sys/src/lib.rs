@@ -83,13 +83,27 @@ pub const FTQ_LUT_E2M1_1024: u8 = 4;
 pub const FTQ_LUT_DEFAULT: u8 = 0xFF;
 pub const FTQ_DEFAULT_REFINE_ITERS: u32 = 32;
 pub const FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3: u16 = 44;
+pub const FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3: u16 = 19;
+pub const FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3: u16 = 0;
 
-pub const fn ftq_default_lut_kind(rate_q3: u16) -> u8 {
+pub const fn ftq_default_lut_kind_for(flags: u32, rate_q3: u16) -> u8 {
     if rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 {
-        FTQ_LUT_FP16_1024
+        return FTQ_LUT_FP16_1024;
+    }
+    let e2m1_max = if (flags & (FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128)) != 0 {
+        FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3
+    } else {
+        FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3
+    };
+    if rate_q3 >= FTQ_RATE_Q3_MIN && rate_q3 <= e2m1_max {
+        FTQ_LUT_E2M1_1024
     } else {
         FTQ_LUT_INT8_1024
     }
+}
+
+pub const fn ftq_default_lut_kind(rate_q3: u16) -> u8 {
+    ftq_default_lut_kind_for(0, rate_q3)
 }
 
 pub const FTQ_LUT_ID_CUSTOM: u16 = 0;
@@ -118,6 +132,27 @@ pub const fn ftq_default_lut_id(lut_kind: u8, flags: u32, rate_q3: u16) -> u16 {
         return FTQ_LUT_ID_E2M1_P1_UNROT;
     }
     FTQ_LUT_ID_GAUSS_FIB
+}
+
+#[inline]
+pub fn ftq_format_set_flags(fmt: &mut ftq_format, flags: u32) {
+    if (fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0 || (flags & FTQ_FLAG_PASSTHROUGH) != 0 {
+        return;
+    }
+    let on_default_kind = fmt.lut_kind == ftq_default_lut_kind_for(fmt.flags, fmt.rate_q3);
+    let on_default_id = fmt.lut_id == FTQ_LUT_ID_CUSTOM
+        || fmt.lut_id == ftq_default_lut_id(fmt.lut_kind, fmt.flags, fmt.rate_q3);
+    fmt.flags = flags;
+    if on_default_kind && on_default_id {
+        fmt.lut_kind = ftq_default_lut_kind_for(flags, fmt.rate_q3);
+    }
+    if (flags & FTQ_FLAG_CUSTOM_LUT) != 0 {
+        fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+        fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+    } else if on_default_id || (fmt.lut_kind != FTQ_LUT_E2M1_1024 && fmt.lut_id > FTQ_LUT_ID_GAUSS_FIB) {
+        fmt.lut_id = ftq_default_lut_id(fmt.lut_kind, flags, fmt.rate_q3);
+        fmt.lut_version = FTQ_LUT_VER_V1;
+    }
 }
 
 #[inline]

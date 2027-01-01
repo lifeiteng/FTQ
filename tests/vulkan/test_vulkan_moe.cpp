@@ -46,8 +46,8 @@ ftq::OwnedTensor make_synth_moe(uint32_t rows, uint32_t cols, uint16_t rate_q3,
                                 uint32_t seed, uint32_t signs_seed) {
     ftq::OwnedTensor t;
     ftq_format_init(&t.fmt, rows, cols, rate_q3);
-    t.fmt.flags = flags;
-    const uint8_t resolved_lk = (lk == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind(rate_q3) : lk;
+    ftq_format_set_flags(&t.fmt, flags);
+    const uint8_t resolved_lk = (lk == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind_for(flags, rate_q3) : lk;
     ftq_format_set_lut_kind(&t.fmt, resolved_lk);
     t.fmt.scale_kind = sk;
     ftq_buffer_sizes sz{};
@@ -962,7 +962,7 @@ int test_vk_v2_moe_abi_and_op_check(ftq_ctx *sctx) {
         pd.cls.cols = 128u;
         pd.cls.rate_q3 = 24u;
         pd.cls.flags = FTQ_FLAG_ROT_IN_128;
-        pd.cls.lut_kind = ftq_default_lut_kind(24u);
+        pd.cls.lut_kind = ftq_default_lut_kind_for(pd.cls.flags, 24u);
         ftq_moe_table_desc td{};
         ftq_moe_table_desc_init(&td);
         td.mode = FTQ_MOE_TABLE_DYNAMIC;

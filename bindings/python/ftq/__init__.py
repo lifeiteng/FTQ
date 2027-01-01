@@ -222,11 +222,26 @@ FTQ_LUT_E2M1_1024 = 4
 FTQ_LUT_DEFAULT = 0xFF
 FTQ_DEFAULT_REFINE_ITERS = 32
 FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 = 44  # >= 5.500 bpw defaults to FTQ_LUT_FP16_1024
+FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3 = 19  # unrotated <= 2.375 bpw defaults to FTQ_LUT_E2M1_1024
+FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3 = 0     # rotated defaults stay INT8_1024 below 5.5 bpw
+
+
+def default_lut_kind_for(flags: int, rate_q3: int) -> int:
+    """Return canonical default built-in LUT kind for `(flags, rate_q3)` matching C `ftq_default_lut_kind_for`."""
+    rq = int(rate_q3)
+    if rq >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3:
+        return FTQ_LUT_FP16_1024
+    e2m1_max = (
+        FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3
+        if (int(flags) & (FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128))
+        else FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3
+    )
+    return FTQ_LUT_E2M1_1024 if FTQ_RATE_Q3_MIN <= rq <= e2m1_max else FTQ_LUT_INT8_1024
 
 
 def default_lut_kind(rate_q3: int) -> int:
-    """Return canonical default built-in LUT kind (FP16_1024 at >= 5.5 bpw, else INT8_1024)."""
-    return FTQ_LUT_FP16_1024 if int(rate_q3) >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 else FTQ_LUT_INT8_1024
+    """Return canonical default built-in LUT kind for unrotated `rate_q3` matching C `ftq_default_lut_kind`."""
+    return default_lut_kind_for(0, rate_q3)
 
 
 def _infer_custom_lut_kind(custom_lut: Union[np.ndarray, memoryview]) -> int:
@@ -2316,7 +2331,7 @@ def blob_size_for_format(
     """Compute exact `.ftq` serialized blob byte length via C `ftq_encode_sizes`.
 
     Pass ``custom_lut=<ndarray>`` (or explicit ``lut_kind=...``) to match ``encode()``'s exact
-    section sizing; ``custom_lut=True`` without ``lut_kind`` uses ``default_lut_kind(rate_q3)``.
+    section sizing; ``custom_lut=True`` without ``lut_kind`` uses ``default_lut_kind_for(flags, rate_q3)``.
     """
     if isinstance(rows, (bool, np.bool_)) or isinstance(cols, (bool, np.bool_)):
         raise ValueError("rows and cols must be positive uint32 integers")
@@ -2336,30 +2351,34 @@ def blob_size_for_format(
     has_custom_lut = is_custom_arr or bool(custom_lut)
     if has_custom_lut and lid != 0:
         raise ValueError("lut_id must be 0 when custom_lut is used")
-    fmt = FtqFormat()
-    _lib().ftq_format_init(ctypes.byref(fmt), rows, cols, rq)
-    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
-        fmt.lut_kind = _infer_custom_lut_kind(np.asarray(custom_lut)) if is_custom_arr else default_lut_kind(rq)
-    else:
-        fmt.lut_kind = int(lut_kind)
-    fmt.scale_kind = int(scale_kind)
     use_rot_in = hadamard if rot_in is None else bool(rot_in)
     use_rot_out = (False if row_tile else hadamard) if rot_out is None else bool(rot_out)
     if row_tile and use_rot_out:
         raise ValueError("row_tile=True is incompatible with rot_out=True")
+    flags = 0
     if use_rot_in:
-        fmt.flags |= FTQ_FLAG_ROT_IN_128
+        flags |= FTQ_FLAG_ROT_IN_128
     if use_rot_out:
-        fmt.flags |= FTQ_FLAG_ROT_OUT_128
+        flags |= FTQ_FLAG_ROT_OUT_128
     if row_tile:
-        fmt.flags |= FTQ_FLAG_ROW_TILE
+        flags |= FTQ_FLAG_ROW_TILE
     row_rates = row_bpws if row_bpws is not None else row_rates_q3
     if row_rates is not None:
         if row_tile:
             raise ValueError("row_tile=True is incompatible with var-rate row_bpws/row_rates_q3")
-        fmt.flags |= FTQ_FLAG_VAR_RATE
+        flags |= FTQ_FLAG_VAR_RATE
     if has_custom_lut:
-        fmt.flags |= FTQ_FLAG_CUSTOM_LUT
+        flags |= FTQ_FLAG_CUSTOM_LUT
+
+    fmt = FtqFormat()
+    _lib().ftq_format_init(ctypes.byref(fmt), rows, cols, rq)
+    fmt.flags = flags
+    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
+        fmt.lut_kind = _infer_custom_lut_kind(np.asarray(custom_lut)) if is_custom_arr else default_lut_kind_for(flags, rq)
+    else:
+        fmt.lut_kind = int(lut_kind)
+    fmt.scale_kind = int(scale_kind)
+    if has_custom_lut:
         fmt.lut_id = FTQ_LUT_ID_CUSTOM
         fmt.lut_version = FTQ_LUT_VER_CUSTOM
     else:
@@ -2473,38 +2492,42 @@ def encode(
         raise ValueError("weights must be a 2D float32 array")
     rows, cols = w.shape
     rate_q3 = 16 if bpw is None and rate_q3 is None else _rate_q3(bpw, rate_q3)
-    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
-        resolved_lut = _infer_custom_lut_kind(custom_lut) if custom_lut is not None else default_lut_kind(rate_q3)
-    else:
-        resolved_lut = int(lut_kind)
-
     use_rot_in = hadamard if rot_in is None else bool(rot_in)
     use_rot_out = (False if row_tile else hadamard) if rot_out is None else bool(rot_out)
     if row_tile and use_rot_out:
         raise ValueError("row_tile=True is incompatible with rot_out=True")
-
-    fmt = FtqFormat()
-    _lib().ftq_format_init(ctypes.byref(fmt), rows, cols, rate_q3)
-    fmt.lut_kind = resolved_lut
-    fmt.scale_kind = int(scale_kind)
-    if use_rot_in:
-        fmt.flags |= FTQ_FLAG_ROT_IN_128
-    if use_rot_out:
-        fmt.flags |= FTQ_FLAG_ROT_OUT_128
-    if row_tile:
-        fmt.flags |= FTQ_FLAG_ROW_TILE
     if row_bpws is not None and row_rates_q3 is not None:
         raise ValueError("supply only one of row_bpws and row_rates_q3")
     row_rates = row_bpws if row_bpws is not None else row_rates_q3
+    if row_rates is not None and row_tile:
+        raise ValueError("row_tile=True is incompatible with var-rate row_bpws/row_rates_q3")
+
+    flags = 0
+    if use_rot_in:
+        flags |= FTQ_FLAG_ROT_IN_128
+    if use_rot_out:
+        flags |= FTQ_FLAG_ROT_OUT_128
+    if row_tile:
+        flags |= FTQ_FLAG_ROW_TILE
     if row_rates is not None:
-        if row_tile:
-            raise ValueError("row_tile=True is incompatible with var-rate row_bpws/row_rates_q3")
-        fmt.flags |= FTQ_FLAG_VAR_RATE
+        flags |= FTQ_FLAG_VAR_RATE
     use_custom_lut = fit_custom_lut or (custom_lut is not None)
     if use_custom_lut:
         if lid != 0:
             raise ValueError("lut_id must be 0 when fit_custom_lut=True or custom_lut is provided")
-        fmt.flags |= FTQ_FLAG_CUSTOM_LUT
+        flags |= FTQ_FLAG_CUSTOM_LUT
+
+    if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
+        resolved_lut = _infer_custom_lut_kind(custom_lut) if custom_lut is not None else default_lut_kind_for(flags, rate_q3)
+    else:
+        resolved_lut = int(lut_kind)
+
+    fmt = FtqFormat()
+    _lib().ftq_format_init(ctypes.byref(fmt), rows, cols, rate_q3)
+    fmt.flags = flags
+    fmt.lut_kind = resolved_lut
+    fmt.scale_kind = int(scale_kind)
+    if use_custom_lut:
         fmt.lut_id = FTQ_LUT_ID_CUSTOM
         fmt.lut_version = FTQ_LUT_VER_CUSTOM
     else:
@@ -2984,6 +3007,9 @@ __all__ = [
     "FTQ_LUT_DEFAULT",
     "FTQ_DEFAULT_REFINE_ITERS",
     "FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3",
+    "FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3",
+    "FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3",
+    "default_lut_kind_for",
     "default_lut_kind",
     "ftq_default_lut_id",
     "builtin_lut_e2m1_1024",

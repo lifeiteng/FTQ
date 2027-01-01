@@ -52,8 +52,8 @@ ftq::OwnedTensor make_synthetic_tensor(uint32_t rows, uint32_t cols, uint16_t ra
                                        uint32_t seed) {
     ftq::OwnedTensor t;
     ftq_format_init(&t.fmt, rows, cols, rate_q3);
-    t.fmt.flags = flags;
-    const uint8_t resolved_lk = (lut_kind == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind(rate_q3) : lut_kind;
+    ftq_format_set_flags(&t.fmt, flags);
+    const uint8_t resolved_lk = (lut_kind == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind_for(flags, rate_q3) : lut_kind;
     ftq_format_set_lut_kind(&t.fmt, resolved_lk);
     t.fmt.scale_kind = scale_kind;
     if ((flags & FTQ_FLAG_CUSTOM_LUT) != 0u) {

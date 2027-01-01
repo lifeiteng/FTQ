@@ -679,10 +679,10 @@ FTQ_API void ftq_format_init(ftq_format *fmt, uint32_t rows, uint32_t cols, uint
     fmt->cols = cols;
     fmt->flags = 0u;
     fmt->rate_q3 = rate_q3;
-    fmt->lut_kind = ftq_default_lut_kind(rate_q3);
+    fmt->lut_kind = ftq_default_lut_kind_for(0u, rate_q3);
     fmt->scale_kind = FTQ_SCALE_FP16;
     fmt->fine_delta = 0.0f;
-    fmt->lut_id = FTQ_LUT_ID_GAUSS_FIB;
+    fmt->lut_id = ftq_default_lut_id(fmt->lut_kind, 0u, rate_q3);
     fmt->lut_version = FTQ_LUT_VER_V1;
 }
 

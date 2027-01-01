@@ -16,14 +16,18 @@ class AdaptiveTest(unittest.TestCase):
             ftq.encode(w, quality=ftq.FTQ_QUALITY_FAST, closure_budget=6)
         base = ftq.encode(w, row_tile=True)
         np.testing.assert_array_equal(base.decode(), ftq.encode(w, row_tile=True, closure_budget=0).decode())
-        errors = []
-        for budget in (0, 2, 6, 32):
-            t = ftq.encode(w, row_tile=True, closure_budget=budget)
-            errors.append(np.sum((t.decode().astype(np.float64) - w) ** 2, axis=1))
-        for prev, curr in zip(errors, errors[1:]):
-            np.testing.assert_array_less(curr, prev + 1e-10)
-        self.assertLess(errors[2].sum(), errors[0].sum())
-        self.assertLess(errors[3].sum(), errors[2].sum())
+        for mat, lk in (
+            (w, ftq.FTQ_LUT_INT8_1024),
+            (np.random.default_rng(0).standard_normal((32, 128), dtype=np.float32), ftq.FTQ_LUT_DEFAULT),
+        ):
+            errors = []
+            for budget in (0, 2, 6, 32):
+                t = ftq.encode(mat, row_tile=True, lut_kind=lk, closure_budget=budget)
+                errors.append(np.sum((t.decode().astype(np.float64) - mat) ** 2, axis=1))
+            for prev, curr in zip(errors, errors[1:]):
+                np.testing.assert_array_less(curr, prev + 1e-10)
+            self.assertLess(errors[2].sum(), errors[0].sum())
+            self.assertLess(errors[3].sum(), errors[2].sum())
 
     def test_tile_guard(self):
         rng = np.random.default_rng(42)

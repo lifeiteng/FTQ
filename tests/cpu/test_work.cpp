@@ -16,7 +16,7 @@ static constexpr int repeats = 100;
 static ftq::OwnedTensor fixture(uint32_t rows) {
     ftq::OwnedTensor t;
     ftq_format_init(&t.fmt, rows, 128, 8);
-    t.fmt.flags = FTQ_FLAG_ROW_TILE;
+    ftq_format_set_flags(&t.fmt, FTQ_FLAG_ROW_TILE);
     t.payload.resize(size_t(rows) * 16);
     t.scales.resize(size_t(rows) * 2);
     for (size_t i = 1; i < t.scales.size(); i += 2) t.scales[i] = 0x3c;
@@ -100,7 +100,7 @@ static void large_gather(ftq_ctx *ctx) {
     REQUIRE(p != MAP_FAILED);
     ftq_tensor view{};
     ftq_format_init(&view.fmt, rows, 128, 8);
-    view.fmt.flags = FTQ_FLAG_ROW_TILE;
+    ftq_format_set_flags(&view.fmt, FTQ_FLAG_ROW_TILE);
     view.lut = ftq_builtin_lut_resolve(view.fmt.lut_kind, view.fmt.lut_id, view.fmt.lut_version);
     std::fill_n(p, 16 * 16, 0x5a);
     view.payload = p;
@@ -126,9 +126,9 @@ static void large_gather(ftq_ctx *ctx) {
 
 static void projections(ftq_ctx *ctx, uint32_t experts) {
     auto t = fixture(16);
-    t.fmt.flags = 0;
+    ftq_format_set_flags(&t.fmt, 0u);
     std::fill(t.payload.begin(), t.payload.end(), 0x5a);
-    t.fmt.lut_kind = experts == 2 ? FTQ_LUT_INT8_512 : FTQ_LUT_INT8_1024;
+    ftq_format_set_lut_kind(&t.fmt, experts == 2 ? FTQ_LUT_INT8_512 : FTQ_LUT_INT8_1024);
     auto view = t.view();
     uint64_t size = 0, written = 0;
     REQUIRE(ftq_blob_size(&view, &size) == FTQ_OK);

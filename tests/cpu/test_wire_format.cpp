@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq/ftq.h"
+#include "ftq/ftq.hpp"
 #include "ftq_backend_vtable.h"
 #include "../../src/core/ftq_internal.hpp"
 #include "../fixtures/golden_blobs.hpp"
@@ -899,6 +900,69 @@ int ftq_test_cpu_wire(void) {
     ftq_moe_table_destroy(mtbl);
     ftq_weight_destroy(w_rb);
     ftq_ctx_destroy(ctx);
+
+    /* Part 2 default LUT ladder: ftq_default_lut_kind_for / ftq_format_init / ftq_format_set_flags / ftq_moe_class_desc_init */
+    {
+        CHECK(FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3 == 19u && FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3 == 0u &&
+              FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 == 44u,
+              "Part 2 cutoff constants match empirically validated ladder");
+        CHECK(ftq_default_lut_kind_for(0u, 8u) == FTQ_LUT_E2M1_1024, "unrot 1.0 bpw -> E2M1_1024");
+        CHECK(ftq_default_lut_kind_for(0u, 19u) == FTQ_LUT_E2M1_1024, "unrot 2.375 bpw -> E2M1_1024");
+        CHECK(ftq_default_lut_kind_for(FTQ_FLAG_ROW_TILE, 19u) == FTQ_LUT_E2M1_1024, "row_tile 2.375 bpw -> E2M1_1024");
+        CHECK(ftq_default_lut_kind_for(0u, 20u) == FTQ_LUT_INT8_1024, "unrot 2.500 bpw -> INT8_1024");
+        CHECK(ftq_default_lut_kind_for(0u, 43u) == FTQ_LUT_INT8_1024, "unrot 5.375 bpw -> INT8_1024");
+        CHECK(ftq_default_lut_kind_for(0u, 44u) == FTQ_LUT_FP16_1024, "unrot 5.500 bpw -> FP16_1024");
+        CHECK(ftq_default_lut_kind_for(FTQ_FLAG_ROT_IN_128, 16u) == FTQ_LUT_INT8_1024, "rot_in 2.0 bpw -> INT8_1024");
+        CHECK(ftq_default_lut_kind_for(FTQ_FLAG_ROT_OUT_128, 16u) == FTQ_LUT_INT8_1024, "rot_out 2.0 bpw -> INT8_1024");
+        CHECK(ftq_default_lut_kind_for(FTQ_FLAG_ROT_BOTH_128, 16u) == FTQ_LUT_INT8_1024, "rot_both 2.0 bpw -> INT8_1024");
+        CHECK(ftq_default_lut_kind_for(FTQ_FLAG_ROT_BOTH_128, 44u) == FTQ_LUT_FP16_1024, "rot_both 5.5 bpw -> FP16_1024");
+        CHECK(ftq_default_lut_kind(19u) == FTQ_LUT_E2M1_1024 && ftq_default_lut_kind(20u) == FTQ_LUT_INT8_1024,
+              "ftq_default_lut_kind matches unrotated cutoff");
+
+        ftq_format f{};
+        ftq_format_init(&f, 128u, 128u, 19u);
+        CHECK(f.lut_kind == FTQ_LUT_E2M1_1024 && f.lut_id == FTQ_LUT_ID_E2M1_P1_UNROT && f.lut_version == FTQ_LUT_VER_V1,
+              "ftq_format_init(19) sets E2M1_1024 + P1_UNROT");
+        ftq_format_set_flags(&f, FTQ_FLAG_ROT_BOTH_128);
+        CHECK(f.lut_kind == FTQ_LUT_INT8_1024 && f.lut_id == FTQ_LUT_ID_GAUSS_FIB && f.lut_version == FTQ_LUT_VER_V1,
+              "ftq_format_set_flags(ROT_BOTH) switches default LUT to INT8_1024 + GAUSS_FIB");
+        ftq_format_set_flags(&f, 0u);
+        CHECK(f.lut_kind == FTQ_LUT_E2M1_1024 && f.lut_id == FTQ_LUT_ID_E2M1_P1_UNROT,
+              "ftq_format_set_flags(0) switches default LUT back to E2M1_1024 + P1_UNROT");
+        ftq_format_set_flags(&f, FTQ_FLAG_CUSTOM_LUT);
+        CHECK(f.lut_kind == FTQ_LUT_E2M1_1024 && f.lut_id == FTQ_LUT_ID_CUSTOM && f.lut_version == FTQ_LUT_VER_CUSTOM,
+              "ftq_format_set_flags(CUSTOM_LUT) sets CUSTOM lut_id/version");
+        ftq_format_set_flags(&f, FTQ_FLAG_ROT_BOTH_128);
+        CHECK(f.lut_kind == FTQ_LUT_INT8_1024 && f.lut_id == FTQ_LUT_ID_GAUSS_FIB && f.lut_version == FTQ_LUT_VER_V1,
+              "clearing CUSTOM_LUT restores default LUT for new flags");
+
+        /* Explicit override must be preserved across ftq_format_set_flags. */
+        ftq_format f_exp{};
+        ftq_format_init(&f_exp, 128u, 128u, 16u);
+        ftq_format_set_lut_kind(&f_exp, FTQ_LUT_INT8_1024);
+        ftq_format_set_flags(&f_exp, FTQ_FLAG_ROT_BOTH_128);
+        CHECK(f_exp.lut_kind == FTQ_LUT_INT8_1024 && f_exp.lut_id == FTQ_LUT_ID_GAUSS_FIB,
+              "explicit INT8_1024 override preserved across set_flags");
+
+        ftq_moe_class_desc mdesc{};
+        ftq_moe_class_desc_init(&mdesc);
+        CHECK(mdesc.rate_q3 == FTQ_BPW_4_000 && mdesc.lut_kind == FTQ_LUT_INT8_1024 &&
+              mdesc.lut_id == FTQ_LUT_ID_GAUSS_FIB && mdesc.lut_version == FTQ_LUT_VER_V1,
+              "ftq_moe_class_desc_init stays consistent with default ladder");
+
+        /* C++ encode_f32 respects (flags, rate_q3) default ladder when lut_kind==FTQ_LUT_DEFAULT. */
+        std::vector<float> W128(128u * 128u, 0.25f);
+        auto e_u = ftq::encode_f32(W128.data(), 128u, 128u, 19u, 0u, FTQ_QUALITY_FAST);
+        auto e_r = ftq::encode_f32(W128.data(), 128u, 128u, 16u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST);
+        auto e_h = ftq::encode_f32(W128.data(), 128u, 128u, 20u, 0u, FTQ_QUALITY_FAST);
+        CHECK(e_u.fmt.lut_kind == FTQ_LUT_E2M1_1024 && e_u.fmt.lut_id == FTQ_LUT_ID_E2M1_P1_UNROT,
+              "C++ encode_f32 unrot 19 -> E2M1_1024 + P1_UNROT");
+        CHECK(e_r.fmt.lut_kind == FTQ_LUT_INT8_1024 && e_r.fmt.lut_id == FTQ_LUT_ID_GAUSS_FIB,
+              "C++ encode_f32 rot_both 16 -> INT8_1024 + GAUSS_FIB");
+        CHECK(e_h.fmt.lut_kind == FTQ_LUT_INT8_1024 && e_h.fmt.lut_id == FTQ_LUT_ID_GAUSS_FIB,
+              "C++ encode_f32 unrot 20 -> INT8_1024 + GAUSS_FIB");
+    }
+
     std::printf("[PASS] test_wire_format\n");
     return 0;
 }

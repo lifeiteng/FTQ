@@ -248,8 +248,8 @@ inline OwnedTensor encode_f32(
 {
     OwnedTensor out;
     ftq_format_init(&out.fmt, rows, cols, rate_q3);
-    out.fmt.flags = flags;
-    out.fmt.lut_kind = (lut_kind == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind(rate_q3) : lut_kind;
+    ftq_format_set_flags(&out.fmt, flags);
+    if (lut_kind != FTQ_LUT_DEFAULT) ftq_format_set_lut_kind(&out.fmt, lut_kind);
     out.fmt.scale_kind = scale_kind;
 
     ftq_encode_opts opts{};

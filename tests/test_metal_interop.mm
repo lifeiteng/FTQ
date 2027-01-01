@@ -637,7 +637,8 @@ int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         return ep;
     };
     auto other_lut = [](uint16_t q3) {
-        return (uint8_t)(ftq_default_lut_kind(q3) == FTQ_LUT_FP16_1024 ? FTQ_LUT_INT8_1024 : FTQ_LUT_FP16_1024);
+        const uint8_t d = ftq_default_lut_kind(q3);
+        return (uint8_t)(d == FTQ_LUT_FP16_1024 ? FTQ_LUT_INT8_1024 : FTQ_LUT_FP16_1024);
     };
     /* Accumulates max|v - ref| and max|ref| over one case. */
     struct RelErr {
@@ -3383,6 +3384,155 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
     return 0;
 }
 
+int ep_run_section21d_prec(id<MTLDevice> dev, ftq_metal_ctx *ctx, ftq::ThreadPool &pool) {
+    const uint32_t DR = 64u, DC = 128u, DT = 16u;
+    std::vector<float> wu(DR * DC), wg(DR * DC);
+    for (uint32_t r = 0; r < DR; ++r) {
+        for (uint32_t c = 0; c < DC; ++c) {
+            wu[r * DC + c] = 0.6f * std::sin(float(r * 11u + c * 7u + 1u));
+            wg[r * DC + c] = 0.6f * std::cos(float(r * 13u + c * 5u + 2u));
+        }
+    }
+    ftq_encode_opts eo_a{}, eo_b{};
+    ftq_encode_opts_init(&eo_a);
+    ftq_encode_opts_init(&eo_b);
+    eo_a.quality = FTQ_QUALITY_FAST; eo_a.refine_iters = 2u; eo_a.sign_seed = 0x1111ull;
+    eo_b.quality = FTQ_QUALITY_FAST; eo_b.refine_iters = 2u; eo_b.sign_seed = 0x3333ull;
+    /* Case A & B require up=E2M1 (W8A8-eligible) and gate=FP16_1024 (!W8A8-eligible, FP16-safe). */
+    auto enc_g_same = ftq::encode_f32(wg.data(), DR, DC, FTQ_BPW_3_000, FTQ_FLAG_ROT_IN_128,
+                                      FTQ_QUALITY_FAST, &pool, &eo_a, FTQ_LUT_FP16_1024);
+    auto enc_g_diff = ftq::encode_f32(wg.data(), DR, DC, FTQ_BPW_3_000, FTQ_FLAG_ROT_IN_128,
+                                      FTQ_QUALITY_FAST, &pool, &eo_b, FTQ_LUT_FP16_1024);
+    /* Shape wu so rotated col 0 is ~0 while cols 1..127 carry signal (maximizes W8A8 vs F32/FP16 divergence). */
+    auto tmp_u = ftq::encode_f32(wu.data(), DR, DC, FTQ_BPW_2_000, FTQ_FLAG_ROT_IN_128,
+                                 FTQ_QUALITY_FAST, &pool, &eo_a, FTQ_LUT_E2M1_1024);
+    for (uint32_t r = 0; r < DR; ++r) {
+        wu[r * DC + 0u] = 0.0f;
+        for (uint32_t c = 1u; c < DC; ++c) wu[r * DC + c] = (c & 1u) ? 0.5f : -0.5f;
+        ftq_fwht128_f32(wu.data() + size_t(r) * DC, 1u, tmp_u.signs_in.data(), 0);
+    }
+    auto enc_u = ftq::encode_f32(wu.data(), DR, DC, FTQ_BPW_2_000, FTQ_FLAG_ROT_IN_128,
+                                 FTQ_QUALITY_FAST, &pool, &eo_a, FTQ_LUT_E2M1_1024);
+
+    auto make_2part_tbl = [&](const ftq::OwnedTensor &tu, const ftq::OwnedTensor &tg,
+                              ftq_moe_table **out_tbl) -> int {
+        *out_tbl = nullptr;
+        ftq_tensor tvu = tu.view(), tvg = tg.view();
+        uint64_t bsz_u = 0u, bsz_g = 0u, wu_wr = 0u, wg_wr = 0u;
+        MCHECK(ftq_blob_size(&tvu, &bsz_u) == FTQ_OK && ftq_blob_size(&tvg, &bsz_g) == FTQ_OK, "21d_prec size");
+        const size_t su = size_t((bsz_u + 15ull) & ~15ull), sg = size_t((bsz_g + 15ull) & ~15ull);
+        id<MTLBuffer> bu = [dev newBufferWithLength:2u * su options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bg = [dev newBufferWithLength:2u * sg options:MTLResourceStorageModeShared];
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            MCHECK(ftq_blob_write(&tvu, static_cast<uint8_t *>(bu.contents) + s * su, bsz_u, &wu_wr) == FTQ_OK &&
+                   ftq_blob_write(&tvg, static_cast<uint8_t *>(bg.contents) + s * sg, bsz_g, &wg_wr) == FTQ_OK,
+                   "21d_prec write");
+        }
+        ftq_moe_part_desc pds[2]{};
+        ftq_moe_part_desc_init(&pds[0]); pds[0].base = ftq_buf_mtl((__bridge void *)bu, 0, bu.length); pds[0].stride_bytes = su;
+        ftq_moe_part_desc_init(&pds[1]); pds[1].base = ftq_buf_mtl((__bridge void *)bg, 0, bg.length); pds[1].stride_bytes = sg;
+        ftq_moe_table_desc td{}; ftq_moe_table_desc_init(&td);
+        td.mode = FTQ_MOE_TABLE_STATIC; td.n_slots = 2u; td.n_parts = 2u; td.parts = pds;
+        MCHECK(ftq_moe_table_create(ctx, &td, out_tbl) == FTQ_OK && *out_tbl != nullptr, "21d_prec table");
+        return 0;
+    };
+
+    std::vector<int32_t> h_ids(DT);
+    for (uint32_t t = 0; t < DT; ++t) h_ids[t] = int32_t(t & 1u);
+    std::vector<float> hx(size_t(DT) * DC);
+    for (uint32_t t = 0; t < DT; ++t) {
+        float *xr = hx.data() + size_t(t) * DC;
+        xr[0] = 127.0f;
+        for (uint32_t c = 1u; c < DC; ++c) xr[c] = 0.25f * ((c & 1u) ? 1.0f : -1.0f);
+        ftq_fwht128_f32(xr, 1u, enc_u.signs_in.data(), 0);
+    }
+    id<MTLBuffer> bids = [dev newBufferWithBytes:h_ids.data() length:DT * sizeof(int32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bx   = [dev newBufferWithBytes:hx.data() length:hx.size() * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> by   = [dev newBufferWithLength:size_t(DT) * DR * sizeof(float) options:MTLResourceStorageModeShared];
+
+    ftq_ctx *cctx = nullptr;
+    ftq_cpu_cfg ccfg{}; ftq_cpu_cfg_init(&ccfg);
+    MCHECK(ftq_ctx_create_cpu(&ccfg, &cctx) == FTQ_OK, "21d_prec cpu ctx");
+    auto enc_u_tv = enc_u.view(), enc_gs_tv = enc_g_same.view(), enc_gd_tv = enc_g_diff.view();
+    auto bind_cpu = [&](const ftq_tensor *tv, ftq_weight **out_w) -> int {
+        ftq_weight_bind_desc bd{}; ftq_weight_bind_desc_init(&bd);
+        bd.flags = FTQ_BIND_FROM_HOST_TENSOR; bd.host_tensor = tv;
+        MCHECK(ftq_weight_bind(cctx, &bd, out_w) == FTQ_OK && *out_w != nullptr, "21d_prec cpu bind");
+        return 0;
+    };
+    ftq_weight *cw_u = nullptr, *cw_gs = nullptr, *cw_gd = nullptr;
+    if (bind_cpu(&enc_u_tv, &cw_u) != 0 || bind_cpu(&enc_gs_tv, &cw_gs) != 0 ||
+        bind_cpu(&enc_gd_tv, &cw_gd) != 0) return 1;
+    auto cpu_swiglu_ref = [&](ftq_weight *cw_g, std::vector<float> &out) -> int {
+        std::vector<float> yu(size_t(DT) * DR), yg(size_t(DT) * DR);
+        ftq_cmd ccmd = ftq_cmd_cpu(nullptr, nullptr, 1u, ftq_buf_null());
+        ftq_linear_op lu{}, lg{}; ftq_linear_op_init(&lu); ftq_linear_op_init(&lg);
+        lu.batch = lg.batch = DT;
+        lu.x_dtype = lg.x_dtype = FTQ_DTYPE_F32; lu.y_dtype = lg.y_dtype = FTQ_DTYPE_F32;
+        lu.x = lg.x = ftq_buf_ptr(hx.data(), hx.size() * sizeof(float));
+        lu.y = ftq_buf_ptr(yu.data(), yu.size() * sizeof(float));
+        lg.y = ftq_buf_ptr(yg.data(), yg.size() * sizeof(float));
+        MCHECK(ftq_linear(cctx, &ccmd, cw_u, &lu) == FTQ_OK && ftq_linear(cctx, &ccmd, cw_g, &lg) == FTQ_OK,
+               "21d_prec cpu ref");
+        out.resize(size_t(DT) * DR);
+        for (size_t i = 0; i < out.size(); ++i) out[i] = (yg[i] / (1.0f + std::exp(-yg[i]))) * yu[i];
+        return 0;
+    };
+    std::vector<float> ref_a, ref_b;
+    if (cpu_swiglu_ref(cw_gs, ref_a) != 0 || cpu_swiglu_ref(cw_gd, ref_b) != 0) return 1;
+    ftq_weight_destroy(cw_u); ftq_weight_destroy(cw_gs); ftq_weight_destroy(cw_gd); ftq_ctx_destroy(cctx);
+
+    id<MTLCommandQueue> pq = [dev newCommandQueue];
+    MCHECK(pq != nil, "21d_prec queue");
+    auto run_moe_case = [&](ftq_moe_table *mtbl, uint32_t prec_flags, uint32_t exp_path,
+                            const std::vector<float> &ref, double tol, const char *label) -> int {
+        ftq_epilogue ep{}; ftq_epilogue_init(&ep);
+        ep.glu_op = FTQ_GLU_SWIGLU; ep.gate_proj = ftq_proj(mtbl, 1u);
+        ftq_moe_routed_op rop{}; ftq_moe_routed_op_init(&rop);
+        rop.n_tokens = DT; rop.top_k = 1u; rop.n_x_slots = 1u;
+        rop.prec_flags = prec_flags; rop.epilogue = &ep;
+        rop.ids = ftq_buf_mtl((__bridge void *)bids, 0, bids.length);
+        rop.x = ftq_buf_mtl((__bridge void *)bx, 0, bx.length);
+        rop.y = ftq_buf_mtl((__bridge void *)by, 0, by.length);
+        ftq_op_check_arg mca{}; ftq_op_check_arg_init(&mca, FTQ_OP_MOE_ROUTED);
+        mca.moe_proj = ftq_proj(mtbl, 0u); mca.op_desc = &rop;
+        ftq_op_requirements mrq{}; ftq_op_requirements_init(&mrq);
+        MCHECK(ftq_op_check(ctx, &mca, &mrq) == FTQ_OK && mrq.supported == 1u &&
+               mrq.selected_path == exp_path, label);
+        id<MTLCommandBuffer> cb = [pq commandBuffer];
+        ftq_cmd mcmd{}; ftq_cmd_init(&mcmd, FTQ_BACKEND_METAL);
+        mcmd.stream = (uint64_t)(uintptr_t)(__bridge void *)cb;
+        std::memset(by.contents, 0, by.length);
+        MCHECK(ftq_moe_routed(ctx, &mcmd, ftq_proj(mtbl, 0u), &rop) == FTQ_OK, label);
+        [cb commit]; [cb waitUntilCompleted];
+        MCHECK(cb.status == MTLCommandBufferStatusCompleted, label);
+        const float *got = static_cast<const float *>(by.contents);
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = double(got[i]) - double(ref[i]);
+            num += d * d; den += double(ref[i]) * double(ref[i]);
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-12));
+        if (!(rel <= tol)) {
+            std::fprintf(stderr, "FAIL %s: rel_l2=%.4e > tol=%.4e\n", label, rel, tol);
+        }
+        MCHECK(rel <= tol, label);
+        return 0;
+    };
+
+    ftq_moe_table *mt_a = nullptr, *mt_b = nullptr;
+    if (make_2part_tbl(enc_u, enc_g_same, &mt_a) != 0 || make_2part_tbl(enc_u, enc_g_diff, &mt_b) != 0) return 1;
+    if (run_moe_case(mt_a, FTQ_PREC_ALLOW_W8A8, FTQ_PATH_F32, ref_a, 1e-4,
+                     "21d Case A dual MoE ROT_IN ALLOW_W8A8 only -> harmonized F32") != 0 ||
+        run_moe_case(mt_b, FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16, FTQ_PATH_FP16_MMA, ref_b, 2e-3,
+                     "21d Case B dual MoE different signs_in W8A8|FP16 -> harmonized FP16_MMA") != 0) {
+        ftq_moe_table_destroy(mt_a); ftq_moe_table_destroy(mt_b);
+        return 1;
+    }
+    ftq_moe_table_destroy(mt_a); ftq_moe_table_destroy(mt_b);
+    return 0;
+}
+
 } // namespace
 
 int ftq_test_metal_interop(void) {
@@ -3411,6 +3561,12 @@ int ftq_test_metal_interop(void) {
         if (const char *sec = std::getenv("FTQ_METAL_SECTION")) {
             if (std::strcmp(sec, "15f") == 0) {
                 int rc = ep_run_section15f(dev, ctx);
+                ftq_ctx_destroy(ctx);
+                return rc;
+            }
+            if (std::strcmp(sec, "21d_prec") == 0) {
+                ftq::ThreadPool dpool(2);
+                int rc = ep_run_section21d_prec(dev, ctx, dpool);
                 ftq_ctx_destroy(ctx);
                 return rc;
             }
@@ -6335,6 +6491,9 @@ int ftq_test_metal_interop(void) {
                            "21d ROT_BOTH_128 dual MoE SwiGLU T=16 ALLOW_FP16 op_check reports FTQ_PATH_FP16_MMA");
                     ftq_moe_table_destroy(rmtbl);
                 }
+
+                /* TDD Regression (#144 #1 / #146 #2): General nested dual-MoE dispatch must match harmonized op_check */
+                if (ep_run_section21d_prec(dev, ctx, pool) != 0) return 1;
             }
 
             ftq_weight_destroy(mw_vr);

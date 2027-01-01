@@ -101,8 +101,8 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
         }
         ftq_tensor tv{};
         ftq_format_init(&tv.fmt, c.n, c.k, c.rate);
-        tv.fmt.flags = FTQ_FLAG_ROT_BOTH_128;
-        tv.fmt.lut_kind = c.lut;
+        ftq_format_set_flags(&tv.fmt, FTQ_FLAG_ROT_BOTH_128);
+        ftq_format_set_lut_kind(&tv.fmt, c.lut);
         tv.fmt.scale_kind = FTQ_SCALE_FP16;
         ftq_buffer_sizes sz{};
         CHECK(ftq_encode_sizes(&tv.fmt, nullptr, &sz) == FTQ_OK, "rotated decode sizes");

@@ -232,7 +232,8 @@ class TorchEncodeTests(unittest.TestCase):
             blk = w_f32.reshape(2, 32, 4, 32)
             bmax = blk.abs().amax(dim=(1, 3)).clamp(min=1e-6)
             bscale = (bmax / 448.0).contiguous()
-            w_fp8 = (w_f32 / bscale.repeat_interleave(32, dim=0).repeat_interleave(32, dim=1)).to(torch.float8_e4m3fn)
+            fp8_src = w_f32 / bscale.repeat_interleave(32, dim=0).repeat_interleave(32, dim=1)
+            w_fp8 = (fp8_src.cpu() if self.device.type == "mps" else fp8_src).to(torch.float8_e4m3fn)
             t_fp8 = ftq.encode_torch(w_fp8, bpw=4.0, input_scale=bscale, block_size=(32, 32), device=self.device)
             snr_fp8 = self._snr_db(w_np, t_fp8.decode())
             self.assertGreater(snr_fp8, 21.5, f"FP8 snr={snr_fp8:.2f}")
@@ -257,6 +258,43 @@ class TorchEncodeTests(unittest.TestCase):
         t_nv = ftq.encode_torch(packed, bpw=3.0, input_format="nvfp4", input_scale=sc16, tensor_scale=2.0, device=self.device)
         self.assertEqual(t_nv.shape, (64, 128))
 
+    def test_mps_fp8_cpu_cast_before_device_upload(self):
+        if self.device.type != "mps" or not hasattr(torch, "float8_e4m3fn"):
+            self.skipTest("MPS + float8_e4m3fn regression test")
+        import unittest.mock as mock
+
+        orig_to = torch.Tensor.to
+
+        def guarded_to(tensor, *args, **kwargs):
+            # Reproduce PyTorch < 2.15 MPS rejecting direct float8 -> MPS device transfer.
+            if tensor.is_floating_point() and tensor.element_size() == 1:
+                target_dev = kwargs.get("device", None)
+                for a in args:
+                    if isinstance(a, (torch.device, str)):
+                        target_dev = a
+                if target_dev is not None and torch.device(target_dev).type == "mps":
+                    raise TypeError(
+                        "Trying to convert Float8_e4m3fn to the MPS backend but it does not have support for that dtype."
+                    )
+            return orig_to(tensor, *args, **kwargs)
+
+        w_cpu = torch.randn((16, 32), dtype=torch.float32).clamp(-6.0, 6.0)
+        w_fp8 = w_cpu.to(torch.float8_e4m3fn)
+        bscale = torch.ones((1, 1), dtype=torch.float32) * 0.5
+        packed_nv = torch.full((16, 16), 0x22, dtype=torch.uint8)
+        sc_nv_fp8 = (torch.ones((16, 2), dtype=torch.float32) * 0.5).to(torch.float8_e4m3fn)
+
+        with mock.patch.object(torch.Tensor, "to", guarded_to):
+            t_fp8 = ftq.encode_torch(
+                w_fp8, bpw=4.0, input_scale=bscale, block_size=(16, 32), refine_iters=1, device="mps"
+            )
+            self.assertEqual(t_fp8.shape, (16, 32))
+            t_nv = ftq.encode_torch(
+                packed_nv, bpw=3.0, input_format="nvfp4", input_scale=sc_nv_fp8,
+                tensor_scale=torch.tensor(1.0).to(torch.float8_e4m3fn), refine_iters=1, device="mps",
+            )
+            self.assertEqual(t_nv.shape, (16, 32))
+
     def test_four_luts_odd_shape_custom_lut_and_parity_with_c(self):
         rng = np.random.default_rng(77)
         w_np = rng.standard_normal((50, 70)).astype(np.float32)
@@ -275,9 +313,18 @@ class TorchEncodeTests(unittest.TestCase):
             y_r = w_rec @ x_np
             rel = np.linalg.norm(y_g - y_r) / (np.linalg.norm(y_r) + 1e-12)
             self.assertLess(rel, 1e-4)
-        w_tiny = torch.randn((16, 16), dtype=torch.float32, device=self.device)
+        w_tiny = torch.randn((128, 128), dtype=torch.float32, device=self.device)
+        t_u_e2m1 = ftq.encode_torch(w_tiny, rate_q3=19, hadamard=False, device=self.device)
+        t_u_int8 = ftq.encode_torch(w_tiny, rate_q3=20, hadamard=False, device=self.device)
+        t_rot_lo = ftq.encode_torch(w_tiny, rate_q3=16, hadamard=True, device=self.device)
         t_lo = ftq.encode_torch(w_tiny, bpw=5.375, hadamard=False, device=self.device)
         t_hi = ftq.encode_torch(w_tiny, bpw=5.5, hadamard=False, device=self.device)
+        self.assertEqual(t_u_e2m1.lut_kind, ftq.FTQ_LUT_E2M1_1024)
+        self.assertEqual(t_u_e2m1.fmt.lut_id, ftq.FTQ_LUT_ID_E2M1_P1_UNROT)
+        self.assertEqual(t_u_int8.lut_kind, ftq.FTQ_LUT_INT8_1024)
+        self.assertEqual(t_u_int8.fmt.lut_id, ftq.FTQ_LUT_ID_GAUSS_FIB)
+        self.assertEqual(t_rot_lo.lut_kind, ftq.FTQ_LUT_INT8_1024)
+        self.assertEqual(t_rot_lo.fmt.lut_id, ftq.FTQ_LUT_ID_GAUSS_FIB)
         self.assertEqual(t_lo.lut_kind, ftq.FTQ_LUT_INT8_1024)
         self.assertEqual(t_hi.lut_kind, ftq.FTQ_LUT_FP16_1024)
 
@@ -285,31 +332,36 @@ class TorchEncodeTests(unittest.TestCase):
         rng = np.random.default_rng(123)
         w_np = rng.standard_normal((128, 32)).astype(np.float32)
         w_t = torch.from_numpy(w_np).to(self.device)
-        t_none = ftq.encode_torch(w_t, bpw=2.0, hadamard=False, device=self.device)
-        w_none = t_none.decode()
+        for lk, delta_frac in ((ftq.FTQ_LUT_INT8_1024, 0.02), (ftq.FTQ_LUT_DEFAULT, 0.05)):
+            t_none = ftq.encode_torch(w_t, bpw=2.0, hadamard=False, lut_kind=lk, device=self.device)
+            w_none = t_none.decode()
 
-        for a, c, b, max_ratio in ((1.0, 9.0, 2.7, 0.65), (9.0, 1.0, 2.7, 0.65)):
-            H = np.zeros((32, 32), dtype=np.float32)
-            for i in range(16):
-                H[i, i] = a
-                H[i + 16, i + 16] = c
-                H[i, i + 16] = b
-                H[i + 16, i] = b
-            t_ldlq = ftq.encode_torch(w_t, bpw=2.0, hadamard=False,
-                                      importance=torch.from_numpy(H).to(self.device), device=self.device)
-            w_ldlq = t_ldlq.decode()
-            # Also verify bit-close parity with C++ encoder's reverse-Cholesky LDLQ
-            t_c = ftq.encode(w_np, bpw=2.0, hadamard=False, importance=H)
-            w_c = t_c.decode()
-            e_n = w_np - w_none
-            e_l = w_np - w_ldlq
-            e_c = w_np - w_c
-            pn = float(np.sum((e_n @ H) * e_n))
-            pl = float(np.sum((e_l @ H) * e_l))
-            pc_loss = float(np.sum((e_c @ H) * e_c))
-            self.assertLess(pl, pn * max_ratio, f"(a={a},c={c}): pl={pl:.3f} vs pn={pn:.3f}")
-            self.assertAlmostEqual(pl, pc_loss, delta=0.02 * pn,
-                                   msg=f"GPU vs C++ LDLQ mismatch: pl={pl:.3f}, pc={pc_loss:.3f}")
+            for a, c, b, max_ratio in ((1.0, 9.0, 2.7, 0.65), (9.0, 1.0, 2.7, 0.65)):
+                H = np.zeros((32, 32), dtype=np.float32)
+                for i in range(16):
+                    H[i, i] = a
+                    H[i + 16, i + 16] = c
+                    H[i, i + 16] = b
+                    H[i + 16, i] = b
+                t_ldlq = ftq.encode_torch(
+                    w_t, bpw=2.0, hadamard=False, lut_kind=lk,
+                    importance=torch.from_numpy(H).to(self.device), device=self.device,
+                )
+                w_ldlq = t_ldlq.decode()
+                # Also verify close parity with C++ encoder's reverse-Cholesky LDLQ
+                t_c = ftq.encode(w_np, bpw=2.0, hadamard=False, lut_kind=lk, importance=H)
+                w_c = t_c.decode()
+                e_n = w_np - w_none
+                e_l = w_np - w_ldlq
+                e_c = w_np - w_c
+                pn = float(np.sum((e_n @ H) * e_n))
+                pl = float(np.sum((e_l @ H) * e_l))
+                pc_loss = float(np.sum((e_c @ H) * e_c))
+                self.assertLess(pl, pn * max_ratio, f"(lk={lk},a={a},c={c}): pl={pl:.3f} vs pn={pn:.3f}")
+                self.assertAlmostEqual(
+                    pl, pc_loss, delta=delta_frac * pn,
+                    msg=f"lk={lk} GPU vs C++ LDLQ mismatch: pl={pl:.3f}, pc={pc_loss:.3f}",
+                )
 
     @unittest.skipUnless(HAS_TORCH and triton_available(), "CUDA + Triton not available")
     def test_triton_vs_torch_exact_parity_and_speed(self):
