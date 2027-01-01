@@ -19,7 +19,7 @@ static int verify_dual_fwht_gemv(ftq_ctx *ctx, cudaStream_t stream) {
             ftq_format fmt{};
             ftq_format_init(&fmt, n, k, rate);
             fmt.flags = FTQ_FLAG_ROT_BOTH_128;
-            fmt.lut_kind = rate == 24 ? FTQ_LUT_INT8_1024 : FTQ_LUT_FP16_1024;
+            ftq_format_set_lut_kind(&fmt, rate == 24 ? FTQ_LUT_E2M1_1024 : FTQ_LUT_FP16_1024);
             if (!ftq_cuda_internal::supports_dual_fwht_splitk(prop.major, prop.minor, prop.multiProcessorCount,
                                                        prop.l2CacheSize, fmt)) continue;
             auto st = make_synth_tensor(n, k, rate, fmt.lut_kind, 0.f, -1, 341u + rate);
@@ -27,6 +27,8 @@ static int verify_dual_fwht_gemv(ftq_ctx *ctx, cudaStream_t stream) {
             for (unsigned i = 0; i < in.size(); i++) in[i] = uint8_t(i * 51 + 27);
             for (unsigned i = 0; i < out.size(); i++) out[i] = uint8_t(i * 103 + 9);
             st.view.fmt.flags = fmt.flags;
+            ftq_format_set_lut_kind(&st.view.fmt, fmt.lut_kind);
+            st.view.lut = ftq_builtin_lut_resolve(st.view.fmt.lut_kind, st.view.fmt.lut_id, st.view.fmt.lut_version);
             st.view.signs_in = in.data();
             st.view.signs_out = out.data();
             ftq_weight *weight = nullptr;
@@ -137,16 +139,18 @@ int ftq_test_cuda_gemm_matrix(void) {
         return ftq_weight_get_info(w, &wi) == FTQ_OK && (wi.caps & FTQ_WEIGHT_CAP_W8A8_ELIGIBLE) != 0u;
     };
 
-    const uint8_t lut_kinds[4] = {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_FP16_1024, FTQ_LUT_FP16_512};
+    const uint8_t lut_kinds[5] = {
+        FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_FP16_1024, FTQ_LUT_FP16_512, FTQ_LUT_E2M1_1024
+    };
 
-    /* 1. All 57 rates x 4 LUT kinds on odd-tail unrotated shape 17x19 (plus aligned 32x64 on all 57 rates INT8_1024 + FP16_1024) */
+    /* 1. All 57 rates x 5 LUT kinds on odd-tail unrotated shape 17x19 (plus aligned 32x64 on all 57 rates INT8_1024, FP16_1024, E2M1_1024) */
     for (uint16_t q3 = FTQ_RATE_Q3_MIN; q3 <= FTQ_RATE_Q3_MAX; ++q3) {
-        for (int lk_idx = 0; lk_idx < 4; ++lk_idx) {
+        for (int lk_idx = 0; lk_idx < 5; ++lk_idx) {
             auto st17 = make_synth_tensor(17u, 19u, q3, lut_kinds[lk_idx], 0.0f, -1, 100u + lk_idx);
             if (verify_tensor_cuda_vs_cpu(ctx, st17.view, stream, true) != 0) return 1;
         }
         /* Aligned 32x64 (pc % 32 == 0) covers FullTile=true specializations: NC=32, NC=40 (FB=0..5), NC=0 FB=0, NC=0 FB>0 */
-        for (int lk_idx = 0; lk_idx < 4; lk_idx += 2) {
+        for (int lk_idx : {0, 2, 4}) {
             auto st32 = make_synth_tensor(32u, 64u, q3, lut_kinds[lk_idx], 0.0f, -1, 500u + lk_idx);
             if (verify_tensor_cuda_vs_cpu(ctx, st32.view, stream, false) != 0) return 1;
         }
@@ -290,7 +294,7 @@ int ftq_test_cuda_gemm_matrix(void) {
         ftq_format fmt{};
         ftq_format_init(&fmt, R, C, 32u);
         fmt.flags = FTQ_FLAG_VAR_RATE;
-        fmt.lut_kind = FTQ_LUT_INT8_1024;
+        ftq_format_set_lut_kind(&fmt, FTQ_LUT_INT8_1024);
         fmt.scale_kind = FTQ_SCALE_FP32;
         std::vector<ftq_row_meta> rm(3);
         uint64_t off = 0;
@@ -517,6 +521,8 @@ int ftq_test_cuda_gemm_matrix(void) {
             std::vector<uint8_t> in(cols / 8, 0x5a), out(rows / 8, 0xc3);
             if (!plain) {
                 tv.fmt.flags = FTQ_FLAG_ROT_BOTH_128;
+                ftq_format_set_lut_kind(&tv.fmt, tv.fmt.lut_kind);
+                tv.lut = ftq_builtin_lut_resolve(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version);
                 tv.signs_in = in.data();
                 tv.signs_out = out.data();
             } else if (q3 == 32) {
@@ -682,7 +688,7 @@ int ftq_test_cuda_gemm_matrix(void) {
             ftq_format fmt{};
             ftq_format_init(&fmt, R, C, 32u);
             fmt.flags = FTQ_FLAG_VAR_RATE;
-            fmt.lut_kind = FTQ_LUT_INT8_1024;
+            ftq_format_set_lut_kind(&fmt, FTQ_LUT_INT8_1024);
             fmt.scale_kind = FTQ_SCALE_FP16;
             std::vector<ftq_row_meta> rm(3);
             uint64_t off = 0;
@@ -734,7 +740,8 @@ int ftq_test_cuda_gemm_matrix(void) {
             }
 
             const bool expect_elig =
-                (tv.fmt.lut_kind == FTQ_LUT_INT8_1024 || tv.fmt.lut_kind == FTQ_LUT_INT8_512) &&
+                (tv.fmt.lut_kind == FTQ_LUT_INT8_1024 || tv.fmt.lut_kind == FTQ_LUT_INT8_512 ||
+                 tv.fmt.lut_kind == FTQ_LUT_E2M1_1024) &&
                 std::fabs(tv.fmt.fine_delta - 0.1f) > 1e-4f;
             if (expect_elig && !(tv.fmt.flags & FTQ_FLAG_VAR_RATE)) {
                 CCHECK(is_w8a8_elig(ct), tag);
@@ -915,8 +922,8 @@ int ftq_test_cuda_gemm_matrix(void) {
             for (size_t i = 0; i < W128.size(); ++i)
                 W128[i] = 0.38f * std::sin(float(i * 11 + 3)) + 0.17f * std::cos(float(i * 5 + 7));
             for (uint16_t q3 : w8_rates) {
-                for (uint8_t lk : {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512}) {
-                    if (lk == FTQ_LUT_INT8_512 && q3 != 16u && q3 != 32u) continue;
+                for (uint8_t lk : {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_E2M1_1024}) {
+                    if (lk != FTQ_LUT_INT8_1024 && q3 != 16u && q3 != 32u) continue;
                     auto enc = ftq::encode_f32(W128.data(), 128u, 128u, q3, 0u, FTQ_QUALITY_FAST,
                                                &pool, &eo, lk, FTQ_SCALE_FP16);
                     for (uint32_t bm : w8_batches) {
@@ -977,6 +984,7 @@ int ftq_test_cuda_gemm_matrix(void) {
         ftq_tensor w{};
         ftq_format_init(&w.fmt, rows, cols, 16u);
         w.fmt.flags = FTQ_FLAG_ROT_IN_128;
+        ftq_format_set_lut_kind(&w.fmt, w.fmt.lut_kind);
         w.fmt.scale_kind = FTQ_SCALE_FP32;
         std::vector<uint8_t> payload(rows * padded_cols / 4u, 85u), signs(padded_cols / 8u, 0u);
         if (cols > 128u) {

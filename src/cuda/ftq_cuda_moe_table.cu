@@ -914,6 +914,15 @@ static ftq_status build_moe_table_part(
         std::vector<uint32_t> ovf_slots;
         std::vector<unsigned> ovf_rows_v, ovf_cols_v;
 #endif
+        struct CustomLutDedupEntry {
+            uint8_t lut_kind = 0u;
+            std::vector<uint8_t> raw;
+            ftq_internal::PairLutF32 pr_lut{};
+            const float2 *precise = nullptr;
+            const uint32_t *lut_h2 = nullptr;
+            const uint16_t *lut_i8 = nullptr;
+        };
+        std::vector<CustomLutDedupEntry> custom_lut_dedup;
         size_t total_fp16_scales = 0u;
         uint64_t running_off_u64 = 0ull;
         bool all_sin_present = (n_slots > 0u);
@@ -955,8 +964,7 @@ static ftq_status build_moe_table_part(
                 : avail_bytes;
             FTQ_RETURN_IF_ERROR(ftq_internal::parse_blob_header_bounded(
                 hdr_ptr, hdr_bound, &lay));
-            if ((lay.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-                ftq_internal::is_lut_e2m1(lay.fmt.lut_kind)) {
+            if ((lay.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
                 return FTQ_ERROR_UNSUPPORTED;
             }
             if ((lay.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
@@ -1054,34 +1062,59 @@ static ftq_status build_moe_table_part(
                 if (!lb || lay.lut_bytes != lb) return FTQ_ERROR_CORRUPT;
                 h_custom_buf.reset(new(std::nothrow) uint8_t[lb]);
                 if (!h_custom_buf) return FTQ_ERROR_OUT_OF_MEMORY;
+#ifdef FTQ_TEST_COUNTERS
+                ftq_test_add(FTQ_TEST_DOWNLOAD, lb);
+#endif
                 FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_custom_buf.get(), d_blob + lay.lut_offset, lb, cudaMemcpyDeviceToHost));
-                if (ftq_internal::is_lut_int8(lay.fmt.lut_kind)) {
-                    const int8_t *p = reinterpret_cast<const int8_t *>(h_custom_buf.get());
-                    for (size_t i = 0; i < lb; ++i) if (p[i] < 0) return FTQ_ERROR_CORRUPT;
-                } else {
-                    for (size_t i = 0; i < lb; i += 2) {
-                        float v = ftq_internal::fp16_to_fp32(ftq_internal::load_le16(h_custom_buf.get() + i));
-                        if (!std::isfinite(v)) return FTQ_ERROR_CORRUPT;
+                FTQ_RETURN_IF_ERROR(validate_custom_lut_host(lay.fmt.lut_kind, h_custom_buf.get(), lb));
+                h_custom_ptr = h_custom_buf.get();
+
+                const CustomLutDedupEntry *hit = nullptr;
+                for (const auto &ce : custom_lut_dedup) {
+                    if (ce.lut_kind == lay.fmt.lut_kind && ce.raw.size() == lb &&
+                        std::memcmp(ce.raw.data(), h_custom_ptr, lb) == 0) {
+                        hit = &ce;
+                        break;
                     }
                 }
-                h_custom_ptr = h_custom_buf.get();
-                ftq_internal::resolve_lut_f32_from_raw(lay.fmt.lut_kind, h_custom_ptr, pr_lut);
-                float2 pairs[FTQ_LUT_MAX_ENTRIES];
-                for (unsigned i = 0; i < pr_lut.entries; ++i) pairs[i] = {pr_lut.a[i], pr_lut.b[i]};
-                Buffer<float2> pbuf; FTQ_RETURN_IF_ERROR(pbuf.upload(pairs, pr_lut.entries));
-                w.precise = pbuf.p; tbl->custom_precise_bufs.push_back(std::move(pbuf));
-                uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], h2_e = 0u;
-                ftq_internal::resolve_lut_half2_u32(lay.fmt.lut_kind, h_custom_ptr, lut_h2, &h2_e);
-                Buffer<uint32_t> hbuf; FTQ_RETURN_IF_ERROR(hbuf.upload(lut_h2, h2_e));
-                w.lut_h2 = hbuf.p; tbl->custom_lut_h2_bufs.push_back(std::move(hbuf));
-                uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES]; uint32_t i8_e = 0u;
-                FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(lay.fmt.lut_kind, lay.fmt.lut_id, lay.fmt.lut_version, h_custom_ptr, lut_i8, &i8_e));
-                if (i8_e > 0u) {
-                    Buffer<uint16_t> ibuf; FTQ_RETURN_IF_ERROR(ibuf.upload(lut_i8, i8_e));
-                    w.lut_i8 = ibuf.p; tbl->custom_lut_i8_bufs.push_back(std::move(ibuf));
+                if (hit) {
+                    pr_lut = hit->pr_lut;
+                    w.precise = hit->precise;
+                    w.lut_h2 = hit->lut_h2;
+                    w.lut_i8 = hit->lut_i8;
+                    w.lut_shift = pr_lut.shift;
+                    w.lut_mask = pr_lut.mask;
+                } else {
+                    ftq_internal::resolve_lut_f32_from_raw(
+                        lay.fmt.lut_kind, h_custom_ptr, pr_lut, lay.fmt.lut_id, lay.fmt.lut_version);
+                    float2 pairs[FTQ_LUT_MAX_ENTRIES];
+                    for (unsigned i = 0; i < pr_lut.entries; ++i) pairs[i] = {pr_lut.a[i], pr_lut.b[i]};
+                    Buffer<float2> pbuf; FTQ_RETURN_IF_ERROR(pbuf.upload(pairs, pr_lut.entries));
+                    w.precise = pbuf.p; tbl->custom_precise_bufs.push_back(std::move(pbuf));
+                    uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], h2_e = 0u;
+                    ftq_internal::resolve_lut_half2_u32(
+                        lay.fmt.lut_kind, h_custom_ptr, lut_h2, &h2_e, lay.fmt.lut_id, lay.fmt.lut_version);
+                    Buffer<uint32_t> hbuf; FTQ_RETURN_IF_ERROR(hbuf.upload(lut_h2, h2_e));
+                    w.lut_h2 = hbuf.p; tbl->custom_lut_h2_bufs.push_back(std::move(hbuf));
+                    uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES]; uint32_t i8_e = 0u;
+                    FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(
+                        lay.fmt.lut_kind, lay.fmt.lut_id, lay.fmt.lut_version, h_custom_ptr, lut_i8, &i8_e));
+                    if (i8_e > 0u) {
+                        Buffer<uint16_t> ibuf; FTQ_RETURN_IF_ERROR(ibuf.upload(lut_i8, i8_e));
+                        w.lut_i8 = ibuf.p; tbl->custom_lut_i8_bufs.push_back(std::move(ibuf));
+                    }
+                    w.lut_shift = pr_lut.shift;
+                    w.lut_mask = pr_lut.mask;
+
+                    CustomLutDedupEntry ce{};
+                    ce.lut_kind = lay.fmt.lut_kind;
+                    ce.raw.assign(h_custom_buf.get(), h_custom_buf.get() + lb);
+                    ce.pr_lut = pr_lut;
+                    ce.precise = w.precise;
+                    ce.lut_h2 = w.lut_h2;
+                    ce.lut_i8 = w.lut_i8;
+                    custom_lut_dedup.push_back(std::move(ce));
                 }
-                w.lut_shift = pr_lut.shift;
-                w.lut_mask = pr_lut.mask;
             } else {
                 const BuiltinLutCacheEntry *be = nullptr;
                 FTQ_RETURN_IF_ERROR(get_builtin_lut_entry(ctx, lay.fmt.lut_kind, lay.fmt.lut_id, lay.fmt.lut_version, &be));
@@ -1091,7 +1124,12 @@ static ftq_status build_moe_table_part(
                 w.lut_i8 = be->lut_i8_u16.p;
                 w.lut_shift = be->lut_shift;
                 w.lut_mask = be->lut_mask;
-                ftq_internal::resolve_lut_f32_from_raw(lay.fmt.lut_kind, nullptr, pr_lut);
+                if (const auto *bl = ftq_internal::builtin_pair_lut(lay.fmt.lut_kind, lay.fmt.lut_id, lay.fmt.lut_version)) {
+                    pr_lut = *bl;
+                } else {
+                    ftq_internal::resolve_lut_f32_from_raw(
+                        lay.fmt.lut_kind, nullptr, pr_lut, lay.fmt.lut_id, lay.fmt.lut_version);
+                }
             }
 
             float slot_max_abs_w = 0.0f;
@@ -1324,8 +1362,7 @@ ftq_status cuda_moe_table_create(::ftq_cuda_ctx *ctx, const ftq_moe_table_desc *
         const uint8_t *hdrs = desc->host_headers64
             ? (desc->host_headers64 + (size_t(p) * size_t(desc->n_slots)) * FTQ1_WIRE_HEADER_SIZE)
             : nullptr;
-        if ((pd.cls.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-            (pd.cls.rows != 0u && ftq_internal::is_lut_e2m1(pd.cls.lut_kind))) {
+        if ((pd.cls.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
             return FTQ_ERROR_UNSUPPORTED;
         }
         const ftq_moe_class_desc *exp_cls = (pd.cls.rows != 0u) ? &pd.cls : nullptr;

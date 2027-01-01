@@ -48,13 +48,12 @@ inline int build_exact_tensor(
     ftq_format fmt{};
     ftq_format_init(&fmt, R, C, rate_q3);
     fmt.flags = flags;
-    fmt.lut_kind = lut_kind;
+    ftq_format_set_lut_kind(&fmt, lut_kind);
     fmt.scale_kind = FTQ_SCALE_FP32;
     if (fine_delta_override > 0.0f) fmt.fine_delta = fine_delta_override;
     if (custom_lut_vals) {
         fmt.flags |= FTQ_FLAG_CUSTOM_LUT;
-        fmt.lut_id = FTQ_LUT_ID_CUSTOM;
-        fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+        ftq_format_set_lut_kind(&fmt, lut_kind);
     }
 
     ftq_buffer_sizes sz{};

@@ -641,7 +641,7 @@ int ftq_test_cuda_core(void) {
     std::vector<float> W, x;
     ftq_test::make_bench_data(R, C, W, x);
 
-    /* 7. CUDA GPU bit-exact decode, dequant_i8 & GEMV 4-LUT matrix (including 17x19 nc=32 & off-grid fallback) */
+    /* 7. CUDA GPU bit-exact decode, dequant_i8 & GEMV 5-LUT matrix (including 17x19 nc=32 & off-grid fallback) */
     {
         ftq_ctx *cctx = nullptr;
         CHECK(ftq_ctx_create_cuda(0, &cctx) == FTQ_OK, "ftq_ctx_create_cuda");
@@ -649,13 +649,19 @@ int ftq_test_cuda_core(void) {
         ftq_ctx_info_init(&cinfo);
         CHECK(ftq_ctx_get_info(cctx, &cinfo) == FTQ_OK, "ctx_get_info");
         printf("[INFO] CUDA GPU: %s\n", cinfo.device_name);
-        const uint16_t crates[] = { 8, 16, 20, 24, 32, 40, 48, 64 };
+        const uint16_t crates[] = { 8, 16, 20, 24, 18, 32, 40, 48, 64, 28 };
         for (size_t ri_idx = 0; ri_idx < sizeof(crates) / sizeof(crates[0]); ++ri_idx) {
             uint16_t q3 = crates[ri_idx];
-            uint8_t lk = (uint8_t)(ri_idx & 3u); /* truly cycles all 4 LUT kinds */
-            uint32_t flg = (q3 == 20u) ? FTQ_FLAG_ROT_IN_128 : (q3 == 24u ? FTQ_FLAG_ROT_OUT_128 : ((q3 == 8u || q3 == 16u || q3 == 32u) ? 0u : FTQ_FLAG_ROT_BOTH_128));
-            uint32_t cR = (q3 == 8u) ? 50u : ((q3 == 16u || q3 == 32u) ? 17u : R);
-            uint32_t cC = (q3 == 8u) ? 70u : ((q3 == 16u || q3 == 32u) ? 19u : C);
+            uint8_t lk = uint8_t(ri_idx % 5u); /* cycles all 5 LUT kinds across unrotated + rotated */
+            uint32_t flg = (q3 == 20u)
+                               ? FTQ_FLAG_ROT_IN_128
+                               : (q3 == 24u
+                                      ? FTQ_FLAG_ROT_OUT_128
+                                      : ((q3 == 8u || q3 == 16u || q3 == 18u || q3 == 32u)
+                                             ? 0u
+                                             : FTQ_FLAG_ROT_BOTH_128));
+            uint32_t cR = (q3 == 8u) ? 50u : ((q3 == 16u || q3 == 18u || q3 == 32u) ? 17u : R);
+            uint32_t cC = (q3 == 8u) ? 70u : ((q3 == 16u || q3 == 18u || q3 == 32u) ? 19u : C);
             auto enc = ftq::encode_f32(W.data(), cR, cC, q3, flg, FTQ_QUALITY_FAST, &pool, &fast_eo, lk);
             auto tv = enc.view();
             ftq_weight *ct = nullptr;

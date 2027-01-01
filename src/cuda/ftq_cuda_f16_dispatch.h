@@ -10,7 +10,8 @@ namespace ftq_cuda_internal {
 
 constexpr bool supports_dual_fwht_splitk(
     int major, int minor, unsigned sm_count, int l2_bytes, const ftq_format &fmt) {
-    const bool lut1024 = fmt.lut_kind == FTQ_LUT_INT8_1024 || fmt.lut_kind == FTQ_LUT_FP16_1024;
+    const bool lut1024 = fmt.lut_kind == FTQ_LUT_INT8_1024 || fmt.lut_kind == FTQ_LUT_FP16_1024 ||
+                         fmt.lut_kind == FTQ_LUT_E2M1_1024;
     const bool ada = major == 8 && minor == 9 && sm_count == 128u && l2_bytes == (72 << 20);
     const bool blackwell = major == 12 && minor == 0 && sm_count == 188u && l2_bytes == (128 << 20);
     return (ada || blackwell) &&
@@ -103,8 +104,9 @@ constexpr unsigned dual_fwht_splits(
 // without a transform and reduce directly to half. Only admit measured shapes.
 constexpr unsigned plain_gemv_planes(
     int major, int minor, unsigned sm_count, int l2_bytes, const ftq_format &fmt) {
+    const bool plain_lut = fmt.lut_kind == FTQ_LUT_FP16_1024 || fmt.lut_kind == FTQ_LUT_E2M1_1024;
     if (major != 8 || minor != 9 || sm_count != 128 || l2_bytes != 72 * 1024 * 1024 ||
-        fmt.lut_kind != FTQ_LUT_FP16_1024 || (fmt.flags & ~FTQ_FLAG_CUSTOM_LUT) ||
+        !plain_lut || (fmt.flags & ~FTQ_FLAG_CUSTOM_LUT) ||
         (fmt.rate_q3 != 24 && fmt.rate_q3 != 32)) return 0;
     const bool wide = fmt.cols == 2560 && fmt.rows == 9728;
     if (!wide && !(fmt.rows == 2560 && (fmt.cols == 4096 || fmt.cols == 9728))) return 0;

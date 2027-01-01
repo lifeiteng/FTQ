@@ -2135,6 +2135,41 @@ static __device__ __forceinline__ void fp16_row_scale_from_amax(
     inv_out = ldexpf(1.0f, -e);
 }
 
+constexpr int builtin_lut_cache_index(uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version) {
+    if (lut_version != FTQ_LUT_VER_V1) return -1;
+    if (lut_kind <= FTQ_LUT_FP16_512) {
+        return (lut_id == FTQ_LUT_ID_GAUSS_FIB) ? int(lut_kind) : -1;
+    }
+    if (lut_kind == FTQ_LUT_E2M1_1024 &&
+        lut_id >= FTQ_LUT_ID_GAUSS_FIB && lut_id <= FTQ_LUT_ID_E2M1_P1_ROT_LO) {
+        return 4 + int(lut_id - FTQ_LUT_ID_GAUSS_FIB);
+    }
+    return -1;
+}
+
+inline ftq_status validate_custom_lut_host(uint8_t lut_kind, const uint8_t *raw, size_t lb) {
+    const size_t expected_lb = ftq_lut_byte_size(lut_kind);
+    if (!raw || expected_lb == 0u || lb != expected_lb) return FTQ_ERROR_CORRUPT;
+    if (ftq_internal::is_lut_e2m1(lut_kind)) {
+        for (size_t i = 0u; i < lb; ++i) {
+            if ((raw[i] & 0x88u) != 0u) return FTQ_ERROR_CORRUPT;
+        }
+        return FTQ_OK;
+    }
+    if (ftq_internal::is_lut_int8(lut_kind)) {
+        const int8_t *p = reinterpret_cast<const int8_t *>(raw);
+        for (size_t i = 0u; i < lb; ++i) {
+            if (p[i] < 0) return FTQ_ERROR_CORRUPT;
+        }
+        return FTQ_OK;
+    }
+    for (size_t i = 0u; i < lb; i += 2u) {
+        float v = ftq_internal::fp16_to_fp32(ftq_internal::load_le16(raw + i));
+        if (!std::isfinite(v)) return FTQ_ERROR_CORRUPT;
+    }
+    return FTQ_OK;
+}
+
 struct BuiltinLutCacheEntry {
     uint8_t lut_kind = 0u;
     uint16_t lut_id = 0u;

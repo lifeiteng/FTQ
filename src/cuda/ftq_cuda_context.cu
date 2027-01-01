@@ -68,7 +68,7 @@ namespace ftq_cuda_internal {
 ftq_status resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
                               const void *custom_lut, uint16_t out[FTQ_LUT_MAX_ENTRIES],
                               uint32_t *out_entries) {
-    if (!ftq_internal::is_lut_int8(lut_kind)) {
+    if (!ftq_internal::is_lut_dyadic_i8_grid(lut_kind)) {
         if (out_entries) *out_entries = 0u;
         return FTQ_OK;
     }
@@ -78,11 +78,21 @@ ftq_status resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_ve
 #ifdef FTQ_TEST_COUNTERS
     ftq_test_add(FTQ_TEST_LUT, 1);
 #endif
-    const int8_t *p = static_cast<const int8_t *>(src);
-    for (uint32_t m = 0u; m < M; ++m) {
-        int qa = p[2u * m + 0u]; if (qa < 0) qa = -qa; if (qa > 127) qa = 127;
-        int qb = p[2u * m + 1u]; if (qb < 0) qb = -qb; if (qb > 127) qb = 127;
-        out[m] = uint16_t(uint8_t(qa)) | (uint16_t(uint8_t(qb)) << 8);
+    if (ftq_internal::is_lut_e2m1(lut_kind)) {
+        const uint8_t *p = static_cast<const uint8_t *>(src);
+        for (uint32_t m = 0u; m < M; ++m) {
+            const uint8_t b = p[m];
+            const uint8_t qa = uint8_t(ftq_internal::kE2M1DyadicLevelsI8[b & 7u]);
+            const uint8_t qb = uint8_t(ftq_internal::kE2M1DyadicLevelsI8[(b >> 4u) & 7u]);
+            out[m] = uint16_t(qa) | (uint16_t(qb) << 8u);
+        }
+    } else {
+        const int8_t *p = static_cast<const int8_t *>(src);
+        for (uint32_t m = 0u; m < M; ++m) {
+            int qa = p[2u * m + 0u]; if (qa < 0) qa = -qa; if (qa > 127) qa = 127;
+            int qb = p[2u * m + 1u]; if (qb < 0) qb = -qb; if (qb > 127) qb = 127;
+            out[m] = uint16_t(uint8_t(qa)) | (uint16_t(uint8_t(qb)) << 8u);
+        }
     }
     if (out_entries) *out_entries = M;
     return FTQ_OK;
@@ -293,19 +303,57 @@ bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &precise, const TileRowR
         if (!std::isfinite(precise.a[i]) || !std::isfinite(precise.b[i])) return false;
         max_lut = std::max(max_lut, std::max(std::fabs(precise.a[i]), std::fabs(precise.b[i])));
     }
+    if (max_lut > 65504.0f) return false;
+    const uint16_t max_lut_bits = ftq_internal::fp32_to_fp16(max_lut);
+    if ((max_lut_bits & 0x7C00u) == 0x7C00u) return false;
+    const float max_lut_h = ftq_internal::fp16_to_fp32(max_lut_bits);
+
     float max_abs_w = 0.0f;
     bool safe = true;
+    auto is_f16_inf = [](uint16_t bits) constexpr -> bool {
+        return (bits & 0x7C00u) == 0x7C00u;
+    };
     auto row_safe = [&](const TileRowRate &r) -> bool {
         if (r.fine_bits == 0u || r.fine_delta == 0.0f) {
-            max_abs_w = std::max(max_abs_w, max_lut);
+            max_abs_w = std::max(max_abs_w, std::max(max_lut, max_lut_h));
             return max_lut <= 65504.0f;
         }
         if (!std::isfinite(r.fine_delta) || r.fine_delta < 6.103515625e-5f || r.fine_delta > 65504.0f) return false;
-        float half_range = 0.5f * float((1u << r.fine_bits) - 1u);
-        float max_w = max_lut + half_range * r.fine_delta;
-        if (!std::isfinite(max_w)) return false;
-        max_abs_w = std::max(max_abs_w, max_w);
-        return max_w <= 65504.0f;
+        const uint16_t h_delta_bits = ftq_internal::fp32_to_fp16(r.fine_delta);
+        if (is_f16_inf(h_delta_bits) || (h_delta_bits & 0x7FFFu) < 0x0400u) return false;
+        const float h_delta = ftq_internal::fp16_to_fp32(h_delta_bits);
+        const float max_c = float((1u << r.fine_bits) - 1u);
+        const float half_range = 0.5f * max_c;
+
+        const uint16_t bias_mag_bits = ftq_internal::fp32_to_fp16(half_range * r.fine_delta);
+        const uint16_t fine_prod_bits = ftq_internal::fp32_to_fp16(half_range * h_delta);
+        if (is_f16_inf(bias_mag_bits) || is_f16_inf(fine_prod_bits)) return false;
+        const float bias_mag_h = ftq_internal::fp16_to_fp32(bias_mag_bits);
+        const float fine_prod_h = ftq_internal::fp16_to_fp32(fine_prod_bits);
+
+        const float max_w_f32 = max_lut + half_range * r.fine_delta;
+        if (!std::isfinite(max_w_f32) || max_w_f32 > 65504.0f) return false;
+
+        const uint16_t p1_bits = ftq_internal::fp32_to_fp16(std::fma(r.fine_delta, half_range, max_lut_h));
+        const uint16_t p2_bits = ftq_internal::fp32_to_fp16(max_lut_h + bias_mag_h);
+        const uint16_t p2b_bits = ftq_internal::fp32_to_fp16(max_lut_h + fine_prod_h);
+        const uint16_t sh_pos_bits = ftq_internal::fp32_to_fp16(max_lut_h - bias_mag_h);
+        if (is_f16_inf(p1_bits) || is_f16_inf(p2_bits) || is_f16_inf(p2b_bits) || is_f16_inf(sh_pos_bits)) {
+            return false;
+        }
+        const float sh_pos_h = ftq_internal::fp16_to_fp32(sh_pos_bits);
+        const uint16_t p3_bits = ftq_internal::fp32_to_fp16(std::fma(max_c, h_delta, sh_pos_h));
+        const uint16_t fused_h_bits = ftq_internal::fp32_to_fp16(std::fma(half_range, h_delta, max_lut_h));
+        if (is_f16_inf(p3_bits) || is_f16_inf(fused_h_bits)) return false;
+
+        float row_max = max_w_f32;
+        row_max = std::max(row_max, ftq_internal::fp16_to_fp32(p1_bits & 0x7FFFu));
+        row_max = std::max(row_max, ftq_internal::fp16_to_fp32(p2_bits & 0x7FFFu));
+        row_max = std::max(row_max, ftq_internal::fp16_to_fp32(p2b_bits & 0x7FFFu));
+        row_max = std::max(row_max, ftq_internal::fp16_to_fp32(p3_bits & 0x7FFFu));
+        row_max = std::max(row_max, ftq_internal::fp16_to_fp32(fused_h_bits & 0x7FFFu));
+        max_abs_w = std::max(max_abs_w, row_max);
+        return row_max <= 65504.0f;
     };
     if (rates) {
         for (unsigned r = 0; r < nr; ++r) {
@@ -345,26 +393,40 @@ ftq_status ensure_builtin_lut_cache(ftq_cuda_ctx *ctx) {
     if (!ctx) return FTQ_ERROR_INVALID_ARG;
     std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
     if (ctx->builtin_luts.empty()) {
-        static constexpr uint8_t kKinds[4] = {
-            FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_FP16_1024, FTQ_LUT_FP16_512
+        struct BuiltinSpec {
+            uint8_t kind;
+            uint16_t id;
+        };
+        static constexpr BuiltinSpec kSpecs[10] = {
+            {FTQ_LUT_INT8_1024, FTQ_LUT_ID_GAUSS_FIB},
+            {FTQ_LUT_INT8_512,  FTQ_LUT_ID_GAUSS_FIB},
+            {FTQ_LUT_FP16_1024, FTQ_LUT_ID_GAUSS_FIB},
+            {FTQ_LUT_FP16_512,  FTQ_LUT_ID_GAUSS_FIB},
+            {FTQ_LUT_E2M1_1024, FTQ_LUT_ID_GAUSS_FIB},
+            {FTQ_LUT_E2M1_1024, FTQ_LUT_ID_E2M1_S150},
+            {FTQ_LUT_E2M1_1024, FTQ_LUT_ID_E2M1_R165},
+            {FTQ_LUT_E2M1_1024, FTQ_LUT_ID_E2M1_P1_ROT},
+            {FTQ_LUT_E2M1_1024, FTQ_LUT_ID_E2M1_P1_UNROT},
+            {FTQ_LUT_E2M1_1024, FTQ_LUT_ID_E2M1_P1_ROT_LO},
         };
         std::vector<std::shared_ptr<BuiltinLutCacheEntry>> created;
-        created.reserve(4);
-        for (uint32_t k = 0; k < 4u; ++k) {
-            uint8_t lk = kKinds[k];
-            const void *raw = ftq_builtin_lut_resolve(lk, FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1);
+        created.reserve(10);
+        for (uint32_t k = 0; k < 10u; ++k) {
+            const uint8_t lk = kSpecs[k].kind;
+            const uint16_t lid = kSpecs[k].id;
+            const void *raw = ftq_builtin_lut_resolve(lk, lid, FTQ_LUT_VER_V1);
             if (!raw) return FTQ_ERROR_UNSUPPORTED;
             std::shared_ptr<BuiltinLutCacheEntry> e(new(std::nothrow) BuiltinLutCacheEntry{});
             if (!e) return FTQ_ERROR_OUT_OF_MEMORY;
             e->lut_kind = lk;
-            e->lut_id = FTQ_LUT_ID_GAUSS_FIB;
+            e->lut_id = lid;
             e->lut_version = FTQ_LUT_VER_V1;
             ftq_internal::PairLutF32 pr{};
-            ftq_internal::resolve_lut_f32_from_raw(lk, raw, pr);
+            ftq_internal::resolve_lut_f32_from_raw(lk, raw, pr, lid, FTQ_LUT_VER_V1);
             e->entries = pr.entries;
             e->lut_shift = pr.shift;
             e->lut_mask = pr.mask;
-            e->max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(lk, FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1, raw);
+            e->max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(lk, lid, FTQ_LUT_VER_V1, raw);
             float mx = 0.0f;
             float2 pairs[FTQ_LUT_MAX_ENTRIES];
             for (uint32_t i = 0; i < pr.entries; ++i) {
@@ -374,11 +436,11 @@ ftq_status ensure_builtin_lut_cache(ftq_cuda_ctx *ctx) {
             e->max_lut_f32 = mx;
             FTQ_RETURN_IF_ERROR(e->precise.upload(pairs, pr.entries));
             uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], h2_entries = 0u;
-            ftq_internal::resolve_lut_half2_u32(lk, raw, lut_h2, &h2_entries);
+            ftq_internal::resolve_lut_half2_u32(lk, raw, lut_h2, &h2_entries, lid, FTQ_LUT_VER_V1);
             FTQ_RETURN_IF_ERROR(e->lut_h2.upload(lut_h2, h2_entries));
             uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
             uint32_t i8_entries = 0u;
-            FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(lk, FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1, raw, lut_i8, &i8_entries));
+            FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(lk, lid, FTQ_LUT_VER_V1, raw, lut_i8, &i8_entries));
             if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(e->lut_i8_u16.upload(lut_i8, i8_entries));
             created.push_back(std::move(e));
         }
@@ -389,12 +451,13 @@ ftq_status ensure_builtin_lut_cache(ftq_cuda_ctx *ctx) {
 }
 
 ftq_status get_builtin_lut_entry(ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version,
-                                        const BuiltinLutCacheEntry **out_entry) {
+                                 const BuiltinLutCacheEntry **out_entry) {
     *out_entry = nullptr;
-    if (lut_id != FTQ_LUT_ID_GAUSS_FIB || lut_version != FTQ_LUT_VER_V1 || lut_kind > 3u) return FTQ_OK;
+    const int idx = builtin_lut_cache_index(lut_kind, lut_id, lut_version);
+    if (idx < 0) return FTQ_OK;
     FTQ_RETURN_IF_ERROR(ensure_builtin_lut_cache(ctx));
     std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
-    *out_entry = ctx->builtin_luts[lut_kind].get();
+    *out_entry = ctx->builtin_luts[size_t(idx)].get();
     return FTQ_OK;
 }
 
@@ -402,13 +465,14 @@ ftq_status get_builtin_lut_entry_nocapture(ftq_cuda_ctx *ctx, uint8_t lut_kind, 
                                            cudaStream_t stream, const BuiltinLutCacheEntry **out_entry) {
     if (!out_entry) return FTQ_ERROR_INVALID_ARG;
     *out_entry = nullptr;
-    if (!ctx || lut_id != FTQ_LUT_ID_GAUSS_FIB || lut_version != FTQ_LUT_VER_V1 || lut_kind > 3u) {
+    const int idx = builtin_lut_cache_index(lut_kind, lut_id, lut_version);
+    if (!ctx || idx < 0) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     {
         std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
         if (!ctx->builtin_luts.empty()) {
-            *out_entry = ctx->builtin_luts[lut_kind].get();
+            *out_entry = ctx->builtin_luts[size_t(idx)].get();
             return *out_entry ? FTQ_OK : FTQ_ERROR_UNSUPPORTED;
         }
     }
@@ -420,17 +484,18 @@ ftq_status get_builtin_lut_entry_nocapture(ftq_cuda_ctx *ctx, uint8_t lut_kind, 
     }
     FTQ_RETURN_IF_ERROR(ensure_builtin_lut_cache(ctx));
     std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
-    *out_entry = ctx->builtin_luts[lut_kind].get();
+    *out_entry = ctx->builtin_luts[size_t(idx)].get();
     return *out_entry ? FTQ_OK : FTQ_ERROR_UNSUPPORTED;
 }
 
 ftq_status get_builtin_lut_entry_shared(ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version,
                                         std::shared_ptr<const BuiltinLutCacheEntry> *out_entry) {
     out_entry->reset();
-    if (lut_id != FTQ_LUT_ID_GAUSS_FIB || lut_version != FTQ_LUT_VER_V1 || lut_kind > 3u) return FTQ_OK;
+    const int idx = builtin_lut_cache_index(lut_kind, lut_id, lut_version);
+    if (idx < 0) return FTQ_OK;
     FTQ_RETURN_IF_ERROR(ensure_builtin_lut_cache(ctx));
     std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
-    *out_entry = ctx->builtin_luts[lut_kind];
+    *out_entry = ctx->builtin_luts[size_t(idx)];
     return FTQ_OK;
 }
 
@@ -453,7 +518,7 @@ static ftq_status populate_tensor_luts(ftq_cuda_ctx *ctx, const ftq_format *fmt,
     for (unsigned i = 0; i < precise.entries; ++i) pairs[i] = {precise.a[i], precise.b[i]};
     FTQ_RETURN_IF_ERROR(w->precise.upload(pairs, precise.entries));
     uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], entries;
-    ftq_internal::resolve_lut_half2_u32(fmt->lut_kind, raw_lut, lut_h2, &entries);
+    ftq_internal::resolve_lut_half2_u32(fmt->lut_kind, raw_lut, lut_h2, &entries, fmt->lut_id, fmt->lut_version);
     FTQ_RETURN_IF_ERROR(w->lut_h2.upload(lut_h2, entries));
     uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
     uint32_t i8_entries = 0u;
@@ -519,8 +584,7 @@ ftq_status cuda_tensor_create(::ftq_cuda_ctx *ctx, const ftq_tensor *t, ::ftq_cu
     if (!out) return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
     if (!ctx || !t) return FTQ_ERROR_INVALID_ARG;
-    if ((t->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-        ftq_internal::is_lut_e2m1(t->fmt.lut_kind)) {
+    if ((t->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     FTQ_RETURN_IF_ERROR(ftq_tensor_validate(t));
@@ -676,8 +740,7 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
     *out = nullptr;
     if (!ctx || !sp || !sp->payload || !sp->scales) return FTQ_ERROR_INVALID_ARG;
     const ftq_format *fmt = &fmt_val;
-    if ((fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-        ftq_internal::is_lut_e2m1(fmt->lut_kind)) {
+    if ((fmt->flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     FTQ_RETURN_IF_ERROR(ftq_format_validate(fmt));
@@ -835,6 +898,7 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
     /* LUT sidecars (tiny: <= 8 KB): resolve built-in or copy custom LUT from device. */
     const void *h_lut_ptr = nullptr;
     std::unique_ptr<uint8_t[]> h_lut_buf;
+    ftq_internal::PairLutF32 precise{};
     if (fmt->flags & FTQ_FLAG_CUSTOM_LUT) {
         size_t lb = ftq_lut_byte_size(fmt->lut_kind);
         if (!sp->custom_lut ||
@@ -846,22 +910,18 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
         ftq_test_add(FTQ_TEST_DOWNLOAD, lb);
 #endif
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_lut_buf.get(), sp->custom_lut, lb, cudaMemcpyDeviceToHost));
-        if (ftq_internal::is_lut_int8(fmt->lut_kind)) {
-            const int8_t *p = reinterpret_cast<const int8_t *>(h_lut_buf.get());
-            for (size_t i = 0; i < lb; ++i) if (p[i] < 0) return FTQ_ERROR_CORRUPT;
-        } else {
-            for (size_t i = 0; i < lb; i += 2) {
-                float v = ftq_internal::fp16_to_fp32(ftq_internal::load_le16(h_lut_buf.get() + i));
-                if (!std::isfinite(v)) return FTQ_ERROR_CORRUPT;
-            }
-        }
+        FTQ_RETURN_IF_ERROR(validate_custom_lut_host(fmt->lut_kind, h_lut_buf.get(), lb));
         h_lut_ptr = h_lut_buf.get();
+        ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, h_lut_ptr, precise, fmt->lut_id, fmt->lut_version);
     } else {
         h_lut_ptr = ftq_builtin_lut_resolve(fmt->lut_kind, fmt->lut_id, fmt->lut_version);
         if (!h_lut_ptr) return FTQ_ERROR_UNSUPPORTED;
+        if (const auto *bl = ftq_internal::builtin_pair_lut(fmt->lut_kind, fmt->lut_id, fmt->lut_version)) {
+            precise = *bl;
+        } else {
+            ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, h_lut_ptr, precise, fmt->lut_id, fmt->lut_version);
+        }
     }
-    ftq_internal::PairLutF32 precise;
-    ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, h_lut_ptr, precise);
     w->fp16_mma_safe = row_tile ? false : check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
     FTQ_RETURN_IF_ERROR(populate_tensor_luts(ctx, fmt, h_lut_ptr, precise, w.get()));
     w->may_have_i8_grid_overflow = false;
@@ -959,8 +1019,7 @@ ftq_status cuda_tensor_from_device_blob(::ftq_cuda_ctx *ctx, const void *d_blob,
     ftq_blob_layout lay{};
     FTQ_RETURN_IF_ERROR(ftq_blob_parse_header_bounded(
         hdr, unsized ? UINT64_MAX : uint64_t(blob_bytes), &lay));
-    if ((lay.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-        ftq_internal::is_lut_e2m1(lay.fmt.lut_kind)) {
+    if ((lay.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
 

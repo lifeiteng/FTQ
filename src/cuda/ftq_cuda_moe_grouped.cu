@@ -502,7 +502,7 @@ ftq_status validate_grouped_args(
     if (wc.flags != 0u) return FTQ_ERROR_UNSUPPORTED;
     if (wc.rows == 0u || wc.cols == 0u) return FTQ_ERROR_BAD_SHAPE;
     FTQ_RETURN_IF_ERROR(ftq_rate_info(wc.rate_q3, &out->spec));
-    if (wc.lut_kind > 3u || wc.lut_id != FTQ_LUT_ID_GAUSS_FIB || wc.lut_version != FTQ_LUT_VER_V1) {
+    if (builtin_lut_cache_index(wc.lut_kind, wc.lut_id, wc.lut_version) < 0) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     if (wc.scale_kind != FTQ_SCALE_FP16 && wc.scale_kind != FTQ_SCALE_FP32) {
