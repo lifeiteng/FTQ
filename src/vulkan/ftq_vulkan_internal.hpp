@@ -346,7 +346,7 @@ inline bool safe_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
     return true;
 }
 
-uint32_t builtin_lut_u32_offset(uint8_t lut_kind);
+uint32_t builtin_lut_u32_offset(uint8_t lut_kind, uint16_t lut_id = FTQ_LUT_ID_GAUSS_FIB);
 
 } // namespace ftq_vulkan_internal
 
@@ -386,7 +386,7 @@ struct ftq_vulkan_ctx {
     ftq_vulkan_internal::PendingSyncSubmission *spare_sync_node    = nullptr;
     ftq_vulkan_internal::DeferredBufferNode   *deferred_buffers_head = nullptr;
 
-    // Built-in LUT GPU buffer (all 4 half2 LUTs packed, 12288 B, host-visible so external never submits)
+    // Built-in LUT GPU buffer (all built-in half2 LUTs packed, 36864 B, host-visible so external never submits)
     ftq_vulkan_internal::VulkanBuffer builtin_lut_buf;
     // 16-byte dummy buffer for optional absent bindings
     ftq_vulkan_internal::VulkanBuffer dummy_buf;

@@ -71,7 +71,7 @@ static inline bool hdr64_has_passthrough(const uint8_t *hdr64) {
 }
 
 static inline bool supports_e2m1_lut(const ftq_ctx *ctx) {
-    return ctx->backend == FTQ_BACKEND_CPU || ctx->backend == FTQ_BACKEND_METAL;
+    return ctx->backend >= FTQ_BACKEND_CPU && ctx->backend <= FTQ_BACKEND_WEBGPU;
 }
 
 static inline bool fmt_has_e2m1_lut(const ftq_format &fmt) {

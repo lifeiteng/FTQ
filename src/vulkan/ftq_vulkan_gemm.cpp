@@ -374,7 +374,7 @@ ftq_status dispatch_gemv_or_gemm_raw(
     const uint32_t shfl_x = (sg32 != 0u && ctx->info.vendor_id != 0x106Bu) ? 1u : 0u;
     const uint32_t lut_off = w->is_custom_lut
         ? (b_blob.byte_delta + static_cast<uint32_t>(w->lut_rel_off))
-        : builtin_lut_u32_offset(w->fmt.lut_kind);
+        : builtin_lut_u32_offset(w->fmt.lut_kind, w->fmt.lut_id);
 
     if (is_f16_io || batch <= 8u) {
         uint32_t spec_batch = 1u;

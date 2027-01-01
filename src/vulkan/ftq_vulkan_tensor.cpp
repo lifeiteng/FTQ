@@ -10,6 +10,21 @@ using namespace ftq_vulkan_internal;
 
 namespace {
 
+bool check_fp16_mma_row_safe(float max_lut_h, uint8_t fb, float eff_delta) {
+    if (fb == 0u || eff_delta == 0.0f) return true;
+    if (!std::isfinite(eff_delta) || eff_delta < 6.103515625e-5f || eff_delta > 65504.0f) return false;
+    const uint16_t h_delta_bits = ftq_internal::fp32_to_fp16(eff_delta);
+    if ((h_delta_bits & 0x7C00u) == 0x7C00u || (h_delta_bits & 0x7FFFu) < 0x0400u) return false;
+    const float h_delta = ftq_internal::fp16_to_fp32(h_delta_bits);
+    const float half_range = 0.5f * float((1u << fb) - 1u);
+    const uint16_t fine_prod_bits = ftq_internal::fp32_to_fp16(half_range * h_delta);
+    if ((fine_prod_bits & 0x7C00u) == 0x7C00u) return false;
+    const float fine_prod_h = ftq_internal::fp16_to_fp32(fine_prod_bits);
+    const uint16_t unfused_bits = ftq_internal::fp32_to_fp16(max_lut_h + fine_prod_h);
+    const uint16_t fused_bits = ftq_internal::fp32_to_fp16(std::fma(half_range, h_delta, max_lut_h));
+    return (unfused_bits & 0x7C00u) != 0x7C00u && (fused_bits & 0x7C00u) != 0x7C00u;
+}
+
 bool check_fp16_mma_safe_host(const ftq_internal::PairLutF32 &lut, const ftq_format &fmt, const ftq_row_meta *row_meta, uint32_t nr) {
     float max_lut = 0.0f;
     for (uint32_t i = 0u; i < lut.entries; ++i) {
@@ -17,16 +32,16 @@ bool check_fp16_mma_safe_host(const ftq_internal::PairLutF32 &lut, const ftq_for
         max_lut = std::max(max_lut, std::max(std::fabs(lut.a[i]), std::fabs(lut.b[i])));
     }
     if (max_lut > 65504.0f) return false;
+    const uint16_t max_lut_bits = ftq_internal::fp32_to_fp16(max_lut);
+    if ((max_lut_bits & 0x7C00u) == 0x7C00u) return false;
+    const float max_lut_h = ftq_internal::fp16_to_fp32(max_lut_bits);
     if ((fmt.flags & FTQ_FLAG_VAR_RATE) != 0u) {
         if (!row_meta) return false;
         for (uint32_t r = 0u; r < nr; ++r) {
             ftq_rate_spec rs{};
             if (ftq_rate_info(row_meta[r].rate_q3, &rs) != FTQ_OK) return false;
             float eff_delta = (row_meta[r].fine_delta != 0.0f) ? row_meta[r].fine_delta : rs.default_delta;
-            if (rs.fine_bits == 0u || eff_delta == 0.0f) continue;
-            if (!std::isfinite(eff_delta) || eff_delta < 6.103515625e-5f || eff_delta > 65504.0f) return false;
-            float max_w = max_lut + 0.5f * float((1u << rs.fine_bits) - 1u) * eff_delta;
-            if (!std::isfinite(max_w) || max_w > 65504.0f) return false;
+            if (!check_fp16_mma_row_safe(max_lut_h, rs.fine_bits, eff_delta)) return false;
         }
         return true;
     }
@@ -34,10 +49,7 @@ bool check_fp16_mma_safe_host(const ftq_internal::PairLutF32 &lut, const ftq_for
     if (ftq_rate_info(fmt.rate_q3, &rs) != FTQ_OK) return false;
     if (rs.fine_bits == 0u) return true;
     float eff_delta = (fmt.fine_delta != 0.0f) ? fmt.fine_delta : rs.default_delta;
-    if (eff_delta == 0.0f) return true;
-    if (!std::isfinite(eff_delta) || eff_delta < 6.103515625e-5f || eff_delta > 65504.0f) return false;
-    float max_w = max_lut + 0.5f * float((1u << rs.fine_bits) - 1u) * eff_delta;
-    return std::isfinite(max_w) && max_w <= 65504.0f;
+    return check_fp16_mma_row_safe(max_lut_h, rs.fine_bits, eff_delta);
 }
 
 void resolve_lut_for_checks(const ftq_format &fmt, const void *custom_lut, ftq_internal::PairLutF32 &out_lut, int *out_max_lut_i8) {
@@ -47,7 +59,22 @@ void resolve_lut_for_checks(const ftq_format &fmt, const void *custom_lut, ftq_i
     out_lut.shift = (entries == 1024u) ? 21u : 22u;
     out_lut.mask = entries - 1u;
     int max_i8 = 0;
-    if (ftq_internal::is_lut_int8(fmt.lut_kind)) {
+    if (!src) {
+        out_lut.entries = 0u;
+        if (out_max_lut_i8) *out_max_lut_i8 = 127;
+        return;
+    }
+    if (ftq_internal::is_lut_e2m1(fmt.lut_kind)) {
+        const auto *p = static_cast<const uint8_t *>(src);
+        for (uint32_t i = 0u; i < entries; ++i) {
+            const uint8_t b = p[i];
+            const int qa = ftq_internal::kE2M1DyadicLevelsI8[b & 7u];
+            const int qb = ftq_internal::kE2M1DyadicLevelsI8[(b >> 4u) & 7u];
+            max_i8 = std::max(max_i8, std::max(qa, qb));
+            out_lut.a[i] = ftq_internal::kE2M1DyadicLevelsF32[b & 7u];
+            out_lut.b[i] = ftq_internal::kE2M1DyadicLevelsF32[(b >> 4u) & 7u];
+        }
+    } else if (ftq_internal::is_lut_int8(fmt.lut_kind)) {
         const auto *p = static_cast<const int8_t *>(src);
         for (uint32_t i = 0u; i < entries; ++i) {
             int qa = std::abs(int(p[2u * i + 0u]));
@@ -71,8 +98,7 @@ void resolve_lut_for_checks(const ftq_format &fmt, const void *custom_lut, ftq_i
 ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
                                     const ftq_blob_layout &layout, ftq_vulkan_buffer blob_buf,
                                     const void *custom_lut, const ftq_row_meta *row_meta) {
-    if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-        ftq_internal::is_lut_e2m1(layout.fmt.lut_kind)) {
+    if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     t->owner = ctx;
@@ -122,7 +148,7 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
         resolve_lut_for_checks(layout.fmt, custom_lut, lut, &max_lut_i8);
         t->fp16_mma_safe = check_fp16_mma_safe_host(lut, layout.fmt, row_meta, nr);
 
-        if (!t->is_row_tile && ftq_internal::is_lut_int8(layout.fmt.lut_kind)) {
+        if (!t->is_row_tile && ftq_internal::is_lut_dyadic_i8_grid(layout.fmt.lut_kind)) {
             if (!t->is_var_rate) {
                 int hs = 0;
                 bool elig = ftq_internal::is_tile_row_i8_grid_eligible(
@@ -157,36 +183,45 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
         // Custom LUT embedded in GPU blob (no host copy available without readback):
         // stay safe for FP16; compute static INT8 grid eligibility from hdr64, conservative on VAR_RATE.
         t->fp16_mma_safe = false;
-        if (!t->is_row_tile && ftq_internal::is_lut_int8(layout.fmt.lut_kind)) {
+        if (!t->is_row_tile && ftq_internal::is_lut_dyadic_i8_grid(layout.fmt.lut_kind)) {
             if (!t->is_var_rate) {
                 int hs = 0;
                 bool elig = ftq_internal::is_tile_row_i8_grid_eligible(
                     layout.fmt.lut_kind, rs.fine_bits, t->static_fine_delta, &hs);
                 t->i8_grid_mode = elig ? i8_grid_all_eligible : i8_grid_none_eligible;
-                t->may_have_i8_grid_overflow = elig && (rs.fine_bits > 0u);
+                const int max_custom_i8 = ftq_internal::is_lut_e2m1(layout.fmt.lut_kind) ? 96 : 127;
+                t->may_have_i8_grid_overflow = elig && (rs.fine_bits > 0u) &&
+                    (max_custom_i8 + ((1 << rs.fine_bits) - 1) * hs > 127);
             } else {
                 t->i8_grid_mode = i8_grid_none_eligible;
             }
         }
     }
 
+    const bool need_device_e2m1_check =
+        (custom_lut == nullptr && t->is_custom_lut && ftq_internal::is_lut_e2m1(t->fmt.lut_kind));
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
-    if (t->i8_grid_mode == i8_grid_all_eligible && t->may_have_i8_grid_overflow) {
+    const bool need_i8_ovf_probe = (t->i8_grid_mode == i8_grid_all_eligible && t->may_have_i8_grid_overflow);
+#else
+    const bool need_i8_ovf_probe = false;
+#endif
+    if (need_device_e2m1_check || need_i8_ovf_probe) {
         if (ctx->sync_cmd_pool != VK_NULL_HANDLE && ctx->compute_queue != VK_NULL_HANDLE && !ctx->is_external) {
-            // Run overflow probe on GPU for standalone tensors
             VulkanBuffer ovf_buf;
             FTQ_VK_RETURN_IF_ERR(alloc_buffer(
-                ctx, sizeof(uint32_t),
+                ctx, 2u * sizeof(uint32_t),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 true, ovf_buf));
-            *static_cast<uint32_t *>(ovf_buf.mapped) = 0u;
+            std::memset(ovf_buf.mapped, 0, 2u * sizeof(uint32_t));
 
             struct ProbeArgs {
                 ftq_vulkan_tensor *t;
                 VkBuffer ovf_buf;
-            } args{t, ovf_buf.buffer};
+                bool check_e2m1;
+                bool check_ovf;
+            } args{t, ovf_buf.buffer, need_device_e2m1_check, need_i8_ovf_probe};
 
             VulkanBuffer *pins[2] = {&ovf_buf, &t->owned_blob};
             ftq_status pst = run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
@@ -203,7 +238,8 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
                         c->builtin_lut_buf.size, 4u, &b_lut));
                 }
                 FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(
-                    c, ftq_vulkan_buffer_make(a->ovf_buf, 0u, sizeof(uint32_t)), sizeof(uint32_t), 4u, &b_ovf));
+                    c, ftq_vulkan_buffer_make(a->ovf_buf, 0u, 2u * sizeof(uint32_t)),
+                    2u * sizeof(uint32_t), 4u, &b_ovf));
                 VkDescriptorBufferInfo binds[3] = {b_blob.info, b_lut.info, b_ovf.info};
                 uint32_t spec = use_sg32_vote_vk(c) ? 1u : 0u;
                 struct Push {
@@ -221,15 +257,16 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
                     uint32_t lut_mask;
                     uint32_t lut_kind;
                     uint32_t blob_words;
+                    uint32_t check_e2m1_lut;
                 } push{};
                 static_assert(sizeof(push) <= 128u && (sizeof(push) % 4u) == 0u, "CheckI8Overflow push");
                 push.payload_byte_off = b_blob.byte_delta + static_cast<uint32_t>(wt->payload_rel_off);
                 push.lut_byte_off = wt->is_custom_lut
                     ? (b_blob.byte_delta + static_cast<uint32_t>(wt->lut_rel_off))
-                    : builtin_lut_u32_offset(wt->fmt.lut_kind);
+                    : builtin_lut_u32_offset(wt->fmt.lut_kind, wt->fmt.lut_id);
                 push.row_meta_byte_off = b_blob.byte_delta + static_cast<uint32_t>(wt->row_meta_rel_off);
-                push.ovf_rows = wt->has_rot_out ? wt->pr : wt->fmt.rows;
-                push.ovf_cols = wt->has_rot_in ? wt->pc : wt->fmt.cols;
+                push.ovf_rows = a->check_ovf ? (wt->has_rot_out ? wt->pr : wt->fmt.rows) : 0u;
+                push.ovf_cols = a->check_ovf ? (wt->has_rot_in ? wt->pc : wt->fmt.cols) : 0u;
                 push.padded_tiles_per_row = wt->pc / 16u;
                 push.flags = wt->fmt.flags;
                 push.static_nc = wt->static_nc;
@@ -239,7 +276,9 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
                 push.lut_mask = wt->lut_mask;
                 push.lut_kind = wt->fmt.lut_kind;
                 push.blob_words = static_cast<uint32_t>(b_blob.info.range / 4ull);
-                uint32_t gx = std::min(wt->pr / 16u, c->max_workgroup_count[0]);
+                push.check_e2m1_lut = a->check_e2m1 ? 1u : 0u;
+                uint32_t gx = a->check_ovf ? std::min(wt->pr / 16u, c->max_workgroup_count[0]) : 1u;
+                if (gx == 0u) gx = 1u;
                 FTQ_VK_RETURN_IF_ERR(encoder_bind_and_dispatch(
                     enc, ShaderId::CheckI8Overflow, LayoutKind::Core8,
                     &spec, 1u, binds, 3u, &push, sizeof(push), gx, 1u, 1u));
@@ -255,13 +294,18 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
                 return FTQ_OK;
             }, &args, pins, 2u);
             if (pst != FTQ_OK) return pst;
-            t->has_actual_i8_overflow = (*static_cast<const uint32_t *>(ovf_buf.mapped) != 0u);
-        } else {
+            const auto *ovf_res = static_cast<const uint32_t *>(ovf_buf.mapped);
+            if (need_device_e2m1_check && ovf_res[1] != 0u) {
+                return FTQ_ERROR_CORRUPT;
+            }
+            if (need_i8_ovf_probe) {
+                t->has_actual_i8_overflow = (ovf_res[0] != 0u);
+            }
+        } else if (need_i8_ovf_probe) {
             // Probe could not run (e.g., external context); remain conservative.
             t->has_actual_i8_overflow = true;
         }
     }
-#endif
 
     t->w8a8_eligible = (!t->is_row_tile && t->i8_grid_mode == i8_grid_all_eligible && !t->has_actual_i8_overflow);
     return FTQ_OK;
@@ -297,8 +341,7 @@ ftq_status vulkan_tensor_bind_impl(void *ctx_impl, const ftq_weight_bind_desc *d
             return FTQ_ERROR_INVALID_ARG;
         }
         const ftq_tensor *host_tensor = desc->host_tensor;
-        if ((host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-            ftq_internal::is_lut_e2m1(host_tensor->fmt.lut_kind)) {
+        if ((host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
             return FTQ_ERROR_UNSUPPORTED;
         }
         FTQ_VK_RETURN_IF_ERR(ftq_tensor_validate(host_tensor));
@@ -314,10 +357,9 @@ ftq_status vulkan_tensor_bind_impl(void *ctx_impl, const ftq_weight_bind_desc *d
         FTQ_VK_RETURN_IF_ERR(ftq_blob_write(host_tensor, blob.get(), blob_bytes, &written));
         ftq_blob_layout layout{};
         FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(blob.get(), written, &layout));
-        if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-        ftq_internal::is_lut_e2m1(layout.fmt.lut_kind)) {
-        return FTQ_ERROR_UNSUPPORTED;
-    }
+        if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
+            return FTQ_ERROR_UNSUPPORTED;
+        }
 
         ftq_vulkan_tensor *t = new (std::nothrow) ftq_vulkan_tensor();
         if (!t) return FTQ_ERROR_OUT_OF_MEMORY;
@@ -367,8 +409,7 @@ ftq_status vulkan_tensor_bind_impl(void *ctx_impl, const ftq_weight_bind_desc *d
 
     ftq_blob_layout layout{};
     FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(desc->host_hdr64, blob_buf.size, &layout));
-    if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-        ftq_internal::is_lut_e2m1(layout.fmt.lut_kind)) {
+    if ((layout.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
 

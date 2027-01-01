@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
+#ifdef FTQ_TEST_COUNTERS
+#include "ftq_test_budget.hpp"
+#endif
 #include "test_common.hpp"
 #include "test_vulkan_v2_helpers.hpp"
 #include <vulkan/vulkan.h>
@@ -44,12 +47,23 @@ ftq::OwnedTensor make_synth_moe(uint32_t rows, uint32_t cols, uint16_t rate_q3,
     ftq::OwnedTensor t;
     ftq_format_init(&t.fmt, rows, cols, rate_q3);
     t.fmt.flags = flags;
-    t.fmt.lut_kind = (lk == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind(rate_q3) : lk;
+    const uint8_t resolved_lk = (lk == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind(rate_q3) : lk;
+    ftq_format_set_lut_kind(&t.fmt, resolved_lk);
     t.fmt.scale_kind = sk;
     ftq_buffer_sizes sz{};
     ftq::check(ftq_encode_sizes(&t.fmt, nullptr, &sz));
     t.payload.resize(sz.payload_bytes);
     t.scales.resize(sz.scales_bytes);
+    if ((flags & FTQ_FLAG_CUSTOM_LUT) != 0u && sz.lut_bytes > 0u) {
+        t.custom_lut.resize(sz.lut_bytes);
+        if (t.fmt.lut_kind == FTQ_LUT_E2M1_1024) {
+            for (size_t i = 0; i < sz.lut_bytes; ++i) {
+                t.custom_lut[i] = uint8_t(((i + seed) & 7u) | (((i * 3u + seed) & 7u) << 4u));
+            }
+        } else {
+            for (size_t i = 0; i < sz.lut_bytes; ++i) t.custom_lut[i] = uint8_t(3u + (i % 61u));
+        }
+    }
     if (sz.signs_in_bytes) t.signs_in.resize(sz.signs_in_bytes);
     if (sz.signs_out_bytes) t.signs_out.resize(sz.signs_out_bytes);
     if (sz.row_meta_entries) t.row_meta.resize(sz.row_meta_entries);
@@ -338,16 +352,17 @@ struct MoeTablePack {
     uint64_t stride = 0;
 
     void build(uint32_t n_slots, uint32_t rows, uint32_t cols, uint16_t rate_q3,
-               uint32_t flags, bool share_signs, uint64_t fixed_stride, uint32_t seed) {
+               uint32_t flags, bool share_signs, uint64_t fixed_stride, uint32_t seed,
+               uint8_t lut_kind = FTQ_LUT_INT8_1024, bool uniform_fp16_scale = false) {
         slots.clear(); blobs.clear(); headers64.resize(size_t(n_slots) * 64u); stride = fixed_stride;
         std::vector<std::vector<uint8_t>> raw_blobs(n_slots);
         uint64_t max_b = 0;
         for (uint32_t e = 0; e < n_slots; ++e) {
             uint16_t eq3 = (flags & FTQ_FLAG_VAR_RATE) ? uint16_t(16u + (e % 3u) * 8u) : rate_q3;
             uint32_t sseed = share_signs ? (seed ^ 0x4444u) : (seed + e * 31u);
-            slots.push_back(make_synth_moe(rows, cols, eq3, flags, FTQ_LUT_INT8_1024,
-                                           (e & 1u) ? FTQ_SCALE_FP32 : FTQ_SCALE_FP16,
-                                           seed + e * 101u, sseed));
+            const uint8_t sk = uniform_fp16_scale ? FTQ_SCALE_FP16 : ((e & 1u) ? FTQ_SCALE_FP32 : FTQ_SCALE_FP16);
+            slots.push_back(make_synth_moe(rows, cols, eq3, flags, lut_kind,
+                                           sk, seed + e * 101u, sseed));
             auto tv = slots.back().view();
             uint64_t bsz = 0, bw = 0;
             ftq::check(ftq_blob_size(&tv, &bsz));
@@ -1400,6 +1415,191 @@ int ftq_test_vulkan_moe(void) {
     CHECK(test_vk03_moe_large_pairs_over_65535(dinfo) == 0, "VK-03 moe regression");
     CHECK(test_vk06_vk07_vk08_vk10_moe_regressions(sctx, dinfo) == 0, "VK-06/07/08/10 moe regression");
     CHECK(test_vk_v2_moe_abi_and_op_check(sctx) == 0, "v2 moe ABI & op_check");
+
+    /* 3. Native Packed E2M1 FP4 LUT (FTQ_LUT_E2M1_1024) MoE coverage: P1_UNROT, P1_ROT_LO, custom 1024B E2M1,
+     *    class descriptor validation, dual SwiGLU, weighted_reduce, warm counters, and corrupt 0x88 rejection */
+    {
+        for (uint32_t mflags : {0u, uint32_t(FTQ_FLAG_ROT_BOTH_128), uint32_t(FTQ_FLAG_CUSTOM_LUT)}) {
+            const uint32_t ne = 3u, r_moe = 32u, c_moe = 128u;
+            MoeTablePack pk_u, pk_g;
+            pk_u.build(ne, r_moe, c_moe, FTQ_BPW_2_000, mflags, true, 0u, 9100u + mflags, FTQ_LUT_E2M1_1024, /*uniform_fp16_scale=*/true);
+            pk_g.build(ne, r_moe, c_moe, FTQ_BPW_2_000, mflags, true, 0u, 9200u + mflags, FTQ_LUT_E2M1_1024, /*uniform_fp16_scale=*/true);
+
+            detail::HostIoBuf bu, bg;
+            CHECK(bu.alloc(sctx, pk_u.blobs.size(), pk_u.blobs.data()) == FTQ_OK, "vk moe e2m1 bu");
+            CHECK(bg.alloc(sctx, pk_g.blobs.size(), pk_g.blobs.data()) == FTQ_OK, "vk moe e2m1 bg");
+
+            ftq_moe_part_desc pds[2]{};
+            ftq_moe_part_desc_init(&pds[0]);
+            ftq_moe_part_desc_init(&pds[1]);
+            pds[0].base = bu.as_buf(pk_u.blobs.size());
+            pds[1].base = bg.as_buf(pk_g.blobs.size());
+            if ((mflags & FTQ_FLAG_CUSTOM_LUT) == 0u) {
+                // Explicit class descriptor match check for built-in E2M1
+                CHECK(ftq_moe_class_desc_from_header(pk_u.headers64.data(), &pds[0].cls) == FTQ_OK,
+                      "vk moe e2m1 cls from header");
+                CHECK(pds[0].cls.lut_kind == FTQ_LUT_E2M1_1024, "vk moe e2m1 cls lut_kind");
+                pds[1].cls = pds[0].cls;
+            }
+
+            std::vector<uint8_t> hdrs(2u * ne * 64u);
+            std::memcpy(hdrs.data(), pk_u.headers64.data(), ne * 64u);
+            std::memcpy(hdrs.data() + ne * 64u, pk_g.headers64.data(), ne * 64u);
+
+            ftq_moe_table_desc td{};
+            ftq_moe_table_desc_init(&td);
+            td.mode = FTQ_MOE_TABLE_STATIC;
+            td.n_slots = ne;
+            td.n_parts = 2u;
+            td.parts = pds;
+            td.host_headers64 = hdrs.data();
+
+            ftq_moe_table *mtbl = nullptr;
+            CHECK(ftq_moe_table_create(sctx, &td, &mtbl) == FTQ_OK && mtbl != nullptr, "vk moe e2m1 create");
+            ftq_moe_table_info ti{};
+            ftq_moe_table_info_init(&ti);
+            CHECK(ftq_moe_table_get_info(mtbl, 0u, &ti) == FTQ_OK &&
+                  (ti.caps & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u,
+                  "vk moe e2m1 w8a8 eligible");
+
+            for (uint32_t n_tok : {1u, 10u}) {
+                const uint32_t tk = 2u;
+                std::vector<int32_t> hids(size_t(n_tok) * tk);
+                std::vector<float> hx(size_t(n_tok) * c_moe), hprobs(size_t(n_tok) * tk), hres(size_t(n_tok) * r_moe);
+                for (uint32_t t = 0; t < n_tok; ++t) {
+                    hids[t * tk + 0] = int32_t(t % ne);
+                    hids[t * tk + 1] = int32_t((t + 1u) % ne);
+                    hprobs[t * tk + 0] = 0.65f;
+                    hprobs[t * tk + 1] = 0.35f;
+                    for (uint32_t c = 0; c < c_moe; ++c) hx[size_t(t) * c_moe + c] = 0.3f * std::sin(0.07f * float(t * 37u + c));
+                    for (uint32_t r = 0; r < r_moe; ++r) hres[size_t(t) * r_moe + r] = 0.1f * float((t + r) % 7u);
+                }
+
+                detail::HostIoBuf bids, bx, by_glu, bprobs, bres, by_red, bscr;
+                CHECK(bids.alloc(sctx, hids.size() * sizeof(int32_t), hids.data()) == FTQ_OK &&
+                      bx.alloc(sctx, hx.size() * sizeof(float), hx.data()) == FTQ_OK &&
+                      by_glu.alloc(sctx, size_t(n_tok) * tk * r_moe * sizeof(float), nullptr) == FTQ_OK &&
+                      bprobs.alloc(sctx, hprobs.size() * sizeof(float), hprobs.data()) == FTQ_OK &&
+                      bres.alloc(sctx, hres.size() * sizeof(float), hres.data()) == FTQ_OK &&
+                      by_red.alloc(sctx, size_t(n_tok) * r_moe * sizeof(float), nullptr) == FTQ_OK,
+                      "vk moe e2m1 io alloc");
+
+                // Dual-part SwiGLU
+                ftq_epilogue ep{};
+                ftq_epilogue_init(&ep);
+                ep.glu_op = FTQ_GLU_SWIGLU;
+                ep.gate_proj = ftq_projection{mtbl, 1u, 0u};
+
+                ftq_moe_routed_op mop{};
+                ftq_moe_routed_op_init(&mop);
+                mop.n_tokens = n_tok;
+                mop.top_k = tk;
+                mop.n_x_slots = 1u;
+                mop.ids = bids.as_buf(hids.size() * sizeof(int32_t));
+                mop.x = bx.as_buf(hx.size() * sizeof(float));
+                mop.y = by_glu.as_buf(size_t(n_tok) * tk * r_moe * sizeof(float));
+                mop.epilogue = &ep;
+
+                ftq_op_check_arg chk{};
+                ftq_op_check_arg_init(&chk, FTQ_OP_MOE_ROUTED);
+                chk.moe_proj = ftq_projection{mtbl, 0u, 0u};
+                chk.op_desc = &mop;
+                ftq_op_requirements req{};
+                ftq_op_requirements_init(&req);
+                CHECK(ftq_op_check(sctx, &chk, &req) == FTQ_OK && req.supported == 1u, "vk moe e2m1 glu check");
+                CHECK(bscr.alloc(sctx, std::max<size_t>(req.scratch_bytes, 64u), nullptr) == FTQ_OK, "vk moe e2m1 scr");
+                ftq_cmd cmd = ftq_cmd_vulkan(nullptr, bscr.as_buf(std::max<size_t>(req.scratch_bytes, 64u)));
+                CHECK(ftq_moe_routed(sctx, &cmd, ftq_projection{mtbl, 0u, 0u}, &mop) == FTQ_OK, "vk moe e2m1 glu run");
+
+                const float *got_glu = static_cast<const float *>(by_glu.mapped);
+                for (uint32_t t = 0; t < n_tok; ++t) {
+                    for (uint32_t k = 0; k < tk; ++k) {
+                        const int32_t eid = hids[t * tk + k];
+                        std::vector<float> ru(r_moe), rg(r_moe);
+                        auto tvu = pk_u.slots[eid].view(), tvg = pk_g.slots[eid].view();
+                        CHECK(ftq_test::cpu_gemv_f32(&tvu, hx.data() + size_t(t) * c_moe, ru.data(), nullptr) == FTQ_OK, "e2m1 ru");
+                        CHECK(ftq_test::cpu_gemv_f32(&tvg, hx.data() + size_t(t) * c_moe, rg.data(), nullptr) == FTQ_OK, "e2m1 rg");
+                        for (uint32_t r = 0; r < r_moe; ++r) {
+                            const float rv = ref_glu(FTQ_GLU_SWIGLU, rg[r], ru[r], 0.0f, 0.0f);
+                            const float gv = got_glu[(size_t(t) * tk + k) * r_moe + r];
+                            CHECK(std::fabs(rv - gv) <= 5e-4f * (1.0f + std::fabs(rv)), "vk moe e2m1 swiglu matches CPU");
+                        }
+                    }
+                }
+
+                // Weighted reduce (unrotated / custom LUT without ROT_OUT)
+                if ((mflags & FTQ_FLAG_ROT_OUT_128) == 0u) {
+                    ftq_moe_routed_op wop{};
+                    ftq_moe_routed_op_init(&wop);
+                    wop.n_tokens = n_tok;
+                    wop.top_k = tk;
+                    wop.n_x_slots = 1u;
+                    wop.output_mode = FTQ_MOE_OUT_WEIGHTED_REDUCE;
+                    wop.ids = bids.as_buf(hids.size() * sizeof(int32_t));
+                    wop.x = bx.as_buf(hx.size() * sizeof(float));
+                    wop.probs = bprobs.as_buf(hprobs.size() * sizeof(float));
+                    wop.residual = bres.as_buf(hres.size() * sizeof(float));
+                    wop.y = by_red.as_buf(size_t(n_tok) * r_moe * sizeof(float));
+                    chk.op_desc = &wop;
+                    ftq_op_requirements_init(&req);
+                    CHECK(ftq_op_check(sctx, &chk, &req) == FTQ_OK && req.supported == 1u, "vk moe e2m1 wred check");
+                    detail::HostIoBuf wscr;
+                    CHECK(wscr.alloc(sctx, std::max<size_t>(req.scratch_bytes, 64u), nullptr) == FTQ_OK, "vk moe e2m1 wscr");
+                    ftq_cmd wcmd = ftq_cmd_vulkan(nullptr, wscr.as_buf(std::max<size_t>(req.scratch_bytes, 64u)));
+                    CHECK(ftq_moe_routed(sctx, &wcmd, ftq_projection{mtbl, 0u, 0u}, &wop) == FTQ_OK, "vk moe e2m1 wred run");
+#ifdef FTQ_TEST_COUNTERS
+                    if (n_tok == 1u && mflags == 0u) {
+                        const ftq_test_snapshot warm;
+                        for (int it = 0; it < 100; ++it) {
+                            CHECK(ftq_moe_routed(sctx, &wcmd, ftq_projection{mtbl, 0u, 0u}, &wop) == FTQ_OK, "vk moe e2m1 warm");
+                        }
+                        CHECK(warm.delta(FTQ_TEST_LUT) == 0 && warm.steady("Vulkan E2M1 MoE"), "vk moe e2m1 warm 0 LUT");
+                    }
+#endif
+                    const float *got_wred = static_cast<const float *>(by_red.mapped);
+                    for (uint32_t t = 0; t < n_tok; ++t) {
+                        std::vector<float> r0(r_moe), r1(r_moe);
+                        auto tv0 = pk_u.slots[hids[t * tk + 0]].view();
+                        auto tv1 = pk_u.slots[hids[t * tk + 1]].view();
+                        CHECK(ftq_test::cpu_gemv_f32(&tv0, hx.data() + size_t(t) * c_moe, r0.data(), nullptr) == FTQ_OK, "w0");
+                        CHECK(ftq_test::cpu_gemv_f32(&tv1, hx.data() + size_t(t) * c_moe, r1.data(), nullptr) == FTQ_OK, "w1");
+                        for (uint32_t r = 0; r < r_moe; ++r) {
+                            const float rv = hres[size_t(t) * r_moe + r] + 0.65f * r0[r] + 0.35f * r1[r];
+                            CHECK(std::fabs(rv - got_wred[size_t(t) * r_moe + r]) <= 5e-4f * (1.0f + std::fabs(rv)),
+                                  "vk moe e2m1 weighted_reduce matches CPU");
+                        }
+                    }
+                }
+            }
+
+            // Negative test on custom E2M1 MoE table: corrupt 0x80 bit in slot 1 device LUT -> FTQ_ERROR_CORRUPT
+            if ((mflags & FTQ_FLAG_CUSTOM_LUT) != 0u) {
+                ftq_blob_layout lay0{}, lay1{};
+                CHECK(ftq_blob_parse_header_bounded(pk_u.headers64.data(), pk_u.blobs.size(), &lay0) == FTQ_OK &&
+                      ftq_blob_parse_header_bounded(pk_u.headers64.data() + 64u, pk_u.blobs.size() - lay0.blob_bytes, &lay1) == FTQ_OK,
+                      "vk moe parse custom e2m1 slot1");
+                std::vector<uint8_t> bad_blobs = pk_u.blobs;
+                bad_blobs[lay0.blob_bytes + lay1.lut_offset + 333u] |= 0x80u;
+                detail::HostIoBuf bbad;
+                CHECK(bbad.alloc(sctx, bad_blobs.size(), bad_blobs.data()) == FTQ_OK, "vk moe bad e2m1 buf");
+                ftq_moe_part_desc bpd{};
+                ftq_moe_part_desc_init(&bpd);
+                bpd.base = bbad.as_buf(bad_blobs.size());
+                ftq_moe_table_desc btd{};
+                ftq_moe_table_desc_init(&btd);
+                btd.mode = FTQ_MOE_TABLE_STATIC;
+                btd.n_slots = ne;
+                btd.n_parts = 1u;
+                btd.parts = &bpd;
+                btd.host_headers64 = pk_u.headers64.data();
+                ftq_moe_table *bad_tbl = nullptr;
+                CHECK(ftq_moe_table_create(sctx, &btd, &bad_tbl) == FTQ_ERROR_CORRUPT && bad_tbl == nullptr,
+                      "vk moe device-blob corrupt 0x80 custom E2M1 rejected");
+            }
+
+            ftq_moe_table_destroy(mtbl);
+        }
+    }
 
     ftq_vulkan_destroy(sctx);
     printf("[PASS] Vulkan MoE (routing, gemv/gemm, shared/per-slot rot, missing=0/skip, epilogue/GLU, weighted_reduce, VK-02/03/06/07/08/10 regressions)\n");

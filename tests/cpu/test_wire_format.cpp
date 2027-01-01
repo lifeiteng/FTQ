@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #define CHECK(cond, msg) do {                                                 \
@@ -702,7 +703,7 @@ int ftq_test_cpu_wire(void) {
         CHECK(ftq_blob_read_nocrc(corrupt_blob.data(), cwr, &bad_tv) == FTQ_ERROR_CORRUPT,
               "corrupt E2M1 sign bit rejected by ftq_blob_read_nocrc");
 
-        /* Cross-backend E2M1 dispatch rejection for CUDA / Vulkan / WebGPU */
+        /* Cross-backend E2M1 dispatch acceptance across all 5 backends (while still guarding passthrough) */
         struct MockBackend {
             int dummy = 7;
             static void destroy_cb(void *) {}
@@ -766,11 +767,12 @@ int ftq_test_cpu_wire(void) {
 
             ftq_ctx *mctx = nullptr;
             CHECK(ftq_internal_wrap_ctx(FTQ_INTERNAL_VTABLE_ABI, FTQ_BUILD_ID_U64, &vt, &mb, &mctx) == FTQ_OK,
-                  "wrap mock non-Metal GPU ctx");
+                  "wrap mock GPU ctx");
 
             /* Positive control: INT8 tensor bind allowed */
             ftq_format ifmt{};
             ftq_format_init(&ifmt, 16u, 16u, FTQ_BPW_2_000);
+            ftq_format_set_lut_kind(&ifmt, FTQ_LUT_INT8_1024);
             uint8_t dummy_pay[64]{}, dummy_sc[32]{};
             ftq_tensor itv{};
             itv.fmt = ifmt;
@@ -785,13 +787,30 @@ int ftq_test_cpu_wire(void) {
             CHECK(ftq_weight_bind(mctx, &ibd, &iw) == FTQ_OK && iw != nullptr, "INT8 allowed on mock GPU ctx");
             ftq_weight_destroy(iw);
 
-            /* 1. FROM_HOST_TENSOR E2M1 -> UNSUPPORTED */
-            ftq_weight *ew_bad = nullptr;
-            ibd.host_tensor = &ctv;
-            CHECK(ftq_weight_bind(mctx, &ibd, &ew_bad) == FTQ_ERROR_UNSUPPORTED && ew_bad == nullptr,
-                  "E2M1 FROM_HOST_TENSOR rejected on non-Metal GPU ctx");
+            /* Negative control: passthrough still rejected when supports_passthrough == 0 */
+            ftq_format pfmt{};
+            ftq_format_init_mxfp4(&pfmt, 16u, 32u);
+            ftq_sections psec{};
+            ftq_sections_init(&psec);
+            psec.payload = ftq_buf_slice(0x1000u, 0u, 256u);
+            psec.scales = ftq_buf_slice(0x2000u, 0u, 16u);
+            ftq_weight_bind_desc pbd{};
+            ftq_weight_bind_desc_init(&pbd);
+            pbd.flags = FTQ_BIND_FROM_SECTIONS;
+            pbd.fmt = &pfmt;
+            pbd.sections = &psec;
+            ftq_weight *pw_bad = nullptr;
+            CHECK(ftq_weight_bind(mctx, &pbd, &pw_bad) == FTQ_ERROR_UNSUPPORTED && pw_bad == nullptr,
+                  "passthrough FROM_SECTIONS rejected when supports_passthrough == 0");
 
-            /* 2. FROM_SECTIONS E2M1 -> UNSUPPORTED */
+            /* 1. FROM_HOST_TENSOR E2M1 -> OK */
+            ftq_weight *ew_ok = nullptr;
+            ibd.host_tensor = &ctv;
+            CHECK(ftq_weight_bind(mctx, &ibd, &ew_ok) == FTQ_OK && ew_ok != nullptr,
+                  "E2M1 FROM_HOST_TENSOR dispatched on all GPU backends");
+            ftq_weight_destroy(ew_ok);
+
+            /* 2. FROM_SECTIONS E2M1 -> OK */
             ftq_sections sec{};
             ftq_sections_init(&sec);
             sec.payload = ftq_buf_slice(0x1000u, 0u, cout.payload_bytes);
@@ -801,18 +820,22 @@ int ftq_test_cpu_wire(void) {
             sbd.flags = FTQ_BIND_FROM_SECTIONS;
             sbd.fmt = &cf;
             sbd.sections = &sec;
-            CHECK(ftq_weight_bind(mctx, &sbd, &ew_bad) == FTQ_ERROR_UNSUPPORTED && ew_bad == nullptr,
-                  "E2M1 FROM_SECTIONS rejected on non-Metal GPU ctx");
+            ew_ok = nullptr;
+            CHECK(ftq_weight_bind(mctx, &sbd, &ew_ok) == FTQ_OK && ew_ok != nullptr,
+                  "E2M1 FROM_SECTIONS dispatched on all GPU backends");
+            ftq_weight_destroy(ew_ok);
 
-            /* 3. Device blob with host_hdr64 E2M1 -> UNSUPPORTED */
+            /* 3. Device blob with host_hdr64 E2M1 -> OK */
             ftq_weight_bind_desc bbd{};
             ftq_weight_bind_desc_init(&bbd);
             bbd.blob = ftq_buf_slice(0x1000u, 0u, cwr);
             bbd.host_hdr64 = cblob.data();
-            CHECK(ftq_weight_bind(mctx, &bbd, &ew_bad) == FTQ_ERROR_UNSUPPORTED && ew_bad == nullptr,
-                  "E2M1 device blob host_hdr64 rejected on non-Metal GPU ctx");
+            ew_ok = nullptr;
+            CHECK(ftq_weight_bind(mctx, &bbd, &ew_ok) == FTQ_OK && ew_ok != nullptr,
+                  "E2M1 device blob host_hdr64 dispatched on all GPU backends");
+            ftq_weight_destroy(ew_ok);
 
-            /* 4. Static MoE table with E2M1 host_headers64 and cls -> UNSUPPORTED */
+            /* 4. Static MoE table with E2M1 host_headers64 and cls -> OK */
             ftq_moe_class_desc ecls{};
             CHECK(ftq_moe_class_desc_from_header(cblob.data(), &ecls) == FTQ_OK, "E2M1 moe_class_desc_from_header");
             ftq_moe_part_desc pd{};
@@ -826,36 +849,34 @@ int ftq_test_cpu_wire(void) {
             td.parts = &pd;
             td.host_headers64 = cblob.data();
             ftq_moe_table *btbl = nullptr;
-            CHECK(ftq_moe_table_create(mctx, &td, &btbl) == FTQ_ERROR_UNSUPPORTED && btbl == nullptr,
-                  "E2M1 static MoE host_headers64 rejected on non-Metal GPU ctx");
+            CHECK(ftq_moe_table_create(mctx, &td, &btbl) == FTQ_OK && btbl != nullptr,
+                  "E2M1 static MoE host_headers64 dispatched on all GPU backends");
+            ftq_moe_table_destroy(btbl);
+            btbl = nullptr;
             td.host_headers64 = nullptr;
             pd.cls = ecls;
-            CHECK(ftq_moe_table_create(mctx, &td, &btbl) == FTQ_ERROR_UNSUPPORTED && btbl == nullptr,
-                  "E2M1 MoE part cls rejected on non-Metal GPU ctx");
+            CHECK(ftq_moe_table_create(mctx, &td, &btbl) == FTQ_OK && btbl != nullptr,
+                  "E2M1 MoE part cls dispatched on all GPU backends");
+            ftq_moe_table_destroy(btbl);
 
-            /* 5. Dynamic MoE update_slot with E2M1 hdr64 -> UNSUPPORTED */
-            uint64_t ibsz = 0, iwr = 0;
-            CHECK(ftq_blob_size(&itv, &ibsz) == FTQ_OK, "INT8 blob_size");
-            std::vector<uint8_t> iblob(ibsz);
-            CHECK(ftq_blob_write(&itv, iblob.data(), ibsz, &iwr) == FTQ_OK, "INT8 blob_write");
-            ftq_moe_class_desc icls{};
-            CHECK(ftq_moe_class_desc_from_header(iblob.data(), &icls) == FTQ_OK, "INT8 class_desc");
-            pd.cls = icls;
+            /* 5. Dynamic MoE update_slot with E2M1 hdr64 -> OK */
+            pd.cls = ecls;
             ftq_buf chunk = ftq_buf_slice(0x4000u, 0u, 65536u);
             td.mode = FTQ_MOE_TABLE_DYNAMIC;
             td.n_chunks = 1u;
             td.chunks = &chunk;
-            CHECK(ftq_moe_table_create(mctx, &td, &btbl) == FTQ_OK && btbl != nullptr, "INT8 dyn MoE create");
+            btbl = nullptr;
+            CHECK(ftq_moe_table_create(mctx, &td, &btbl) == FTQ_OK && btbl != nullptr, "E2M1 dyn MoE create");
             ftq_slot_part_span sp{};
             ftq_slot_part_span_init(&sp);
             sp.chunk_index = 0u;
             sp.max_blob_bytes = cwr;
             sp.hdr64 = cblob.data();
-            CHECK(ftq_moe_table_update_slot(btbl, 0u, 1u, &sp, 1u, nullptr) == FTQ_ERROR_UNSUPPORTED,
-                  "E2M1 dyn MoE update_slot rejected on non-Metal GPU ctx");
+            CHECK(ftq_moe_table_update_slot(btbl, 0u, 1u, &sp, 1u, nullptr) == FTQ_OK,
+                  "E2M1 dyn MoE update_slot dispatched on all GPU backends");
             ftq_moe_table_destroy(btbl);
 
-            /* 6. op_check(MOE_GROUPED) & ftq_moe_grouped with E2M1 weight_class -> UNSUPPORTED */
+            /* 6. op_check(MOE_GROUPED) & ftq_moe_grouped with E2M1 weight_class -> OK */
             ftq_moe_grouped_op gop{};
             ftq_moe_grouped_op_init(&gop);
             gop.weight_class = ecls;
@@ -864,13 +885,12 @@ int ftq_test_cpu_wire(void) {
             oarg.op_desc = &gop;
             ftq_op_requirements oreq{};
             ftq_op_requirements_init(&oreq);
-            CHECK(ftq_op_check(mctx, &oarg, &oreq) == FTQ_OK &&
-                  oreq.supported == 0u && oreq.reject_reason == FTQ_ERROR_UNSUPPORTED,
-                  "E2M1 op_check(MOE_GROUPED) rejected on non-Metal GPU ctx");
+            CHECK(ftq_op_check(mctx, &oarg, &oreq) == FTQ_OK && oreq.supported == 1u,
+                  "E2M1 op_check(MOE_GROUPED) dispatched on all GPU backends");
             ftq_cmd gcmd{};
             ftq_cmd_init(&gcmd, bk);
-            CHECK(ftq_moe_grouped(mctx, &gcmd, &gop) == FTQ_ERROR_UNSUPPORTED,
-                  "E2M1 ftq_moe_grouped rejected on non-Metal GPU ctx");
+            CHECK(ftq_moe_grouped(mctx, &gcmd, &gop) == FTQ_OK,
+                  "E2M1 ftq_moe_grouped dispatched on all GPU backends");
 
             ftq_ctx_destroy(mctx);
         }

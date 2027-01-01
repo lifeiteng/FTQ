@@ -50,7 +50,8 @@ shared uint sm_ovf[16][16];
 #include "common/ftq_lut_load.glsl"
 
 bool is_tile_row_i8_grid_eligible(uint lut_kind, uint fb, float fine_delta) {
-    if (lut_kind != FTQ_LUT_INT8_1024 && lut_kind != FTQ_LUT_INT8_512) return false;
+    if (lut_kind != FTQ_LUT_INT8_1024 && lut_kind != FTQ_LUT_INT8_512 &&
+        lut_kind != FTQ_LUT_E2M1_1024) return false;
     if (fb == 0u) return true;
     if (isnan(fine_delta) || isinf(fine_delta) || fine_delta < 0.0 || fine_delta > 256.0) return false;
     float d_i8 = fine_delta * 64.0;

@@ -101,7 +101,7 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
         push.scales_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->scales_rel_off);
         push.lut_byte_off = w->is_custom_lut
             ? (b_blob.byte_delta + static_cast<uint32_t>(w->lut_rel_off))
-            : builtin_lut_u32_offset(w->fmt.lut_kind);
+            : builtin_lut_u32_offset(w->fmt.lut_kind, w->fmt.lut_id);
         push.signs_in_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->signs_in_rel_off);
         push.row_meta_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->row_meta_rel_off);
         push.dst_off_elems = is_f16 ? (b_tmp.byte_delta / 4u) : static_cast<uint32_t>(b_dst.byte_delta / elem_size);
@@ -164,7 +164,7 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
     push.scales_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->scales_rel_off);
     push.lut_byte_off = w->is_custom_lut
         ? (b_blob.byte_delta + static_cast<uint32_t>(w->lut_rel_off))
-        : builtin_lut_u32_offset(w->fmt.lut_kind);
+        : builtin_lut_u32_offset(w->fmt.lut_kind, w->fmt.lut_id);
     push.signs_in_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->signs_in_rel_off);
     push.row_meta_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->row_meta_rel_off);
     push.tiles_per_row = w->pc / 16u;
@@ -293,7 +293,7 @@ ftq_status encode_dequant_i8_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tens
     const uint32_t sg32 = use_sg32_vk(ctx) ? 1u : 0u;
     const uint32_t lut_off = w->is_custom_lut
         ? (b_blob.byte_delta + static_cast<uint32_t>(w->lut_rel_off))
-        : builtin_lut_u32_offset(w->fmt.lut_kind);
+        : builtin_lut_u32_offset(w->fmt.lut_kind, w->fmt.lut_id);
 
     struct PrePush {
         uint32_t payload_byte_off;
@@ -455,7 +455,7 @@ ftq_status encode_get_rows_f32_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_te
     push.scales_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->scales_rel_off);
     push.lut_byte_off = w->is_custom_lut
         ? (b_blob.byte_delta + static_cast<uint32_t>(w->lut_rel_off))
-        : builtin_lut_u32_offset(w->fmt.lut_kind);
+        : builtin_lut_u32_offset(w->fmt.lut_kind, w->fmt.lut_id);
     push.signs_in_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->signs_in_rel_off);
     push.row_meta_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->row_meta_rel_off);
     push.row_ids_off_elems = b_ids.byte_delta / 4u;

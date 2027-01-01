@@ -24,6 +24,7 @@ const uint FTQ_LUT_INT8_1024 = 0u;
 const uint FTQ_LUT_INT8_512  = 1u;
 const uint FTQ_LUT_FP16_1024 = 2u;
 const uint FTQ_LUT_FP16_512  = 3u;
+const uint FTQ_LUT_E2M1_1024 = 4u;
 
 const uint FTQ_SCALE_FP16 = 0u;
 const uint FTQ_SCALE_FP32 = 1u;
@@ -167,6 +168,18 @@ uint custom_i8_pair_to_half2_u32(uint raw_i8_pair) {
     int a = int(bitfieldExtract(int(raw_i8_pair), 0, 8));
     int b = int(bitfieldExtract(int(raw_i8_pair), 8, 8));
     return packHalf2x16(vec2(float(a), float(b)) * 0.015625);
+}
+
+// Bit-exact IEEE-754 binary16 bits for unsigned 3-bit E2M1 code c in [0..7] -> 0.25 * [0, 0.5, 1, 1.5, 2, 3, 4, 6].
+uint e2m1_nibble_to_fp16_bits(uint c) {
+    return (c == 0u) ? 0u : ((c == 1u) ? 0x3000u : (0x3000u + (c << 9u)));
+}
+
+// Unpack one packed E2M1 pair byte (lo = b & 7, hi = (b >> 4) & 7) -> packed half2 uint32.
+uint custom_e2m1_byte_to_half2_u32(uint raw_byte) {
+    uint lo = e2m1_nibble_to_fp16_bits(raw_byte & 7u);
+    uint hi = e2m1_nibble_to_fp16_bits((raw_byte >> 4u) & 7u);
+    return lo | (hi << 16u);
 }
 
 // Extract pair p in [0..7] for row r in [0..15] when nc == 32 from curr=cw[r], prev=cw[(r-1)&15].

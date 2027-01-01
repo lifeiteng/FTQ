@@ -36,6 +36,7 @@ layout(push_constant) uniform Push {
     uint lut_mask;
     uint lut_kind;
     uint blob_words;
+    uint check_e2m1_lut;
 } pc;
 
 shared uint sm_lut_h2[1024];
@@ -48,6 +49,14 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
+
+    if (pc.check_e2m1_lut != 0u && gl_WorkGroupID.x == 0u) {
+        uint base_w = pc.lut_byte_off >> 2u;
+        if (base_w + tid < pc.blob_words && (blob[base_w + tid] & 0x88888888u) != 0u) {
+            atomicOr(out_ovf[1], 1u);
+        }
+    }
+    if (pc.ovf_rows == 0u) return;
 
     ftq_load_lut_h2_to_smem(tid, 256u, pc.flags, pc.lut_kind,
                             pc.lut_byte_off, pc.lut_byte_off, pc.lut_mask + 1u);

@@ -380,7 +380,8 @@ ftq_status init_builtin_luts(ftq_vulkan_ctx *ctx) {
     //   [4096..6144) INT8_512  ->  512 x half2
     //   [6144..10240) FP16_1024 -> 1024 x half2
     //   [10240..12288) FP16_512 ->  512 x half2
-    constexpr VkDeviceSize kTotalBytes = 12288u;
+    //   [12288..36864) E2M1_1024 (lut_id 1..6) -> 6 x 1024 x half2
+    constexpr VkDeviceSize kTotalBytes = 36864u;
     FTQ_VK_RETURN_IF_ERR(alloc_buffer(
         ctx, kTotalBytes,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -398,10 +399,24 @@ ftq_status init_builtin_luts(ftq_vulkan_ctx *ctx) {
             out[i] = static_cast<uint32_t>(ha) | (static_cast<uint32_t>(hb) << 16u);
         }
     };
+    auto pack_e2m1_table = [](const uint8_t *src, uint32_t entries, uint32_t *out) {
+        for (uint32_t i = 0u; i < entries; ++i) {
+            const uint8_t b = src[i];
+            const uint16_t ha = ftq_internal::kE2M1DyadicLevelsF16[b & 7u];
+            const uint16_t hb = ftq_internal::kE2M1DyadicLevelsF16[(b >> 4u) & 7u];
+            out[i] = static_cast<uint32_t>(ha) | (static_cast<uint32_t>(hb) << 16u);
+        }
+    };
     pack_i8_table(ftq_builtin_lut_int8_1024(), 1024u, dst + 0u);
     pack_i8_table(ftq_builtin_lut_int8_512(),  512u,  dst + 1024u);
     std::memcpy(dst + 1536u, ftq_builtin_lut_fp16_1024(), 4096u);
     std::memcpy(dst + 2560u, ftq_builtin_lut_fp16_512(),  2048u);
+    for (uint16_t lid = FTQ_LUT_ID_GAUSS_FIB; lid <= FTQ_LUT_ID_E2M1_P1_ROT_LO; ++lid) {
+        const auto *raw = static_cast<const uint8_t *>(
+            ftq_builtin_lut_resolve(FTQ_LUT_E2M1_1024, lid, FTQ_LUT_VER_V1));
+        if (!raw) return FTQ_ERROR_BACKEND;
+        pack_e2m1_table(raw, 1024u, dst + 3072u + (static_cast<uint32_t>(lid) - 1u) * 1024u);
+    }
 
     FTQ_VK_RETURN_IF_ERR(alloc_buffer(
         ctx, 64u,
@@ -1509,12 +1524,17 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user,
     return st;
 }
 
-uint32_t builtin_lut_u32_offset(uint8_t lut_kind) {
+uint32_t builtin_lut_u32_offset(uint8_t lut_kind, uint16_t lut_id) {
     switch (lut_kind) {
     case FTQ_LUT_INT8_1024: return 0u;
     case FTQ_LUT_INT8_512:  return 1024u;
     case FTQ_LUT_FP16_1024: return 1536u;
     case FTQ_LUT_FP16_512:  return 2560u;
+    case FTQ_LUT_E2M1_1024:
+        if (lut_id >= FTQ_LUT_ID_GAUSS_FIB && lut_id <= FTQ_LUT_ID_E2M1_P1_ROT_LO) {
+            return 3072u + (static_cast<uint32_t>(lut_id) - 1u) * 1024u;
+        }
+        return 3072u;
     default:                return 0u;
     }
 }

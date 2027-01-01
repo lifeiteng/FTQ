@@ -652,8 +652,7 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
     }
 
     const ftq_tensor *host_tensor = desc->host_tensor;
-    if ((host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-        ftq_internal::is_lut_e2m1(host_tensor->fmt.lut_kind)) {
+    if ((host_tensor->fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     ftq_status st = ftq_tensor_validate(host_tensor);
@@ -726,7 +725,9 @@ ftq_status webgpu_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *des
 
     // LUT packed as uint32_t half2.
     uint32_t lut_h2_host[FTQ_LUT_MAX_ENTRIES]{};
-    ftq_internal::resolve_lut_half2_u32(fmt.lut_kind, host_tensor->lut, lut_h2_host, &t->lut_entries);
+    const void *custom_lut = ((fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0u) ? host_tensor->lut : nullptr;
+    ftq_internal::resolve_lut_half2_u32(
+        fmt.lut_kind, custom_lut, lut_h2_host, &t->lut_entries, fmt.lut_id, fmt.lut_version);
     if (t->lut_entries == 0u) {
         webgpu_tensor_destroy(ctx, t);
         return FTQ_ERROR_UNSUPPORTED;

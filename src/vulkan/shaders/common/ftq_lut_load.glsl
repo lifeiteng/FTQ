@@ -15,7 +15,13 @@ void ftq_load_lut_h2_to_smem(uint tid, uint nthr, uint flags, uint lut_kind,
     bool is_i8 = (lut_kind == FTQ_LUT_INT8_1024 || lut_kind == FTQ_LUT_INT8_512);
     if (is_custom) {
         uint base_w = blob_lut_byte_off >> 2u;
-        if (is_i8) {
+        if (lut_kind == FTQ_LUT_E2M1_1024) {
+            for (uint i = tid; i < lut_entries; i += nthr) {
+                uint raw = blob[base_w + (i >> 2u)];
+                uint b = (raw >> (8u * (i & 3u))) & 0xFFu;
+                sm_lut_h2[i] = custom_e2m1_byte_to_half2_u32(b);
+            }
+        } else if (is_i8) {
             for (uint i = tid; i < lut_entries; i += nthr) {
                 uint raw = blob[base_w + (i >> 1u)];
                 uint pair16 = ((i & 1u) != 0u) ? (raw >> 16u) : (raw & 0xFFFFu);

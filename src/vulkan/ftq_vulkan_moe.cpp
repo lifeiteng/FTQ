@@ -570,6 +570,7 @@ ftq_status build_static_moe_part(
     bool all_w8a8 = true;
     bool all_sin_present = true;
     bool all_sout_present = true;
+    bool any_custom_e2m1 = false;
     uint64_t shared_sin_bytes = 0ull;
     uint64_t shared_sout_bytes = 0ull;
     uint64_t shared_sin_off = 0ull;
@@ -590,14 +591,12 @@ ftq_status build_static_moe_part(
         ftq_blob_layout lay{};
         const uint8_t *hdr = host_headers64 + size_t(e) * 64u;
         FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(hdr, max_b, &lay));
-        if ((lay.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-            ftq_internal::is_lut_e2m1(lay.fmt.lut_kind)) {
+        if ((lay.fmt.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
             return FTQ_ERROR_UNSUPPORTED;
         }
         if ((lay.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
         if ((rel_off & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
-        if (expected_cls && ((expected_cls->flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-                             ftq_internal::is_lut_e2m1(expected_cls->lut_kind))) {
+        if (expected_cls && (expected_cls->flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
             return FTQ_ERROR_UNSUPPORTED;
         }
         if (expected_cls && (expected_cls->rows != 0u || expected_cls->cols != 0u)) {
@@ -662,8 +661,11 @@ ftq_status build_static_moe_part(
         const uint32_t lut_entries = ftq_internal::lut_entry_count(lay.fmt.lut_kind);
         const uint32_t blob_base = base_bind.byte_delta + static_cast<uint32_t>(rel_off);
         const bool is_custom = (lay.fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0u;
+        if (is_custom && ftq_internal::is_lut_e2m1(lay.fmt.lut_kind)) {
+            any_custom_e2m1 = true;
+        }
 
-        if (!ftq_internal::is_lut_int8(lay.fmt.lut_kind) ||
+        if (!ftq_internal::is_lut_dyadic_i8_grid(lay.fmt.lut_kind) ||
             (lay.fmt.flags & FTQ_FLAG_VAR_RATE) != 0u ||
             !ftq_internal::is_tile_row_i8_grid_eligible(lay.fmt.lut_kind, rs.fine_bits, eff_fd, nullptr)) {
             all_w8a8 = false;
@@ -673,7 +675,7 @@ ftq_status build_static_moe_part(
         m.payload_word_off = static_cast<uint32_t>((uint64_t(blob_base) + lay.payload_offset) >> 2u);
         m.scales_byte_off  = blob_base + static_cast<uint32_t>(lay.scales_offset);
         m.lut_byte_off     = is_custom ? (blob_base + static_cast<uint32_t>(lay.lut_offset))
-                                       : builtin_lut_u32_offset(lay.fmt.lut_kind);
+                                       : builtin_lut_u32_offset(lay.fmt.lut_kind, lay.fmt.lut_id);
         m.signs_in_byte_off  = lay.signs_in_bytes ? (blob_base + static_cast<uint32_t>(lay.signs_in_offset)) : 0u;
         m.signs_out_byte_off = lay.signs_out_bytes ? (blob_base + static_cast<uint32_t>(lay.signs_out_offset)) : 0u;
         m.row_meta_byte_off  = lay.row_meta_bytes ? (blob_base + static_cast<uint32_t>(lay.row_meta_offset)) : 0u;
@@ -718,11 +720,14 @@ ftq_status build_static_moe_part(
     if (n_slots == 1u) {
         part->shared_rot_in = all_sin_present;
         part->shared_rot_out = all_sout_present;
-    } else if ((all_sin_present || all_sout_present) &&
-               !ctx->is_external && ctx->sync_cmd_pool != VK_NULL_HANDLE && ctx->compute_queue != VK_NULL_HANDLE) {
+    }
+    const bool check_shared_in = (n_slots > 1u) && all_sin_present;
+    const bool check_shared_out = (n_slots > 1u) && all_sout_present;
+    if ((check_shared_in || check_shared_out || any_custom_e2m1) &&
+        !ctx->is_external && ctx->sync_cmd_pool != VK_NULL_HANDLE && ctx->compute_queue != VK_NULL_HANDLE) {
         VulkanBuffer flags_buf;
         ftq_status fst = alloc_buffer(
-            ctx, 8u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            ctx, 12u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             true, flags_buf);
@@ -730,17 +735,17 @@ ftq_status build_static_moe_part(
             release_or_defer_buffer(ctx, part->slot_meta_buf, part->deferred_meta_node);
             return fst;
         }
-        std::memset(flags_buf.mapped, 0, 8u);
+        std::memset(flags_buf.mapped, 0, 12u);
 
         struct CheckArgs {
             ftq_vulkan_ctx *c;
             ftq_vulkan_moe_part *p;
             uint32_t n_slots;
             VkBuffer fbuf;
-            bool check_in, check_out;
+            bool check_in, check_out, check_e2m1;
             uint32_t sin_b, sout_b;
         } args{
-            ctx, part.get(), n_slots, flags_buf.buffer, all_sin_present, all_sout_present,
+            ctx, part.get(), n_slots, flags_buf.buffer, check_shared_in, check_shared_out, any_custom_e2m1,
             static_cast<uint32_t>(shared_sin_bytes), static_cast<uint32_t>(shared_sout_bytes)
         };
         VulkanBuffer *pins[2] = {&flags_buf, &part->slot_meta_buf};
@@ -753,10 +758,13 @@ ftq_status build_static_moe_part(
                 c, ftq_vulkan_buffer_make(a->p->slot_meta_buf.buffer, 0u, a->p->slot_meta_buf.size),
                 a->p->slot_meta_buf.size, 16u, &sb_meta));
             FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(
-                c, ftq_vulkan_buffer_make(a->fbuf, 0u, 8u), 8u, 4u, &sb_flags));
+                c, ftq_vulkan_buffer_make(a->fbuf, 0u, 12u), 12u, 4u, &sb_flags));
             struct Push {
-                uint32_t n_slots, check_in, check_out, signs_in_bytes, signs_out_bytes;
-            } push{a->n_slots, a->check_in ? 1u : 0u, a->check_out ? 1u : 0u, a->sin_b, a->sout_b};
+                uint32_t n_slots, check_in, check_out, signs_in_bytes, signs_out_bytes, check_e2m1;
+            } push{
+                a->n_slots, a->check_in ? 1u : 0u, a->check_out ? 1u : 0u,
+                a->sin_b, a->sout_b, a->check_e2m1 ? 1u : 0u
+            };
             static_assert(sizeof(push) <= 128u && (sizeof(push) & 3u) == 0u, "moe_check_shared_signs push");
             VkDescriptorBufferInfo binds[3] = {sb_blob.info, sb_meta.info, sb_flags.info};
             FTQ_VK_RETURN_IF_ERR(encoder_bind_and_dispatch(
@@ -776,8 +784,14 @@ ftq_status build_static_moe_part(
             return fst;
         }
         const auto *fl = static_cast<const uint32_t *>(flags_buf.mapped);
-        part->shared_rot_in = all_sin_present && (fl[0] == 0u);
-        part->shared_rot_out = all_sout_present && (fl[1] == 0u);
+        if (any_custom_e2m1 && fl[2] != 0u) {
+            release_or_defer_buffer(ctx, part->slot_meta_buf, part->deferred_meta_node);
+            return FTQ_ERROR_CORRUPT;
+        }
+        if (n_slots > 1u) {
+            part->shared_rot_in = all_sin_present && (fl[0] == 0u);
+            part->shared_rot_out = all_sout_present && (fl[1] == 0u);
+        }
     }
 
     if (part->shared_rot_in) {
@@ -881,8 +895,7 @@ ftq_status vulkan_moe_table_create_impl(void *ctx_impl, const ftq_moe_table_desc
                 return FTQ_ERROR_ABI_MISMATCH;
             }
             if (pd.cls.reserved[0] != 0u || pd.cls.reserved[1] != 0u ||
-                (pd.cls.flags & FTQ_FLAG_PASSTHROUGH) != 0u ||
-                ftq_internal::is_lut_e2m1(pd.cls.lut_kind)) {
+                (pd.cls.flags & FTQ_FLAG_PASSTHROUGH) != 0u) {
                 cleanup_parts();
                 return FTQ_ERROR_UNSUPPORTED;
             }

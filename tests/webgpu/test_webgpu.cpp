@@ -89,9 +89,7 @@ struct EncodedTensorOwned {
         ftq_format fmt{};
         ftq_format_init(&fmt, rows, cols, rate_q3);
         fmt.flags = flags;
-        fmt.lut_kind = lut_kind;
-        fmt.lut_id = FTQ_LUT_ID_GAUSS_FIB;
-        fmt.lut_version = FTQ_LUT_VER_V1;
+        ftq_format_set_lut_kind(&fmt, lut_kind);
         fmt.scale_kind = scale_kind;
         ftq_rate_spec rspec{};
         if (ftq_rate_info(rate_q3, &rspec) == FTQ_OK && rspec.fine_bits > 0u) {
@@ -2003,6 +2001,146 @@ int test_webgpu_abi_and_op_check(ftq_ctx *ctx) {
     return 0;
 }
 
+int test_webgpu_e2m1_lut(ftq_ctx *ctx) {
+    // 1. Built-in E2M1 IDs 1..6 (explicitly setting view.lut = nullptr to verify lut_id resolution!),
+    //    covering DECODE (F32/F16), GET_ROWS (16x16 & ROW_TILE), GEMV (F32/F16), GEMM (fused & tiled, FP16), and Fused SwiGLU.
+    const uint16_t lids[6] = {
+        FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_ID_E2M1_S150, FTQ_LUT_ID_E2M1_R165,
+        FTQ_LUT_ID_E2M1_P1_ROT, FTQ_LUT_ID_E2M1_P1_UNROT, FTQ_LUT_ID_E2M1_P1_ROT_LO
+    };
+    ftq_test::Rng rng{9600u};
+    for (uint16_t lid : lids) {
+        const uint32_t fl = (lid == FTQ_LUT_ID_E2M1_P1_ROT || lid == FTQ_LUT_ID_E2M1_P1_ROT_LO)
+            ? FTQ_FLAG_ROT_IN_128 : 0u;
+        const uint16_t rq3 = (lid == FTQ_LUT_ID_E2M1_P1_ROT_LO) ? FTQ_BPW_2_000 : FTQ_BPW_2_625;
+        std::vector<float> src_w(48u * 128u);
+        for (float &v : src_w) v = rng.grand();
+        ftq::OwnedTensor ot = ftq::encode_f32(
+            src_w.data(), 48u, 128u, rq3, fl, FTQ_QUALITY_FAST,
+            &EncodedTensorOwned::test_pool(), nullptr, FTQ_LUT_E2M1_1024, FTQ_SCALE_FP16, lid);
+        CHECK(ot.fmt.lut_kind == FTQ_LUT_E2M1_1024 && ot.fmt.lut_id == lid, "wgpu e2m1 encoded lut_id");
+        ftq_tensor tv_full = ot.view();
+
+        ftq_weight *wt = nullptr;
+        CHECK(ftq_webgpu_tensor_create(ctx, &tv_full, &wt) == FTQ_OK && wt != nullptr, "wgpu e2m1 bind builtin");
+        ftq_weight_info wi{};
+        ftq_weight_info_init(&wi);
+        CHECK(ftq_weight_get_info(wt, &wi) == FTQ_OK && (wi.caps & FTQ_WEIGHT_CAP_FP16_SAFE) != 0u,
+              "wgpu e2m1 fp16_safe");
+
+        std::vector<float> dec_cpu(48u * 128u), dec_gpu(48u * 128u);
+        CHECK(ftq_test::cpu_decode_f32(&tv_full, 0, 0, dec_cpu.data(), 128u * 4u, FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+              "wgpu e2m1 cpu decode");
+        CHECK(ftq_webgpu_decode_f32(ctx, wt, dec_gpu.data(), 0, FTQ_DECODE_DEFAULT) == FTQ_OK,
+              "wgpu e2m1 gpu decode");
+        CHECK(max_abs_diff(dec_gpu.data(), dec_cpu.data(), dec_cpu.size()) < 1e-5f,
+              "wgpu e2m1 builtin decode_f32 exact lut_id match");
+
+        const int32_t rids[3] = {47, 0, 23};
+        std::vector<float> gr_cpu = ot.get_rows_f32(rids, 3u, nullptr), gr_gpu(3u * 128u);
+        CHECK(ftq_webgpu_get_rows_f32(ctx, wt, rids, 3u, gr_gpu.data(), 0) == FTQ_OK, "wgpu e2m1 get_rows");
+        CHECK(max_abs_diff(gr_gpu.data(), gr_cpu.data(), gr_cpu.size()) < 1e-5f, "wgpu e2m1 get_rows match");
+
+        for (uint32_t batch : {1u, 16u, 64u}) {
+            std::vector<float> hx(size_t(batch) * 128u), hy_cpu(size_t(batch) * 48u), hy_gpu(size_t(batch) * 48u);
+            for (float &v : hx) v = rng.grand();
+            CHECK(ftq_test::cpu_gemm_f32(&tv_full, batch, hx.data(), 128u * 4u, hy_cpu.data(), 48u * 4u, nullptr) == FTQ_OK,
+                  "wgpu e2m1 cpu gemm");
+            if (batch == 1u) {
+                CHECK(ftq_webgpu_gemv_f32(ctx, wt, hx.data(), hy_gpu.data()) == FTQ_OK, "wgpu e2m1 gemv");
+            } else {
+                CHECK(ftq_webgpu_gemm_f32(ctx, wt, batch, hx.data(), 0, hy_gpu.data(), 0, FTQ_PREC_ALLOW_FP16) == FTQ_OK,
+                      "wgpu e2m1 gemm fp16");
+            }
+            CHECK(max_norm_rel_diff(hy_gpu.data(), hy_cpu.data(), hy_cpu.size(), 1e-4f) < 5e-4f,
+                  "wgpu e2m1 gemv/gemm match");
+        }
+        ftq_webgpu_tensor_destroy(wt);
+    }
+
+    // 2. Fitted custom 1024B E2M1 LUT + VAR_RATE + ROW_TILE + Fused SwiGLU + 100-iter warm counters + 0x88 corrupt rejection.
+    {
+        EncodedTensorOwned enc_c, enc_g, enc_rt;
+        const std::vector<uint16_t> vr = {FTQ_BPW_2_000, FTQ_BPW_2_750};
+        CHECK(enc_c.build(32u, 128u, FTQ_BPW_2_500, 0u, FTQ_LUT_E2M1_1024, FTQ_SCALE_FP16, 9701u, nullptr, &vr, /*fit_custom=*/true),
+              "wgpu e2m1 fit custom var_rate");
+        CHECK(enc_c.view.fmt.lut_kind == FTQ_LUT_E2M1_1024 &&
+              (enc_c.view.fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0u &&
+              enc_c.owned.custom_lut.size() == 1024u,
+              "wgpu e2m1 custom 1024B");
+        CHECK(enc_g.build(32u, 128u, FTQ_BPW_2_500, 0u, FTQ_LUT_E2M1_1024, FTQ_SCALE_FP16, 9702u),
+              "wgpu e2m1 gate");
+        CHECK(enc_rt.build(16u, 256u, FTQ_BPW_2_500, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128,
+                           FTQ_LUT_E2M1_1024, FTQ_SCALE_FP16, 9703u),
+              "wgpu e2m1 row_tile");
+
+        ftq_weight *wc = nullptr, *wg = nullptr, *wrt = nullptr;
+        CHECK(ftq_webgpu_tensor_create(ctx, &enc_c.view, &wc) == FTQ_OK, "wgpu bind custom e2m1");
+        CHECK(ftq_webgpu_tensor_create(ctx, &enc_g.view, &wg) == FTQ_OK, "wgpu bind gate e2m1");
+        CHECK(ftq_webgpu_tensor_create(ctx, &enc_rt.view, &wrt) == FTQ_OK, "wgpu bind rt e2m1");
+
+        const int32_t rids[2] = {15, 3};
+        std::vector<float> rt_cpu = enc_rt.owned.get_rows_f32(rids, 2u, nullptr), rt_gpu(2u * 256u);
+        CHECK(ftq_webgpu_get_rows_f32(ctx, wrt, rids, 2u, rt_gpu.data(), 0) == FTQ_OK, "wgpu e2m1 rt get_rows");
+        CHECK(max_norm_rel_diff(rt_gpu.data(), rt_cpu.data(), rt_cpu.size(), 1e-4f) < 1e-4f, "wgpu e2m1 rt match");
+
+        const uint32_t B = 4u;
+        std::vector<float> hx(B * 128u), hy_cpu(B * 32u), hy_gpu(B * 32u);
+        for (float &v : hx) v = rng.grand();
+        WGPUDevice dev = ftq_webgpu_device(ctx);
+        detail::ScopedWgpuBuf bx, by;
+        CHECK(bx.alloc(dev, hx.size() * sizeof(float), hx.data()) &&
+              by.alloc(dev, hy_gpu.size() * sizeof(float), nullptr), "wgpu e2m1 glu io");
+
+        ftq_epilogue ep{};
+        ftq_epilogue_init(&ep);
+        ep.glu_op = FTQ_GLU_SWIGLU;
+        ep.w_gate = wg;
+        ftq_linear_op lop{};
+        ftq_linear_op_init(&lop);
+        lop.batch = B;
+        lop.x = bx.as_buf(hx.size() * sizeof(float));
+        lop.y = by.as_buf(hy_gpu.size() * sizeof(float));
+        lop.epilogue = &ep;
+        ftq_cmd sync_cmd = ftq_cmd_webgpu(nullptr, ftq_buf_null());
+        CHECK(ftq_linear(ctx, &sync_cmd, wc, &lop) == FTQ_OK, "wgpu e2m1 fused swiglu");
+#ifdef FTQ_TEST_COUNTERS
+        const ftq_test_snapshot warm;
+        for (int it = 0; it < 100; ++it) {
+            CHECK(ftq_linear(ctx, &sync_cmd, wc, &lop) == FTQ_OK, "wgpu e2m1 warm linear");
+        }
+        CHECK(warm.delta(FTQ_TEST_LUT) == 0 && warm.steady("WebGPU E2M1 linear"), "wgpu e2m1 warm 0 LUT");
+#endif
+        ftq_epilogue ep_cpu = ep;
+        ep_cpu.w_gate = nullptr;
+        CHECK(ftq_test::cpu_gemm_f32_with_epilogue(&enc_c.view, &enc_g.view, B, hx.data(), 0,
+                                                   nullptr, nullptr, &ep_cpu, hy_cpu.data(), 0, nullptr) == FTQ_OK,
+              "wgpu e2m1 glu cpu");
+        CHECK(detail::read_back_buf(ctx, by.buf, 0u, hy_gpu.size() * sizeof(float), hy_gpu.data()), "wgpu e2m1 glu rb");
+        CHECK(max_norm_rel_diff(hy_gpu.data(), hy_cpu.data(), hy_cpu.size(), 1e-5f) < 1e-4f, "wgpu e2m1 glu match");
+
+        // Negative corrupt 0x88 nibble test -> FTQ_ERROR_CORRUPT
+        ftq::OwnedTensor bad = enc_c.owned;
+        bad.custom_lut[257] |= 0x08u;
+        ftq_tensor bad_tv = bad.view();
+        ftq_weight *wbad = nullptr;
+        CHECK(ftq_webgpu_tensor_create(ctx, &bad_tv, &wbad) == FTQ_ERROR_CORRUPT && wbad == nullptr,
+              "wgpu corrupt 0x08 custom E2M1 rejected");
+        bad.custom_lut[257] = 0x11u;
+        bad.custom_lut[1023] |= 0x80u;
+        bad_tv = bad.view();
+        CHECK(ftq_webgpu_tensor_create(ctx, &bad_tv, &wbad) == FTQ_ERROR_CORRUPT && wbad == nullptr,
+              "wgpu corrupt 0x80 custom E2M1 rejected");
+
+        ftq_webgpu_tensor_destroy(wrt);
+        ftq_webgpu_tensor_destroy(wg);
+        ftq_webgpu_tensor_destroy(wc);
+    }
+
+    std::printf("[WebGPU] PASS Native Packed E2M1 FP4 LUT checks\n");
+    return 0;
+}
+
 } // namespace
 
 int ftq_test_webgpu_suite(void) {
@@ -2024,6 +2162,7 @@ int ftq_test_webgpu_suite(void) {
     if (rc == 0 && !smoke_only) rc = test_limits_errors_epilogue_and_fp16_safety(ctx);
     if (rc == 0 && !smoke_only) rc = test_multithread_ieee_f16_and_static_gemm(ctx);
     if (rc == 0) rc = test_webgpu_abi_and_op_check(ctx);
+    if (rc == 0) rc = test_webgpu_e2m1_lut(ctx);
 
     ftq_webgpu_destroy(ctx);
     return rc;

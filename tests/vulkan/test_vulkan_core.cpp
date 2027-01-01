@@ -53,11 +53,10 @@ ftq::OwnedTensor make_synthetic_tensor(uint32_t rows, uint32_t cols, uint16_t ra
     ftq::OwnedTensor t;
     ftq_format_init(&t.fmt, rows, cols, rate_q3);
     t.fmt.flags = flags;
-    t.fmt.lut_kind = (lut_kind == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind(rate_q3) : lut_kind;
+    const uint8_t resolved_lk = (lut_kind == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind(rate_q3) : lut_kind;
+    ftq_format_set_lut_kind(&t.fmt, resolved_lk);
     t.fmt.scale_kind = scale_kind;
     if ((flags & FTQ_FLAG_CUSTOM_LUT) != 0u) {
-        t.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
-        t.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
         t.custom_lut.assign(ftq_lut_byte_size(t.fmt.lut_kind), 0u);
     }
 
@@ -1556,6 +1555,177 @@ int test_vk_v2_core_abi_and_op_check(ftq_ctx *vctx) {
     ftq_weight_destroy(w);
     return 0;
 }
+
+int test_vk_e2m1_core_decode_get_rows_and_validation(ftq_ctx *vctx) {
+    // 1. All 6 built-in E2M1 V1 tables (lut_id 1..6) + custom 1024B E2M1 LUT across decode F32/F16/I8 & get_rows.
+    const uint16_t builtin_ids[6] = {
+        FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_ID_E2M1_S150, FTQ_LUT_ID_E2M1_R165,
+        FTQ_LUT_ID_E2M1_P1_ROT, FTQ_LUT_ID_E2M1_P1_UNROT, FTQ_LUT_ID_E2M1_P1_ROT_LO
+    };
+    for (uint16_t lid : builtin_ids) {
+        const uint32_t fl = (lid == FTQ_LUT_ID_E2M1_P1_ROT || lid == FTQ_LUT_ID_E2M1_P1_ROT_LO)
+            ? FTQ_FLAG_ROT_IN_128 : 0u;
+        const uint16_t rq3 = (lid == FTQ_LUT_ID_E2M1_P1_ROT_LO) ? FTQ_BPW_2_000 : FTQ_BPW_2_750;
+        ftq::OwnedTensor ot = make_synthetic_tensor(32u, 128u, rq3, fl, FTQ_LUT_E2M1_1024, FTQ_SCALE_FP16, 7100u + lid);
+        ot.fmt.lut_id = lid;
+        ot.fmt.lut_version = FTQ_LUT_VER_V1;
+        ftq_tensor tv = ot.view();
+
+        ftq_weight *vt = nullptr;
+        CHECK(ftq_vulkan_tensor_create(vctx, &tv, &vt) == FTQ_OK && vt != nullptr, "vk e2m1 builtin bind");
+        CHECK(ftq_vulkan_tensor_is_w8a8_eligible(vt) == 1, "vk e2m1 builtin w8a8 eligible");
+        ftq_weight_info wi{};
+        ftq_weight_info_init(&wi);
+        CHECK(ftq_weight_get_info(vt, &wi) == FTQ_OK && (wi.caps & FTQ_WEIGHT_CAP_FP16_SAFE) != 0u,
+              "vk e2m1 builtin fp16 safe");
+
+        std::vector<float> cpu_f32(32u * 128u), gpu_f32(32u * 128u);
+        CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, cpu_f32.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+              "vk e2m1 cpu decode_f32");
+        CHECK(ftq_vulkan_decode_f32(vctx, vt, gpu_f32.data(), FTQ_DECODE_DEFAULT) == FTQ_OK,
+              "vk e2m1 gpu decode_f32");
+        for (size_t i = 0; i < cpu_f32.size(); ++i) {
+            CHECK(std::fabs(cpu_f32[i] - gpu_f32[i]) <= 1e-5f * (1.0f + std::fabs(cpu_f32[i])),
+                  "vk e2m1 builtin decode_f32 matches CPU");
+        }
+
+        // Exact 1/64 dyadic INT8 grid decode parity (STORED / KEEP_ROTATED domain)
+        std::vector<int8_t> cpu_q8(32u * 128u), gpu_q8(32u * 128u);
+        std::vector<float> cpu_sc(32u), gpu_sc(32u);
+        CHECK(ftq_test::cpu_dequant_i8(&tv, 0u, 0u, cpu_q8.data(), 128, cpu_sc.data(),
+                                       FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK,
+              "vk e2m1 cpu dequant_i8");
+        CHECK(ftq_vulkan_dequant_i8(vctx, vt, gpu_q8.data(), gpu_sc.data()) == FTQ_OK,
+              "vk e2m1 gpu dequant_i8");
+        for (size_t i = 0; i < cpu_q8.size(); ++i) {
+            CHECK(cpu_q8[i] == gpu_q8[i], "vk e2m1 builtin dequant_i8 q8 exact");
+        }
+        for (size_t r = 0; r < cpu_sc.size(); ++r) {
+            CHECK(std::fabs(cpu_sc[r] - gpu_sc[r]) <= 1e-6f * (1.0f + std::fabs(cpu_sc[r])),
+                  "vk e2m1 builtin dequant_i8 scale exact");
+        }
+
+        // get_rows parity
+        const int32_t rids[3] = {31, 0, 17};
+        std::vector<float> gr_cpu = ot.get_rows_f32(rids, 3u, nullptr);
+        std::vector<float> gr_gpu(3u * 128u);
+        CHECK(ftq_vulkan_get_rows_f32(vctx, vt, rids, 3u, gr_gpu.data(), 0) == FTQ_OK, "vk e2m1 get_rows");
+        for (size_t i = 0; i < gr_cpu.size(); ++i) {
+            CHECK(std::fabs(gr_cpu[i] - gr_gpu[i]) <= 1e-5f * (1.0f + std::fabs(gr_cpu[i])),
+                  "vk e2m1 get_rows matches CPU");
+        }
+        ftq_vulkan_tensor_destroy(vt);
+    }
+
+    // 2. Custom 1024B E2M1 LUT + ROW_TILE + VAR_RATE + warm counters + corrupt 0x88 rejection (host & device blob).
+    {
+        ftq::OwnedTensor ct = make_synthetic_tensor(
+            32u, 128u, FTQ_BPW_3_000, FTQ_FLAG_CUSTOM_LUT | FTQ_FLAG_VAR_RATE,
+            FTQ_LUT_E2M1_1024, FTQ_SCALE_FP16, 7200u);
+        ct.row_meta[0].rate_q3 = FTQ_BPW_2_000;
+        ct.row_meta[0].fine_delta = 0.0f;
+        ct.row_meta[0].byte_offset = 0u;
+        ct.row_meta[1].rate_q3 = FTQ_BPW_3_000;
+        ct.row_meta[1].fine_delta = 8.0f / 64.0f;
+        ct.row_meta[1].byte_offset = 8u * 4u * uint64_t(FTQ_BPW_2_000);
+        ct.payload.resize(8u * 4u * (FTQ_BPW_2_000 + FTQ_BPW_3_000), 0x5Au);
+        for (size_t i = 0; i < 1024u; ++i) {
+            ct.custom_lut[i] = uint8_t(((i * 3u) & 7u) | (((i * 5u + 1u) & 7u) << 4u));
+        }
+        ftq_tensor ctv = ct.view();
+        ftq_weight *vct = nullptr;
+        CHECK(ftq_vulkan_tensor_create(vctx, &ctv, &vct) == FTQ_OK && vct != nullptr, "vk custom e2m1 var_rate bind");
+        CHECK(ftq_vulkan_tensor_is_w8a8_eligible(vct) == 1, "vk custom e2m1 var_rate on-grid w8a8");
+
+        std::vector<float> cpu_dec(32u * 128u), gpu_dec(32u * 128u);
+        CHECK(ftq_test::cpu_decode_f32(&ctv, 0, 0, cpu_dec.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+              "vk custom e2m1 cpu decode");
+        CHECK(ftq_vulkan_decode_f32(vctx, vct, gpu_dec.data(), FTQ_DECODE_DEFAULT) == FTQ_OK,
+              "vk custom e2m1 gpu decode");
+        for (size_t i = 0; i < cpu_dec.size(); ++i) {
+            CHECK(std::fabs(cpu_dec[i] - gpu_dec[i]) <= 1e-5f * (1.0f + std::fabs(cpu_dec[i])),
+                  "vk custom e2m1 var_rate decode matches CPU");
+        }
+
+#ifdef FTQ_TEST_COUNTERS
+        detail::HostIoBuf dst_io;
+        CHECK(dst_io.alloc(vctx, 32u * 128u * sizeof(float), nullptr) == FTQ_OK, "vk e2m1 warm dst");
+        ftq_decode_op dop{};
+        ftq_decode_op_init(&dop);
+        dop.dst = dst_io.as_buf(32u * 128u * sizeof(float));
+        dop.dst_dtype = FTQ_DTYPE_F32;
+        ftq_cmd cmd = ftq_cmd_vulkan(nullptr, ftq_buf_null());
+        CHECK(ftq_decode(vctx, &cmd, vct, &dop) == FTQ_OK, "vk e2m1 warmup decode");
+        const ftq_test_snapshot warm;
+        for (int it = 0; it < 100; ++it) {
+            CHECK(ftq_decode(vctx, &cmd, vct, &dop) == FTQ_OK, "vk e2m1 warm decode");
+        }
+        CHECK(warm.delta(FTQ_TEST_LUT) == 0 && warm.steady("Vulkan E2M1 decode"), "vk e2m1 warm 0 LUT");
+#endif
+        ftq_vulkan_tensor_destroy(vct);
+
+        // ROW_TILE + E2M1 get_rows & decode_f16
+        ftq::OwnedTensor rtt = make_synthetic_tensor(
+            16u, 256u, FTQ_BPW_2_500, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128,
+            FTQ_LUT_E2M1_1024, FTQ_SCALE_FP16, 7250u);
+        ftq_tensor rtv = rtt.view();
+        ftq_weight *vrt = nullptr;
+        CHECK(ftq_vulkan_tensor_create(vctx, &rtv, &vrt) == FTQ_OK && vrt != nullptr, "vk e2m1 row_tile bind");
+        const int32_t rr[2] = {15, 2};
+        std::vector<float> r_cpu = rtt.get_rows_f32(rr, 2u, nullptr), r_gpu(2u * 256u);
+        CHECK(ftq_vulkan_get_rows_f32(vctx, vrt, rr, 2u, r_gpu.data(), 0) == FTQ_OK, "vk e2m1 row_tile get_rows");
+        for (size_t i = 0; i < r_cpu.size(); ++i) {
+            CHECK(std::fabs(r_cpu[i] - r_gpu[i]) <= 1e-4f * (1.0f + std::fabs(r_cpu[i])),
+                  "vk e2m1 row_tile get_rows matches CPU");
+        }
+        ftq_vulkan_tensor_destroy(vrt);
+
+        // Binary16 fine_delta overflow safety: max_lut=1.5 + 0.5 * 65504.0f = 32753.5 <= 65504 (safe),
+        // whereas fb=2 (half_range=1.5): 1.5 + 1.5 * 43680.0f = 65521.5 -> rounds to +Inf in binary16!
+        ftq::OwnedTensor ovf_f16 = make_synthetic_tensor(
+            16u, 16u, FTQ_BPW_4_000, 0u, FTQ_LUT_E2M1_1024, FTQ_SCALE_FP16, 7260u);
+        ovf_f16.fmt.fine_delta = 43679.5f; // max_lut(1.5) + 1.5*43679.5 = 65520.75 (>65504; even at 43669.0: 1.5+65503.5=65505 -> rounds to 65504 or +Inf at 65520)
+        ftq_tensor ovf_tv = ovf_f16.view();
+        ftq_weight *vovf = nullptr;
+        CHECK(ftq_vulkan_tensor_create(vctx, &ovf_tv, &vovf) == FTQ_OK, "vk e2m1 fp16 ovf bind");
+        ftq_weight_info owi{};
+        ftq_weight_info_init(&owi);
+        CHECK(ftq_weight_get_info(vovf, &owi) == FTQ_OK && (owi.caps & FTQ_WEIGHT_CAP_FP16_SAFE) == 0u,
+              "vk e2m1 binary16 overflow disables FP16_SAFE");
+        ftq_vulkan_tensor_destroy(vovf);
+
+        // Negative test A: corrupt 0x88 nibble in host tensor bind -> FTQ_ERROR_CORRUPT
+        ftq::OwnedTensor bad_t = make_synthetic_tensor(
+            16u, 16u, FTQ_BPW_2_000, FTQ_FLAG_CUSTOM_LUT, FTQ_LUT_E2M1_1024, FTQ_SCALE_FP16, 7300u);
+        for (size_t i = 0; i < 1024u; ++i) bad_t.custom_lut[i] = 0x21u;
+        uint64_t bsz = 0u, bw = 0u;
+        ftq_tensor good_tv = bad_t.view();
+        CHECK(ftq_blob_size(&good_tv, &bsz) == FTQ_OK, "vk good e2m1 blob_size");
+        std::vector<uint8_t> good_blob(bsz);
+        CHECK(ftq_blob_write(&good_tv, good_blob.data(), bsz, &bw) == FTQ_OK, "vk good e2m1 blob_write");
+
+        bad_t.custom_lut[513] = 0x81u; // illegal sign bit 7
+        ftq_tensor bad_tv = bad_t.view();
+        ftq_weight *vbad = nullptr;
+        CHECK(ftq_vulkan_tensor_create(vctx, &bad_tv, &vbad) == FTQ_ERROR_CORRUPT && vbad == nullptr,
+              "vk host corrupt 0x88 custom E2M1 rejected");
+
+        // Negative test B: corrupt 0x88 nibble mutated inside device-resident VkBuffer -> FTQ_ERROR_CORRUPT!
+        ftq_blob_layout blay{};
+        CHECK(ftq_blob_parse_header_bounded(good_blob.data(), bsz, &blay) == FTQ_OK, "vk parse e2m1 blob hdr");
+        std::vector<uint8_t> dev_corrupt = good_blob;
+        dev_corrupt[blay.lut_offset + 777u] |= 0x08u; // illegal sign bit 3 in device LUT bytes
+        detail::HostIoBuf dev_blob_buf;
+        CHECK(dev_blob_buf.alloc(vctx, bsz, dev_corrupt.data()) == FTQ_OK, "vk alloc corrupt dev blob");
+        ftq_weight_bind_desc dbd{};
+        ftq_weight_bind_desc_init(&dbd);
+        dbd.blob = dev_blob_buf.as_buf(bsz);
+        dbd.host_hdr64 = dev_corrupt.data();
+        CHECK(ftq_weight_bind(vctx, &dbd, &vbad) == FTQ_ERROR_CORRUPT && vbad == nullptr,
+              "vk device-blob corrupt 0x08 custom E2M1 rejected");
+    }
+    return 0;
+}
 } // namespace
 
 int ftq_test_vulkan_core(void) {
@@ -2032,6 +2202,7 @@ int ftq_test_vulkan_core(void) {
     CHECK(test_vk04_vk07_vk08_validation_and_limits(dinfo) == 0, "VK-04/07/08 regression");
     CHECK(test_vk09_vk11_vk12_vk14_core_regressions(vctx, dinfo) == 0, "VK-09/11/12/14 regression");
     CHECK(test_vk_v2_core_abi_and_op_check(vctx) == 0, "v2 core ABI & op_check");
+    CHECK(test_vk_e2m1_core_decode_get_rows_and_validation(vctx) == 0, "E2M1 core decode/get_rows/validation");
 
     ftq_vulkan_destroy(vctx);
     printf("[PASS] Vulkan Core (57 rates, rotations, var-rate, custom LUT, dequant_i8, get_rows, ext device, blob wrap, encoder, VK-01..14 regressions)\n");
