@@ -15,11 +15,11 @@ struct SplitKPlan {
     uint32_t slices = 1;
 };
 
-static SplitKPlan split_k_plan(const ftq_metal_tensor *w, uint32_t m) {
+static SplitKPlan split_k_plan(const ftq_metal_tensor *w, uint32_t m, uint32_t n) {
     if (m < 16 || m > 512 || w->fmt.flags != FTQ_FLAG_ROT_BOTH_128 ||
         (w->fmt.lut_kind != FTQ_LUT_INT8_1024 && w->fmt.lut_kind != FTQ_LUT_FP16_1024 &&
          w->fmt.lut_kind != FTQ_LUT_E2M1_1024)) return {};
-    const uint32_t n = w->fmt.rows, k = w->fmt.cols;
+    const uint32_t k = w->fmt.cols;
     const uint32_t band = (m - 1) / 64;
     uint32_t tm = m == 16 ? 16 : m <= 32 ? 32 : 64;
     uint32_t slices = 1;
@@ -532,7 +532,10 @@ static void dispatch_rot_gemv(Encoder e, const ftq_metal_tensor *w, uint32_t gro
     const unsigned threads = w->rot_threads ? w->rot_threads :
         split_k_threads(w->gemv_f32_opt_rot_in, w->pc / 16u, groups, target_sgs, 4u);
     [e setThreadgroupMemoryLength:(threads / 32u) * 128u * sizeof(float) atIndex:0];
-    [e dispatchThreadgroups:MTLSizeMake(groups / w->rot_tile_rows, 1u, 1u)
+    // Match gemv_f32_opt_rot_in_body: two Q tiles per group, then one K or V tile.
+    const bool packed_qkv = w->rot_tile_rows == 2 && w->fmt.rows == 6144 && w->pc == 2560;
+    const uint32_t grid = packed_qkv ? 4096u / 32u + 2048u / 16u : groups / w->rot_tile_rows;
+    [e dispatchThreadgroups:MTLSizeMake(grid, 1u, 1u)
       threadsPerThreadgroup:MTLSizeMake(threads, 1u, 1u)];
 }
 
@@ -967,23 +970,57 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
 
             // Reserve activation buffers before optional partials. A missing pipeline or
             // allocation failure must restore both the unsplit grid and its epilogue.
-            SplitKPlan split;
+            struct Projection {
+                uint32_t row;
+                uint32_t rows;
+                size_t offset;
+                SplitKPlan plan;
+            };
+            const Projection whole{0, yf_row_stride, 0, {}};
+            Projection projections[2] = {whole, {}};
+            unsigned count = 1;
             if (use_fp16_mma && do_post_fwht && !overlap && !shared_prep &&
                 ld_x == w->fmt.cols && ld_y == w->fmt.rows) {
-                split = split_k_plan(w, batch);
-                if (split.pipeline) {
-                    size_t bytes = 0;
-                    if (ftq_internal::safe_mul_size(yf_bytes, size_t(split.slices), &bytes) &&
-                        bytes <= (16u << 20))
-                        yf = checkout_split_planes(c, cmd, bytes);
-                    if (!yf) split = {};
+                // K and V have identical schedules. Keep Q independent even when Q
+                // uses a single plane and KV uses Split-K (e.g. batch 384).
+                size_t bytes = 0;
+                if (w->rot_tile_rows == 2 && w->fmt.cols == 2560 && w->fmt.rows == 6144 &&
+                    batch >= 16 && batch <= 512) {
+                    const auto q = split_k_plan(w, batch, 4096);
+                    const auto kv = split_k_plan(w, batch, 1024);
+                    if (q.pipeline || kv.pipeline) {
+                        // One checkout avoids aliasing between concurrent dispatches.
+                        // Each region is bounded by the standalone 16 MiB plane budget.
+                        const size_t q_bytes = size_t(batch) * 4096 * sizeof(float) * q.slices;
+                        const size_t kv_bytes = size_t(batch) * 2048 * sizeof(float) * kv.slices;
+                        if (q_bytes <= (16u << 20) && kv_bytes <= (16u << 20)) {
+                            projections[0] = {0, 4096, 0, q};
+                            projections[1] = {4096, 2048, q_bytes, kv};
+                            count = 2;
+                            bytes = q_bytes + kv_bytes;
+                        }
+                    }
+                } else {
+                    const auto plan = split_k_plan(w, batch, w->fmt.rows);
+                    size_t required = 0;
+                    if (plan.pipeline && ftq_internal::safe_mul_size(yf_bytes, size_t(plan.slices), &required) &&
+                        required <= (16u << 20)) {
+                        projections[0].plan = plan;
+                        bytes = required;
+                    }
+                }
+                if (bytes) {
+                    yf = checkout_split_planes(c, cmd, bytes);
+                    if (!yf) {
+                        projections[0] = whole;
+                        count = 1;
+                    }
                 }
             }
             if (need_y_scratch && !yf) {
                 yf = checkout_scratch(c, cmd, yf_bytes);
                 if (!yf) return FTQ_ERROR_OUT_OF_MEMORY;
             }
-            const uint32_t splits = split.slices;
             bool enc_owned = true, enc_conc = false;
             Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
             if (!e) return FTQ_ERROR_BACKEND;
@@ -991,11 +1028,14 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                 encode_dense_mma_prep(e, c, w, batch, bx, off_x, (uint64_t)ld_x, x_act, x_scales, use_w8a8);
             }
             stage_barrier(e, enc_conc, x_act, x_scales);
-            {
-                uint32_t out_rows_lim = w->outSigns ? w->pr : w->fmt.rows;
+            for (unsigned index = 0; index < count; ++index) {
+                const auto &part = projections[index];
+                const auto &split = part.plan;
+                const uint32_t splits = split.slices;
+                const uint32_t out_rows_lim = part.rows;
                 uint32_t cfg[4] = {w->pc / 16u, out_rows_lim, batch, splits > 1u ? splits : 0u};
                 uint32_t dims_pad[2] = {w->pc, w->pr};
-                uint64_t ld_y_u64 = need_y_scratch ? (uint64_t)yf_row_stride : (uint64_t)ld_y;
+                uint64_t ld_y_u64 = need_y_scratch ? (uint64_t)part.rows : (uint64_t)ld_y;
                 const bool use_fp4_tensor =
                     (!use_w8a8) && (splits <= 1u) && ((w->pc & 31u) == 0u) && (w->gemm_fp4_tensor != nil);
                 const bool use_tensor = use_w8a8 || use_fp4_tensor || (w->gemm_f16_tensor != nil);
@@ -1006,12 +1046,12 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                                                          : (use_tensor ? w->gemm_f16_tensor : w->gemm_f16_mma));
                 [e setComputePipelineState:(split.pipeline ? split.pipeline : mma_pso)];
                 [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
-                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+                [e setBuffer:w->tile_row_rates offset:(part.row / 16u) * sizeof(TileRowRate) atIndex:1];
                 [e setBuffer:(use_w8a8 ? w->lutI8 : (use_fp4_tensor ? w->lutE2M1 : lut_gemm_buf)) offset:0 atIndex:2];
-                [e setBuffer:w->scales offset:0 atIndex:3];
+                [e setBuffer:w->scales offset:part.row * sizeof(float) atIndex:3];
                 [e setBuffer:x_act offset:0 atIndex:4];
                 [e setBuffer:x_scales offset:0 atIndex:5];
-                [e setBuffer:(yf ? yf : by) offset:(yf ? 0u : off_y) atIndex:6];
+                [e setBuffer:(yf ? yf : by) offset:(yf ? part.offset : off_y) atIndex:6];
                 [e setBytes:cfg length:sizeof(cfg) atIndex:7];
                 [e setBytes:dims_pad length:sizeof(dims_pad) atIndex:8];
                 [e setBytes:&ld_y_u64 length:sizeof(ld_y_u64) atIndex:9];
@@ -1021,22 +1061,27 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             }
             if (do_post_fwht) {
                 stage_barrier(e, enc_conc, yf);
-                uint32_t ocfg[4] = {w->fmt.rows, w->pr, batch, splits > 1u ? splits : 0u};
-                uint64_t ld_y_u64 = (uint64_t)ld_y;
-                if (splits > 1u) {
-                    [e setComputePipelineState:c->fwht128SplitK];
-                    [e setBuffer:w->scales offset:0 atIndex:5];
-                    [e setBuffer:x_scales offset:0 atIndex:6];
-                } else {
-                    [e setComputePipelineState:c->fwht128BatchF32CropStrided];
+                for (unsigned index = 0; index < count; ++index) {
+                    const auto &part = projections[index];
+                    const uint32_t splits = part.plan.slices;
+                    const uint32_t valid = std::min(part.rows, w->fmt.rows - part.row);
+                    uint32_t ocfg[4] = {valid, part.rows, batch, splits > 1u ? splits : 0u};
+                    uint64_t ld_y_u64 = (uint64_t)ld_y;
+                    if (splits > 1u) {
+                        [e setComputePipelineState:c->fwht128SplitK];
+                        [e setBuffer:w->scales offset:part.row * sizeof(float) atIndex:5];
+                        [e setBuffer:x_scales offset:0 atIndex:6];
+                    } else {
+                        [e setComputePipelineState:c->fwht128BatchF32CropStrided];
+                    }
+                    [e setBuffer:yf offset:part.offset atIndex:0];
+                    [e setBuffer:by offset:off_y + part.row * sizeof(float) atIndex:1];
+                    [e setBuffer:w->outSigns offset:w->outSignsOffset + part.row / 8u atIndex:2];
+                    [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+                    [e setBytes:&ld_y_u64 length:sizeof(ld_y_u64) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(part.rows / 128u, size_t((uint64_t(batch) + 7u) / 8u), 1u)
+                      threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
                 }
-                [e setBuffer:yf offset:0 atIndex:0];
-                [e setBuffer:by offset:off_y atIndex:1];
-                [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
-                [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
-                [e setBytes:&ld_y_u64 length:sizeof(ld_y_u64) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(w->pr / 128u, size_t((uint64_t(batch) + 7u) / 8u), 1u)
-                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
             } else if (overlap) {
                 stage_barrier(e, enc_conc, yf);
                 uint32_t dims[2] = {out_cols_target, batch};

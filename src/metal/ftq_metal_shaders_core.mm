@@ -1726,6 +1726,11 @@ inline void gemv_f32_opt_rot_in_body(device const uint *payload, device const Ti
                                      device float *y, constant uint4 &cfg,
                                      threadgroup float *x_sm, threadgroup float (*partial)[16],
                                      uint group, uint sg, uint lane, uint nsg, uint tile_rows = 1u) {
+    // Packed K/V use the same one-tile reduction tree as standalone 1024-row projections.
+    if (Wide && tile_rows == 2u && cfg.y == 6144u && cfg.w == 2560u && group >= 128u) {
+        tile_rows = 1u;
+        group += 128u;
+    }
     const uint splits = nsg / tile_rows;
     const uint tr = Wide ? group * tile_rows + sg / splits : group;
     const uint ks = Wide ? sg % splits : sg;

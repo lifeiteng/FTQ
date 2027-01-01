@@ -13,6 +13,59 @@
 #include <cstring>
 #include <limits>
 
+// Packed QKV must preserve the reduction order of all three standalone projections.
+static int test_packed_qkv(ftq_ctx *ctx, const ftq_tensor &tv, ftq_weight *packed, bool sweep) {
+    constexpr uint32_t k = 2560, n = 6144;
+    ftq_weight *parts[3]{};
+    constexpr uint32_t offsets[] = {0, 4096, 5120, n};
+    for (unsigned i = 0; i < 3; ++i) {
+        ftq_tensor t = tv;
+        t.fmt.rows = offsets[i + 1] - offsets[i];
+        t.payload += tv.payload_bytes / n * offsets[i];
+        t.payload_bytes = tv.payload_bytes / n * t.fmt.rows;
+        t.scales = static_cast<const uint8_t *>(tv.scales) + 2 * offsets[i];
+        t.scales_bytes = 2 * t.fmt.rows;
+        t.signs_out += offsets[i] / 8;
+        ftq_weight_bind_desc bd{};
+        ftq_weight_bind_desc_init(&bd);
+        bd.flags = FTQ_BIND_FROM_HOST_TENSOR;
+        bd.host_tensor = &t;
+        CHECK(ftq_weight_bind(ctx, &bd, &parts[i]) == FTQ_OK, "bind standalone QKV");
+    }
+    bool equal = true;
+    for (uint32_t m : {1u, 2u, 16u, 31u, 64u, 91u, 127u, 191u, 256u, 319u, 384u, 447u, 512u}) {
+        if (sweep && m > 2) break;
+        std::vector<float> x(m * k), y(m * n), ref(m * 4096);
+        uint32_t seed = 314159;
+        for (float &v : x) {
+            seed = seed * 1664525u + 1013904223u;
+            v = float(int(seed >> 24) - 128) / 128;
+        }
+        const auto run = [&](ftq_weight *w, float *dst) {
+            return ftq_metal_test::sync_linear_f32(ctx, w, nullptr, m, x.data(), dst,
+                FTQ_PREC_ALLOW_FP16 | (m < 3 ? FTQ_EXEC_DECODE : FTQ_EXEC_PREFILL), nullptr);
+        };
+        CHECK(run(packed, y.data()) == FTQ_OK, "packed QKV");
+        for (unsigned i = 0; i < 3; ++i) {
+            CHECK(run(parts[i], ref.data()) == FTQ_OK, "standalone QKV");
+            const auto width = offsets[i + 1] - offsets[i];
+            for (uint32_t row = 0; row < m; ++row) {
+                if (std::memcmp(y.data() + row * n + offsets[i], ref.data() + row * width, width * sizeof(float))) {
+                    fprintf(stderr, "QKV mismatch projection=%c batch=%u row=%u rate=%u\n",
+                            "QKV"[i], m, row, unsigned(tv.fmt.rate_q3));
+                    equal = false;
+                    break;
+                }
+            }
+        }
+    }
+    for (auto *part : parts) ftq_weight_destroy(part);
+    CHECK(equal, "packed vs standalone QKV bit parity");
+    if (!sweep) printf("[PASS] packed QKV decode and prefill, rate_q3=%u, LUT=%u\n",
+                       unsigned(tv.fmt.rate_q3), unsigned(tv.fmt.lut_kind));
+    return 0;
+}
+
 // Exercise one and two tile rows at the same K and rate, plus the final partial K block.
 static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
     struct Case { uint32_t n, k; uint16_t rate; uint8_t lut; };
@@ -58,7 +111,7 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
         std::vector<uint16_t> scales(c.n);
         for (uint32_t r = 0; r < c.n; ++r) scales[r] = uint16_t(0x3400 + r % 2000);
         std::vector<uint8_t> in(c.k / 8, 0x39), out(c.n / 8, 0x53);
-        if (sweep) {
+        if (sweep || c.n == 6144) {
             std::generate(in.begin(), in.end(), next);
             std::generate(out.begin(), out.end(), next);
         }
@@ -75,6 +128,14 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
         bd.host_tensor = &tv;
         ftq_weight *w = nullptr;
         CHECK(ftq_weight_bind(ctx, &bd, &w) == FTQ_OK, "rotated decode bind");
+        if (c.n == 6144) {
+            ftq_ctx_info info{};
+            ftq_ctx_info_init(&info);
+            CHECK(ftq_ctx_get_info(ctx, &info) == FTQ_OK, "QKV device");
+            if (std::strcmp(info.device_name, "Apple M5 Ultra") == 0) {
+                CHECK(test_packed_qkv(ctx, tv, w, sweep) == 0, "QKV parity");
+            }
+        }
         std::vector<float> x(2 * c.k), y(2 * c.n), single(c.n), ref(c.n);
         for (float &v : x) v = float(int(next() >> 24) - 128) / 128;
         auto run = [&](uint32_t batch, const float *src, float *dst) {
