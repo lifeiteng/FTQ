@@ -527,6 +527,15 @@ static uint32_t gemv_opt_variant(const ftq_metal_tensor *w, uint32_t k_tiles, ui
     return best;
 }
 
+// The single-token and verification paths must partition K identically.
+static void dispatch_rot_gemv(Encoder e, const ftq_metal_tensor *w, uint32_t groups, uint32_t target_sgs) {
+    const unsigned threads = w->rot_threads ? w->rot_threads :
+        split_k_threads(w->gemv_f32_opt_rot_in, w->pc / 16u, groups, target_sgs, 4u);
+    [e setThreadgroupMemoryLength:(threads / 32u) * 128u * sizeof(float) atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(groups / w->rot_tile_rows, 1u, 1u)
+      threadsPerThreadgroup:MTLSizeMake(threads, 1u, 1u)];
+}
+
 static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor *w,
                                        void *mtl_cmd_buf,
                                        void *mtl_buf_x, size_t off_x,
@@ -611,10 +620,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:5];
             [e setBuffer:(do_post_fwht ? yf : by) offset:(do_post_fwht ? 0u : off_y) atIndex:6];
             [e setBytes:rcfg length:sizeof(rcfg) atIndex:7];
-            const unsigned rot_threads = gemv_split_threads(w->gemv_f32_opt_rot_in, rcfg[0], gemv_groups);
-            [e setThreadgroupMemoryLength:(rot_threads / 32u) * 128u * sizeof(float) atIndex:0];
-            [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
-              threadsPerThreadgroup:MTLSizeMake(rot_threads, 1u, 1u)];
+            dispatch_rot_gemv(e, w, gemv_groups, 2048u);
             if (do_post_fwht) {
                 stage_barrier(e, enc_conc, yf);
                 uint32_t ocfg[2] = {w->fmt.rows, w->pr};
@@ -845,10 +851,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                     [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:5];
                     [e setBuffer:(do_post_fwht ? yf_rot_1 : dst_y) offset:(do_post_fwht ? off_yrot : off_ym) atIndex:6];
                     [e setBytes:rcfg length:sizeof(rcfg) atIndex:7];
-                    const unsigned rot_threads = split_k_threads(w->gemv_f32_opt_rot_in, rcfg[0], gemv_groups, target_sgs_per_m, 4u);
-                    [e setThreadgroupMemoryLength:(rot_threads / 32u) * 128u * sizeof(float) atIndex:0];
-                    [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
-                      threadsPerThreadgroup:MTLSizeMake(rot_threads, 1u, 1u)];
+                    dispatch_rot_gemv(e, w, gemv_groups, target_sgs_per_m);
                 } else {
                     prev_used_xf = true;
                     const uint32_t xcfg[2] = {w->fmt.cols, w->pc};

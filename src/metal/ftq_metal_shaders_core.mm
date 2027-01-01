@@ -1716,20 +1716,23 @@ kernel void decode_f32_stored(device const uint *payload [[buffer(0)]], device c
     }
 }
 
-// Fused FWHT128_in + F32 GEMV: 1 tile-row/TG, NSG = 4..16 SGs; each chunk rotates NSG 128-col blocks into X_sm
-// (one block per SG) and then all half-SGs consume the chunk's NSG*8 tiles.
-template <bool HasF2Tg, bool SubnormCoarse, typename LutPtr>
+// Rotate one 128-column block per SIMD group. Neighboring tile rows share
+// the same rotated input, with independent K reductions interleaved by row.
+template <bool HasF2Tg, bool SubnormCoarse, bool Wide = false, typename LutPtr>
 inline void gemv_f32_opt_rot_in_body(device const uint *payload, device const TileRowRate *tile_row_rates,
                                      LutPtr lut2, threadgroup const half2 *fine_tg,
                                      device const float *stored_row_scales,
                                      device const float *x, device const uchar *in_signs,
                                      device float *y, constant uint4 &cfg,
                                      threadgroup float *x_sm, threadgroup float (*partial)[16],
-                                     uint group, uint sg, uint lane, uint nsg) {
+                                     uint group, uint sg, uint lane, uint nsg, uint tile_rows = 1u) {
+    const uint tr = group * tile_rows + sg % tile_rows;
+    const uint ks = sg / tile_rows;
+    const uint splits = nsg / tile_rows;
     uint r = lane & 15u;
     uint half_base = lane & 16u;
     uint prev_lane = half_base | ((r - 1u) & 15u);
-    TileRowRate row = tile_row_rates[group];
+    TileRowRate row = tile_row_rates[tr];
     uint nc = variable_rate ? row.nc : static_nc;
     uint fb = variable_rate ? row.fine_bits : static_fine_bits;
     uint stride_words = nc / 2u + 8u * fb;
@@ -1738,7 +1741,7 @@ inline void gemv_f32_opt_rot_in_body(device const uint *payload, device const Ti
 
     device const uint *tile_base = payload + row.word_offset;
     GemvRowAcc ra = gemv_row_acc_zero();
-    for (uint b0 = 0u, n_blocks = cfg.w >> 7; b0 < n_blocks; b0 += nsg) {
+    for (uint b0 = 0u, n_blocks = Wide ? tiles_per_row / 8u : cfg.w >> 7; b0 < n_blocks; b0 += nsg) {
         uint bx = b0 + sg;
         if (bx < n_blocks) {
             uint blk_off = bx * 128u;
@@ -1757,9 +1760,9 @@ inline void gemv_f32_opt_rot_in_body(device const uint *payload, device const Ti
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint k_base = b0 * 8u;
-        uint k_end = min(k_base + 8u * nsg, cfg.x);
-        uint k_step = 2u * nsg;
-        uint k = k_base + 2u * sg + (lane >> 4);
+        uint k_end = min(k_base + 8u * nsg, Wide ? tiles_per_row : cfg.x);
+        uint k_step = 2u * splits;
+        uint k = k_base + 2u * ks + (lane >> 4);
         if (k < k_end) {
             device const uint *tile_cur = tile_base + ulong(k) * stride_words;
             RawTileWords cur{};
@@ -1785,14 +1788,30 @@ inline void gemv_f32_opt_rot_in_body(device const uint *payload, device const Ti
     acc += simd_shuffle_xor(acc, 16u);
     if (lane < 16u) partial[sg][r] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < 16u) {
-        uint outRow = 16u * group + r;
+    if (ks == 0u && lane < 16u) {
+        uint outRow = 16u * tr + r;
         if (outRow < cfg.y) {
             float sum = 0.0f;
-            for (uint i = 0u; i < nsg; ++i) sum += partial[i][r];
+            for (uint i = sg; i < nsg; i += tile_rows) sum += partial[i][r];
             y[outRow] = sum * stored_row_scales[outRow];
         }
     }
+}
+
+constant uint rot_tile_rows [[function_constant(8)]];
+constant uint rot_sgs [[function_constant(9)]];
+
+kernel void gemv_f32_rot_wide(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                              constant uint *lut_half2 [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                              device const float *x [[buffer(4)]], device const uchar *in_signs [[buffer(5)]],
+                              device float *y [[buffer(6)]], constant uint4 &cfg [[buffer(7)]],
+                              threadgroup float4 *x_sm4 [[threadgroup(0)]],
+                              uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[32][16];
+    gemv_f32_opt_rot_in_body<false, false, true>(payload, tile_row_rates, lut_half2, nullptr, stored_row_scales, x,
+                                           in_signs, y, cfg, (threadgroup float *)x_sm4, partial,
+                                           group, sg, lane, rot_sgs, rot_tile_rows);
 }
 
 kernel void gemv_f32_opt_rot_in(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],

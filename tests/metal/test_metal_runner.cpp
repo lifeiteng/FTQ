@@ -12,6 +12,68 @@
 #include <cstring>
 #include <limits>
 
+// Exercise one and two tile rows at the same K and rate, plus the final partial K block.
+static int test_rotated_decode(ftq_ctx *ctx) {
+    struct Case { uint32_t n, k; uint16_t rate; uint8_t lut; };
+    const Case cases[] = {
+        {1024, 2560, 24, FTQ_LUT_INT8_1024}, {4096, 2560, 24, FTQ_LUT_INT8_1024},
+        {9728, 2560, 32, FTQ_LUT_FP16_1024}, {2560, 4096, 8, FTQ_LUT_INT8_1024},
+        {2560, 9728, 53, FTQ_LUT_INT8_1024}, {1024, 2560, 23, FTQ_LUT_FP16_1024},
+        {4096, 2560, 41, FTQ_LUT_INT8_1024}, {2560, 9728, 64, FTQ_LUT_FP16_1024},
+    };
+    uint32_t seed = 3729023;
+    auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed ^ (seed >> 15); };
+    for (const auto &c : cases) {
+        ftq_tensor tv{};
+        ftq_format_init(&tv.fmt, c.n, c.k, c.rate);
+        tv.fmt.flags = FTQ_FLAG_ROT_BOTH_128;
+        tv.fmt.lut_kind = c.lut;
+        tv.fmt.scale_kind = FTQ_SCALE_FP16;
+        ftq_buffer_sizes sz{};
+        CHECK(ftq_encode_sizes(&tv.fmt, nullptr, &sz) == FTQ_OK, "rotated decode sizes");
+        std::vector<uint32_t> data(sz.payload_bytes / 4);
+        std::generate(data.begin(), data.end(), next);
+        std::vector<uint16_t> scales(c.n);
+        for (uint32_t r = 0; r < c.n; ++r) scales[r] = uint16_t(0x3400 + r % 2000);
+        std::vector<uint8_t> in(c.k / 8, 0x39), out(c.n / 8, 0x53);
+        tv.payload = reinterpret_cast<uint8_t *>(data.data());
+        tv.payload_bytes = sz.payload_bytes;
+        tv.scales = reinterpret_cast<uint8_t *>(scales.data());
+        tv.scales_bytes = sz.scales_bytes;
+        tv.signs_in = in.data();
+        tv.signs_out = out.data();
+        tv.lut = ftq_builtin_lut_resolve(c.lut, tv.fmt.lut_id, tv.fmt.lut_version);
+        ftq_weight_bind_desc bd{};
+        ftq_weight_bind_desc_init(&bd);
+        bd.flags = FTQ_BIND_FROM_HOST_TENSOR;
+        bd.host_tensor = &tv;
+        ftq_weight *w = nullptr;
+        CHECK(ftq_weight_bind(ctx, &bd, &w) == FTQ_OK, "rotated decode bind");
+        std::vector<float> x(2 * c.k), y(2 * c.n), single(c.n), ref(c.n);
+        for (float &v : x) v = float(int(next() >> 24) - 128) / 128;
+        auto run = [&](uint32_t batch, const float *src, float *dst) {
+            return ftq_metal_test::sync_linear_f32(ctx, w, nullptr, batch, src, dst,
+                                                  FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16, nullptr);
+        };
+        CHECK(run(2, x.data(), y.data()) == FTQ_OK, "rotated decode batch");
+        for (uint32_t m = 0; m < 2; ++m) {
+            const float *src = x.data() + m * c.k;
+            CHECK(run(1, src, single.data()) == FTQ_OK, "rotated decode single");
+            CHECK(!std::memcmp(single.data(), y.data() + m * c.n, c.n * sizeof(float)), "decode batch parity");
+            CHECK(ftq_test::cpu_gemv_f32(&tv, src, ref.data(), nullptr) == FTQ_OK, "rotated decode CPU");
+            double err = 0, norm = 0;
+            for (uint32_t i = 0; i < c.n; ++i) {
+                double d = double(single[i]) - ref[i];
+                err += d * d;
+                norm += double(ref[i]) * ref[i];
+            }
+            CHECK(norm > 0 && err < 1e-8 * norm, "rotated decode relative L2");
+        }
+        ftq_weight_destroy(w);
+    }
+    return 0;
+}
+
 int ftq_test_metal_suite(void) {
     if (const char *sec = std::getenv("FTQ_METAL_SECTION")) {
         if (std::strcmp(sec, "15f") == 0) {
@@ -68,6 +130,7 @@ int ftq_test_metal_suite(void) {
             ftq_ctx_info_init(&info);
             CHECK(ftq_ctx_get_info(mctx, &info) == FTQ_OK && info.backend == FTQ_BACKEND_METAL, "metal ctx_get_info");
             printf("[INFO] Metal GPU: %s\n", info.device_name);
+            CHECK(test_rotated_decode(mctx) == 0, "rotated decode projections");
 
             const uint16_t mrates[] = { 8, 16, 20, 24, 32, 40, 48, 64 };
             for (size_t ri_idx = 0; ri_idx < sizeof(mrates) / sizeof(mrates[0]); ++ri_idx) {

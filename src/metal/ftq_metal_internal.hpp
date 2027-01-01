@@ -364,6 +364,7 @@ struct ftq_metal_ctx {
 #endif
                                  ;
     NSMutableDictionary<NSNumber *, NSArray *> *cache;
+    NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *rotGemvCache;
     NSMutableDictionary<NSNumber *, NSArray *> *moeCache;
     struct BuiltinLutBufEntry {
         uint8_t kind = 0u;
@@ -401,6 +402,8 @@ struct ftq_metal_tensor {
     bool is_e2m1;
     bool bind_e2m1;
     bool bind_e2m1_gemm;
+    uint32_t rot_tile_rows = 1;
+    uint32_t rot_threads = 0;
     bool use_fp4_tensor;
     int8_t e2m1_clut_override;
     uint64_t lut_hash;
@@ -580,7 +583,6 @@ FTQ_METAL_HIDDEN Buffer checkout_split_planes(const ftq_metal_ctx *c, Command cm
 FTQ_METAL_HIDDEN Encoder acquire_encoder(const ftq_metal_ctx *c, Command cmd, bool *out_owned, bool *out_concurrent);
 FTQ_METAL_HIDDEN unsigned split_k_threads(Pipeline p, uint32_t k_tiles, uint32_t groups, uint32_t target_sgs,
                                           uint32_t min_tiles_per_sg);
-FTQ_METAL_HIDDEN unsigned gemv_split_threads(Pipeline p, uint32_t k_tiles, uint32_t groups);
 FTQ_METAL_HIDDEN bool check_mtl_span(id<MTLBuffer> buf, id<MTLDevice> dev, size_t off, size_t len, size_t align);
 FTQ_METAL_HIDDEN bool compute_2d_span(uint32_t nrows, uint32_t ncols, size_t elem_bytes, ptrdiff_t stride_bytes,
                                       size_t *out_span);

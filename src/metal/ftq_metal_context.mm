@@ -126,11 +126,6 @@ unsigned split_k_threads(Pipeline p, uint32_t k_tiles, uint32_t groups, uint32_t
     return 32u * std::max<uint32_t>(nsg, 1u);
 }
 
-// Dense M=1 GEMV (gemv_f32_opt*): about 2048 SGs, >= 2 tiles per half-SG (2048 beat 1024 by 5-20% on M5 Ultra).
-unsigned gemv_split_threads(Pipeline p, uint32_t k_tiles, uint32_t groups) {
-    return split_k_threads(p, k_tiles, groups, 2048u, 4u);
-}
-
 bool check_mtl_span(id<MTLBuffer> buf, id<MTLDevice> dev, size_t off, size_t len, size_t align) {
     if (!buf || buf.device != dev) return false;
     if (align > 1u && (off % align) != 0u) return false;
@@ -370,8 +365,32 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     // The shared cache key omits N, rotation and scale safety. Extend the entry
     // only on the first eligible bind, even if an earlier tensor used the same K.
     const uint32_t n = w->fmt.rows, k = w->fmt.cols;
-    const bool measured = (k == 2560 && (n == 1024 || n == 4096 || n == 9728)) ||
-                          (n == 2560 && (k == 4096 || k == 9728)) ||
+    // Keep the ordinary pipeline when the optional wide group exceeds device limits.
+    // Small K/V projections need one tile row per group to keep enough groups in flight.
+    const bool wide_shape = (k == 2560 && (n == 1024 || n == 4096 || n == 9728)) ||
+                            (n == 2560 && (k == 4096 || k == 9728));
+    if (!var && wide_shape && [c->name isEqualToString:@"Apple M5 Ultra"] &&
+        w->fmt.flags == FTQ_FLAG_ROT_BOTH_128 &&
+        (w->fmt.lut_kind == FTQ_LUT_INT8_1024 || w->fmt.lut_kind == FTQ_LUT_FP16_1024)) {
+        const uint32_t rows = n == 1024 ? 1u : 2u;
+        const uint32_t sgs = k == 2560 ? 20u : 32u;
+        NSNumber *rot_key = @((uint64_t(tiles) << 32) | (uint64_t(nc) << 16) | (fb << 8) | rows);
+        Pipeline wide = c->rotGemvCache[rot_key];
+        if (!wide) {
+            MTLFunctionConstantValues *v = make_constants(false);
+            [v setConstantValue:&rows type:MTLDataTypeUInt atIndex:8];
+            [v setConstantValue:&sgs type:MTLDataTypeUInt atIndex:9];
+            wide = pipeline(c, c->libraryFast, @"gemv_f32_rot_wide", v);
+            if (wide) c->rotGemvCache[rot_key] = wide;
+        }
+        if (wide && wide.threadExecutionWidth == 32 && wide.maxTotalThreadsPerThreadgroup >= 32u * sgs &&
+            wide.staticThreadgroupMemoryLength + sgs * 128u * sizeof(float) <= c->device.maxThreadgroupMemoryLength) {
+            w->gemv_f32_opt_rot_in = wide;
+            w->rot_tile_rows = rows;
+            w->rot_threads = 32u * sgs;
+        }
+    }
+    const bool measured = wide_shape ||
                           (k >= 1024u && n >= 1024u && (k % 128u) == 0u && (n % 128u) == 0u);
     if (measured && w->gemm_f16_tensor && c->fwht128SplitK && w->fp16_mma_safe &&
         !var && nc <= 48u && fb <= 2u && mask == 1023 &&
@@ -640,6 +659,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
         c->name = c->device.name;
         c->queue = [c->device newCommandQueue];
         c->cache = [NSMutableDictionary new];
+        c->rotGemvCache = [NSMutableDictionary new];
         c->scratch_pool = std::make_shared<ScratchPool>();
         c->scratch_pool->device = dev;
         MTLCompileOptions *options = [MTLCompileOptions new];
