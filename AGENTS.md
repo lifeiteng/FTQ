@@ -74,6 +74,9 @@ ctest --preset linux-x64-cuda-full
 ## Benchmarks & reporting
 - Multi-GPU: set `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<id>`. For M=1 decode, use an idle machine and `--iters 10..20` (min).
 - `F-Err%` in `bench_vs_gguf` reflects decode only, at 2 decimals. Prefill accuracy (W8A8, FP16, fused MoE) needs separate numerical validation. Never publish speedups without matching accuracy.
+- For performance changes, define the numerical reference and tolerances before tuning. Compare baseline and candidate on identical weights, inputs, precision and settings. Check finite outputs and per-case error against the reference, including fused outputs. Record the worst case and any fallback. A claim covering all fixed rates requires results for all 57 rates per claimed LUT and path.
+- For M5 Ultra rotated dense decode, run `FTQ_METAL_SECTION=decode-rates build/macos-arm64-dev/test_ftq_metal` with `FTQ_ALLOW_NO_GPU` unset. Require the coverage summary for 342 projections and 114 fused SwiGLU cases. Run the full suite separately with both variables unset.
+- For whole-model speed claims, also compare teacher-forced logits (relative L2, top-1 agreement and KL), perplexity and a fixed task sample on the same evaluation set. Report sample counts, changed answers and regressions per model and rate. Check prefill and single-token decode separately when both are affected. Investigate regressions before accepting an optimization. Distinguish weight reconstruction error, numerical parity and task quality.
 - `prep_exact_gpu.py` cache keys hash the script and Python module but not the native `libftq`. Pass `--force` after encoder changes.
 - Keep raw results, `generate_charts.py`, `docs/assets/*.svg`, and README tables in sync. Show `< 1.0x` results and call out outliers instead of folding them into a geomean.
 

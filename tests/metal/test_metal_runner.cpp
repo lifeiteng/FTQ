@@ -8,14 +8,15 @@
 #include "test_metal_v2_helpers.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 
 // Exercise one and two tile rows at the same K and rate, plus the final partial K block.
-static int test_rotated_decode(ftq_ctx *ctx) {
+static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
     struct Case { uint32_t n, k; uint16_t rate; uint8_t lut; };
-    const Case cases[] = {
+    std::vector<Case> cases = {
         {1024, 2560, 24, FTQ_LUT_INT8_1024}, {4096, 2560, 24, FTQ_LUT_INT8_1024},
         {9728, 2560, 32, FTQ_LUT_FP16_1024}, {2560, 4096, 8, FTQ_LUT_INT8_1024},
         {2560, 9728, 53, FTQ_LUT_INT8_1024}, {1024, 2560, 23, FTQ_LUT_FP16_1024},
@@ -27,9 +28,24 @@ static int test_rotated_decode(ftq_ctx *ctx) {
         {2560, 9728, 39, FTQ_LUT_INT8_1024}, {2560, 9728, 43, FTQ_LUT_FP16_1024},
         {2560, 9728, 61, FTQ_LUT_INT8_1024},
     };
+    if (sweep) {
+        cases.clear();
+        for (uint8_t lut : {FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024}) {
+            for (uint16_t rate = 8; rate <= 64; ++rate) {
+                cases.push_back({6144, 2560, rate, lut});
+                cases.push_back({9728, 2560, rate, lut});
+                cases.push_back({2560, 9728, rate, lut});
+            }
+        }
+    }
+    double worst = 0, worst_glu = 0;
+    size_t glu_cases = 0;
     uint32_t seed = 3729023;
     auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed ^ (seed >> 15); };
     for (const auto &c : cases) {
+        if (sweep) {
+            printf("[CASE] N=%u K=%u rate_q3=%u LUT=%u\n", c.n, c.k, unsigned(c.rate), unsigned(c.lut));
+        }
         ftq_tensor tv{};
         ftq_format_init(&tv.fmt, c.n, c.k, c.rate);
         tv.fmt.flags = FTQ_FLAG_ROT_BOTH_128;
@@ -42,6 +58,10 @@ static int test_rotated_decode(ftq_ctx *ctx) {
         std::vector<uint16_t> scales(c.n);
         for (uint32_t r = 0; r < c.n; ++r) scales[r] = uint16_t(0x3400 + r % 2000);
         std::vector<uint8_t> in(c.k / 8, 0x39), out(c.n / 8, 0x53);
+        if (sweep) {
+            std::generate(in.begin(), in.end(), next);
+            std::generate(out.begin(), out.end(), next);
+        }
         tv.payload = reinterpret_cast<uint8_t *>(data.data());
         tv.payload_bytes = sz.payload_bytes;
         tv.scales = reinterpret_cast<uint8_t *>(scales.data());
@@ -74,8 +94,46 @@ static int test_rotated_decode(ftq_ctx *ctx) {
                 norm += double(ref[i]) * ref[i];
             }
             CHECK(norm > 0 && err < 1e-8 * norm, "rotated decode relative L2");
+            worst = std::max(worst, std::sqrt(err / norm));
+        }
+        if (sweep && c.n == 9728) {
+            // Independent gate payload and output rotation, with the same input signs as Up.
+            ftq_tensor gate = tv;
+            std::vector<uint32_t> gate_data(data.size());
+            std::vector<uint8_t> gate_out(out.size());
+            std::generate(gate_data.begin(), gate_data.end(), next);
+            std::generate(gate_out.begin(), gate_out.end(), next);
+            gate.payload = reinterpret_cast<uint8_t *>(gate_data.data());
+            gate.signs_out = gate_out.data();
+            bd.host_tensor = &gate;
+            ftq_weight *wg = nullptr;
+            CHECK(ftq_weight_bind(ctx, &bd, &wg) == FTQ_OK, "rotated gate bind");
+            ftq_epilogue ep{};
+            ftq_epilogue_init(&ep);
+            ep.glu_op = FTQ_GLU_SWIGLU;
+            const float *src = x.data() + c.k; // ref holds the last Up output.
+            CHECK(ftq_metal_test::sync_linear_f32(ctx, w, wg, 1, src, single.data(),
+                  FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16, &ep) == FTQ_OK, "rotated SwiGLU");
+            ftq_weight_destroy(wg);
+            std::vector<float> g(c.n);
+            CHECK(ftq_test::cpu_gemv_f32(&gate, src, g.data(), nullptr) == FTQ_OK, "gate CPU");
+            double err = 0, norm = 0;
+            for (uint32_t i = 0; i < c.n; ++i) {
+                const double expected = double(ref[i]) * g[i] / (1.0 + std::exp(-double(g[i])));
+                const double diff = single[i] - expected;
+                err += diff * diff;
+                norm += expected * expected;
+            }
+            CHECK(norm > 0 && err < 1e-8 * norm, "rotated SwiGLU relative L2");
+            worst_glu = std::max(worst_glu, std::sqrt(err / norm));
+            ++glu_cases;
         }
         ftq_weight_destroy(w);
+    }
+    if (sweep) {
+        CHECK(cases.size() == 342 && glu_cases == 114, "decode sweep coverage");
+        printf("[PASS] %zu rotated projections, %zu SwiGLU, max relative L2 %.8g / %.8g\n",
+               cases.size(), glu_cases, worst, worst_glu);
     }
     return 0;
 }
@@ -136,7 +194,13 @@ int ftq_test_metal_suite(void) {
             ftq_ctx_info_init(&info);
             CHECK(ftq_ctx_get_info(mctx, &info) == FTQ_OK && info.backend == FTQ_BACKEND_METAL, "metal ctx_get_info");
             printf("[INFO] Metal GPU: %s\n", info.device_name);
-            CHECK(test_rotated_decode(mctx) == 0, "rotated decode projections");
+            const char *selected = std::getenv("FTQ_METAL_SECTION");
+            const bool sweep = selected && std::strcmp(selected, "decode-rates") == 0;
+            CHECK(test_rotated_decode(mctx, sweep) == 0, "rotated decode projections");
+            if (sweep) {
+                ftq_ctx_destroy(mctx);
+                return 0;
+            }
 
             const uint16_t mrates[] = { 8, 16, 20, 24, 32, 40, 48, 64 };
             for (size_t ri_idx = 0; ri_idx < sizeof(mrates) / sizeof(mrates[0]); ++ri_idx) {
