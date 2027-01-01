@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
 #include <vector>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -197,11 +198,74 @@ static void projections(ftq_ctx *ctx, uint32_t experts) {
     ftq_weight_destroy(w);
 }
 
+static void dense_batch(ftq_ctx *ctx, uint32_t rate, uint32_t first, uint32_t rows) {
+    constexpr uint32_t batch = 37, cols = 272, xs = cols + 3, ys = 53;
+    auto t = fixture(48);
+    ftq_format_init(&t.fmt, 48, cols, rate);
+    t.payload.resize(48 * cols * rate / 64);
+    for (size_t i = 0; i < t.payload.size(); ++i) t.payload[i] = uint8_t(i * 37 + i / 19);
+    auto view = t.view();
+    ftq_weight_bind_desc desc{};
+    ftq_weight_bind_desc_init(&desc);
+    desc.flags = FTQ_BIND_FROM_HOST_TENSOR;
+    desc.host_tensor = &view;
+    ftq_weight *w = nullptr;
+    const ftq_test_snapshot cold;
+    REQUIRE(ftq_weight_bind(ctx, &desc, &w) == FTQ_OK);
+    REQUIRE(cold.delta(FTQ_TEST_BIND) == 1);
+    std::vector<float> weights(48 * cols), x(batch * xs), y(batch * ys, -999.f);
+    ftq_decode_op dec{};
+    ftq_decode_op_init(&dec);
+    dec.dst = ftq_buf_ptr(weights.data(), weights.size() * sizeof(float));
+    REQUIRE(ftq_decode(ctx, nullptr, w, &dec) == FTQ_OK);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 67) - 33) / 128.f;
+    ftq_linear_op op{};
+    ftq_linear_op_init(&op);
+    op.batch = batch;
+    op.row_begin = first;
+    op.row_end = first + rows;
+    op.x = ftq_buf_ptr(x.data(), x.size() * sizeof(float));
+    op.y = ftq_buf_ptr(y.data(), y.size() * sizeof(float));
+    op.x_row_stride_bytes = xs * sizeof(float);
+    op.y_row_stride_bytes = ys * sizeof(float);
+    const ftq_test_snapshot warm;
+    for (int i = 0; i < repeats; ++i) REQUIRE(ftq_linear(ctx, nullptr, w, &op) == FTQ_OK);
+    for (unsigned b = 0; b < batch; ++b) {
+        for (unsigned r = 0; r < rows; ++r) {
+            double ref = 0;
+            for (unsigned k = 0; k < cols; ++k)
+                ref += double(weights[(first + r) * cols + k]) * x[b * xs + k];
+            REQUIRE(std::abs(y[b * ys + r] - ref) <= 2e-4 * (1 + std::abs(ref)));
+        }
+        for (unsigned r = rows; r < ys; ++r) REQUIRE(y[b * ys + r] == -999.f);
+    }
+    REQUIRE(warm.steady("dense batch"));
+    const auto loads = warm.delta(FTQ_TEST_ROW_LOAD);
+    std::printf("rate_q3=%u batch=%u rows=%u loads=%llu\n", rate, batch, rows, (unsigned long long)loads);
+    REQUIRE(loads == rows * repeats);
+
+    // Verification must match an independent single-token decode exactly.
+    op.prec_flags = FTQ_EXEC_DECODE;
+    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(float(i));
+    REQUIRE(ftq_linear(ctx, nullptr, w, &op) == FTQ_OK);
+    op.batch = 1;
+    std::vector<float> single(rows);
+    op.y = ftq_buf_ptr(single.data(), rows * sizeof(float));
+    for (unsigned b = 0; b < batch; ++b) {
+        op.x = ftq_buf_ptr(x.data() + b * xs, cols * sizeof(float));
+        REQUIRE(ftq_linear(ctx, nullptr, w, &op) == FTQ_OK);
+        REQUIRE(std::memcmp(y.data() + b * ys, single.data(), rows * sizeof(float)) == 0);
+    }
+    ftq_weight_destroy(w);
+}
+
 int main() {
     ftq_ctx *ctx = nullptr;
     const ftq_test_snapshot start;
     REQUIRE(ftq_ctx_create_cpu(nullptr, &ctx) == FTQ_OK);
     REQUIRE(start.delta(FTQ_TEST_CONTEXT) == 1);
+    for (uint32_t rate : {8u, 16u, 23u, 32u, 41u, 48u, 57u, 64u}) dense_batch(ctx, rate, 0, 48);
+    dense_batch(ctx, 24, 16, 32);
     const bool inject = std::getenv("FTQ_TEST_INJECT_REVALIDATION") != nullptr;
     for (auto n : {1024u, 65536u, 1048576u}) gather(ctx, n, inject);
     REQUIRE(start.delta(FTQ_TEST_LUT) > 0);
