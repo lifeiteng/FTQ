@@ -3,6 +3,7 @@
 
 #include "ftq_cuda_gemv_splitk.cuh"
 #include "ftq_cuda_splitk.cuh"
+#include "ftq_cuda_w8a8_dispatch.h"
 
 using namespace ftq_cuda_internal;
 
@@ -1645,6 +1646,10 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
         }
 
         if (!need_f32_out) {
+            if (prefer_narrow_w8a8(ctx->prop.major, ctx->prop.minor, ctx->sm_count, w->fmt, batch)) {
+                return launch_gemm_w8a8_mma<8>(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
+                                               1u, nullptr, 1u, d_y, ld_y, w->fmt.rows, stream);
+            }
             return launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
                                     d_y, ld_y, w->fmt.rows, stream);
         }
@@ -1950,6 +1955,10 @@ ftq_status cuda_gemm_f32_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
         }
 
         if (!need_f32_out) {
+            if (prefer_narrow_w8a8(ctx->prop.major, ctx->prop.minor, ctx->sm_count, w->fmt, batch)) {
+                return launch_gemm_w8a8_mma<8>(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
+                                               1u, nullptr, 1u, d_y, ld_y, w->fmt.rows, stream);
+            }
             return launch_gemm_w8a8(w->view(), w->pr, batch, q_x, k_pad32, x_scales,
                                     d_y, ld_y, w->fmt.rows, stream);
         }
