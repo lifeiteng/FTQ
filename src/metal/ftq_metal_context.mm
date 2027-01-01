@@ -367,7 +367,8 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     const uint32_t n = w->fmt.rows, k = w->fmt.cols;
     // Keep the ordinary pipeline when the optional wide group exceeds device limits.
     // Small K/V projections need one tile row per group to keep enough groups in flight.
-    const bool wide_shape = (k == 2560 && (n == 1024 || n == 4096 || n == 9728)) ||
+    // 6144 rows cover packed QKV (4096 + 1024 + 1024) with a single input sign vector.
+    const bool wide_shape = (k == 2560 && (n == 1024 || n == 4096 || n == 6144 || n == 9728)) ||
                             (n == 2560 && (k == 4096 || k == 9728));
     if (!var && wide_shape && [c->name isEqualToString:@"Apple M5 Ultra"] &&
         w->fmt.flags == FTQ_FLAG_ROT_BOTH_128 &&
