@@ -20,6 +20,10 @@ static int test_rotated_decode(ftq_ctx *ctx) {
         {9728, 2560, 32, FTQ_LUT_FP16_1024}, {2560, 4096, 8, FTQ_LUT_INT8_1024},
         {2560, 9728, 53, FTQ_LUT_INT8_1024}, {1024, 2560, 23, FTQ_LUT_FP16_1024},
         {4096, 2560, 41, FTQ_LUT_INT8_1024}, {2560, 9728, 64, FTQ_LUT_FP16_1024},
+        // Exercise the short final Down block across all fine-plane layouts.
+        {2560, 9728, 16, FTQ_LUT_FP16_1024}, {2560, 9728, 24, FTQ_LUT_INT8_1024},
+        {2560, 9728, 39, FTQ_LUT_INT8_1024}, {2560, 9728, 43, FTQ_LUT_FP16_1024},
+        {2560, 9728, 61, FTQ_LUT_INT8_1024},
     };
     uint32_t seed = 3729023;
     auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed ^ (seed >> 15); };
