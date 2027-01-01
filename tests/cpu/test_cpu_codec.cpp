@@ -1793,6 +1793,122 @@ int ftq_test_cpu_codec(void) {
             }
         }
 
+        /* TDD Regression (16f): E2M1 (P1_UNROT / P1_ROT) SSE must stay healthy vs INT8_1024 across
+         * rate_q3=36..40 (and rq=44, specifically rq=37..39 where fb=2, nc=42/44/46), for static,
+         * FTQ_FLAG_VAR_RATE, FTQ_FLAG_ROW_TILE, and FTQ_FLAG_ROT_BOTH_128. */
+        {
+            const uint32_t R = 64u, C = 256u;
+            std::vector<float> Wg((size_t)R * C), Wh((size_t)R * C);
+            ftq_test::Rng rng_g{0x36373839ull};
+            ftq_test::Rng rng_h{0x41424344ull};
+            for (float &v : Wg) v = rng_g.grand();
+            for (uint32_t r = 0; r < R; ++r) {
+                const float rmult = ((r & 3u) == 0u) ? 2.5f : 0.5f;
+                for (uint32_t c = 0; c < C; ++c) {
+                    float v = rng_h.laplace();
+                    if ((c & 15u) == 0u) v *= 3.0f;
+                    Wh[(size_t)r * C + c] = rmult * v;
+                }
+            }
+            auto eval_sse = [&](const std::vector<float> &W, uint16_t rq, uint8_t lut_kind,
+                                uint32_t flags, float *out_fd) -> double {
+                ftq_format fmt{};
+                ftq_format_init(&fmt, R, C, rq);
+                fmt.flags = flags;
+                fmt.scale_kind = FTQ_SCALE_FP16;
+                ftq_format_set_lut_kind(&fmt, lut_kind);
+                ftq_encode_opts eopts{};
+                ftq_encode_opts_init(&eopts);
+                eopts.quality = (flags == 0u) ? FTQ_QUALITY_EXACT : FTQ_QUALITY_BALANCED;
+                eopts.refine_iters = 32u;
+                ftq_buffer_sizes bsz{};
+                if (ftq_encode_sizes(&fmt, nullptr, &bsz) != FTQ_OK) return -1.0;
+                std::vector<uint64_t> pay64((bsz.payload_bytes + 7u) / 8u, 0ull);
+                std::vector<uint64_t> sc64((bsz.scales_bytes + 7u) / 8u, 0ull);
+                std::vector<uint8_t> si(bsz.signs_in_bytes, 0u), so(bsz.signs_out_bytes, 0u);
+                std::vector<ftq_row_meta> rmeta(bsz.row_meta_entries);
+                ftq_encode_out eout{};
+                eout.payload = reinterpret_cast<uint8_t *>(pay64.data()); eout.payload_cap = bsz.payload_bytes;
+                eout.scales = reinterpret_cast<uint8_t *>(sc64.data()); eout.scales_cap = bsz.scales_bytes;
+                eout.signs_in = si.empty() ? nullptr : si.data(); eout.signs_in_cap = si.size();
+                eout.signs_out = so.empty() ? nullptr : so.data(); eout.signs_out_cap = so.size();
+                eout.row_meta = rmeta.empty() ? nullptr : rmeta.data(); eout.row_meta_cap = rmeta.size();
+                ftq_exec exec16f{};
+                exec16f.pfor = ftq_pool_parallel_for;
+                exec16f.pfor_ctx = pool.raw();
+                exec16f.n_workers = 4u;
+                if (ftq_encode_f32(&fmt, &eopts, W.data(), (ptrdiff_t)(C * sizeof(float)), &eout, &exec16f) != FTQ_OK) {
+                    return -1.0;
+                }
+                fmt.fine_delta = eout.fitted_fine_delta;
+                if (out_fd) *out_fd = (flags & FTQ_FLAG_VAR_RATE) ? rmeta[0].fine_delta : eout.fitted_fine_delta;
+                ftq_section_spans sp{};
+                sp.payload = eout.payload; sp.payload_bytes = bsz.payload_bytes;
+                sp.scales = eout.scales; sp.scales_bytes = bsz.scales_bytes;
+                sp.signs_in = si.empty() ? nullptr : si.data(); sp.signs_in_bytes = si.size();
+                sp.signs_out = so.empty() ? nullptr : so.data(); sp.signs_out_bytes = so.size();
+                sp.row_meta = rmeta.empty() ? nullptr : rmeta.data(); sp.row_meta_bytes = rmeta.size() * sizeof(ftq_row_meta);
+                ftq_tensor tv{};
+                if (ftq_tensor_from_sections(&fmt, &sp, &tv) != FTQ_OK) return -1.0;
+                std::vector<float> Wrec((size_t)R * C, 0.0f);
+                if (ftq_test::cpu_decode_f32(&tv, 0u, 0u, Wrec.data(), (ptrdiff_t)(C * sizeof(float)), 0u, nullptr) != FTQ_OK) {
+                    return -1.0;
+                }
+                double sse = 0.0;
+                for (size_t i = 0; i < W.size(); ++i) {
+                    double d = (double)W[i] - (double)Wrec[i];
+                    sse += d * d;
+                }
+                return sse;
+            };
+            for (const char *label : {"gauss", "heavy"}) {
+                const auto &W = (std::strcmp(label, "gauss") == 0) ? Wg : Wh;
+                const double max_ratio = (std::strcmp(label, "gauss") == 0) ? 1.25 : 1.35;
+                for (uint32_t fl : {uint32_t(0u), uint32_t(FTQ_FLAG_VAR_RATE), uint32_t(FTQ_FLAG_ROW_TILE)}) {
+                    for (uint16_t rq : {36u, 37u, 38u, 39u, 40u}) {
+                        float fd_i8 = 0.0f, fd_e2 = 0.0f;
+                        const double sse_i8 = eval_sse(W, rq, FTQ_LUT_INT8_1024, fl, &fd_i8);
+                        const double sse_e2 = eval_sse(W, rq, FTQ_LUT_E2M1_1024, fl, &fd_e2);
+                        std::printf("  16f [%s flags=0x%x] rq=%u: INT8 sse=%.6f (fd=%.5f) vs E2M1 sse=%.6f (fd=%.5f) ratio=%.3fx\n",
+                                    label, fl, (unsigned)rq, sse_i8, fd_i8, sse_e2, fd_e2, sse_e2 / (sse_i8 + 1e-30));
+                        CHECK(sse_i8 > 0.0 && sse_e2 > 0.0, "16f encode/decode ok");
+                        CHECK(sse_e2 <= max_ratio * sse_i8, "16f E2M1 SSE must stay within healthy bound of INT8_1024");
+                    }
+                }
+            }
+            for (uint16_t rq : {36u, 37u, 40u}) {
+                float fd_i8 = 0.0f, fd_e2 = 0.0f;
+                const uint32_t fl = FTQ_FLAG_ROT_BOTH_128 | FTQ_FLAG_VAR_RATE;
+                const double sse_i8 = eval_sse(Wg, rq, FTQ_LUT_INT8_1024, fl, &fd_i8);
+                const double sse_e2 = eval_sse(Wg, rq, FTQ_LUT_E2M1_1024, fl, &fd_e2);
+                std::printf("  16f [rot-var] rq=%u: INT8 sse=%.6f (fd=%.5f) vs E2M1 sse=%.6f (fd=%.5f) ratio=%.3fx\n",
+                            (unsigned)rq, sse_i8, fd_i8, sse_e2, fd_e2, sse_e2 / (sse_i8 + 1e-30));
+                CHECK(sse_i8 > 0.0 && sse_e2 > 0.0, "16f rot-var encode/decode ok");
+                CHECK(sse_e2 <= 1.35 * sse_i8, "16f rot-var E2M1 SSE must stay within healthy bound of INT8_1024");
+            }
+            /* Verify non-aliasing half_step across all fine_bits 0..6 (nc==32 and nc!=32, static & VAR_RATE) */
+            for (uint32_t fl : {uint32_t(0u), uint32_t(FTQ_FLAG_VAR_RATE), uint32_t(FTQ_FLAG_ROT_BOTH_128)}) {
+                for (uint16_t rq : {16u, 20u, 24u, 29u, 32u, 37u, 40u, 48u, 56u, 64u}) {
+                    ftq_rate_spec rs{};
+                    CHECK(ftq_rate_info(rq, &rs) == FTQ_OK, "16f rate_info");
+                    float fd = 0.0f;
+                    const double sse = eval_sse(Wg, rq, FTQ_LUT_E2M1_1024, fl, &fd);
+                    CHECK(sse > 0.0, "16f fb=0..6 E2M1 encode/decode ok");
+                    if (rs.fine_bits == 0u) {
+                        CHECK(fd == 0.0f, "16f fb=0 fine_delta == 0");
+                    } else {
+                        const int hs = (int)std::lrintf(fd * 32.0f);
+                        CHECK(hs >= 1 && hs <= 63, "16f half_step in [1, 63]");
+                        if (rs.fine_bits == 1u) {
+                            CHECK((hs & 3) != 0, "16f fb=1 E2M1 half_step avoids mod-4 collisions");
+                        } else {
+                            CHECK((hs & 1) == 1, "16f fb>=2 E2M1 half_step is odd (non-aliasing)");
+                        }
+                    }
+                }
+            }
+        }
+
         ftq_ctx_destroy(ctx);
         printf("[PASS] 16. E2M1 NEON vqtbl1q_s8 decode/GEMV, M=2/4 0-ULP batch invariance & multi-start scale search verified\n");
     }

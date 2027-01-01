@@ -48,13 +48,23 @@ struct StateTable {
     uint32_t lut_entries;
     bool     use_i8_lut;
     bool     is_e2m1;
+    int      coarse_i8_gcd;
     float    rms;
     float    max_abs;
 };
 
 static void build_state_table(const ftq_internal::PairLutF32 &lut, bool use_i8_lut, StateTable &st) {
+    auto gcd_u32 = [](uint32_t a, uint32_t b) {
+        while (b != 0u) {
+            uint32_t t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    };
     double ss = 0.0;
     float mx = 0.0f;
+    uint32_t g_i8 = 0u;
     st.lut_entries = lut.entries;
     st.use_i8_lut = use_i8_lut;
     st.is_e2m1 = (lut.is_e2m1 != 0u && lut.entries == FTQ_LUT_FIB1024);
@@ -67,6 +77,10 @@ static void build_state_table(const ftq_internal::PairLutF32 &lut, bool use_i8_l
         if (qb < 0) qb = 0; else if (qb > 127) qb = 127;
         st.lut_a_i8[i] = (int8_t)qa;
         st.lut_b_i8[i] = (int8_t)qb;
+        if (use_i8_lut) {
+            g_i8 = gcd_u32(g_i8, (uint32_t)qa);
+            g_i8 = gcd_u32(g_i8, (uint32_t)qb);
+        }
         if (lut.a[i] > mx) mx = lut.a[i];
         if (lut.b[i] > mx) mx = lut.b[i];
     }
@@ -109,6 +123,7 @@ static void build_state_table(const ftq_internal::PairLutF32 &lut, bool use_i8_l
             }
         }
     }
+    st.coarse_i8_gcd = (use_i8_lut && g_i8 > 0u) ? (int)g_i8 : 1;
     st.rms = (float)std::sqrt(ss / 131072.0);
     st.max_abs = mx > 0.0f ? mx : (use_i8_lut ? (127.0f * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 3.2f);
 }
@@ -143,6 +158,48 @@ static inline float snap_int8_fine_delta(float d_dyadic) {
     if (half_step < 1) half_step = 1;
     if (half_step > 63) half_step = 63;
     return (float)(2 * half_step) * ftq_internal::FTQ_INT8_DYADIC_SCALE;
+}
+
+/* Power-of-2 bitmask for non-aliasing half_step on sparse dyadic coarse grids (e.g. E2M1 gcd=8).
+ * Fine offsets (2*u - (2^fb - 1)) * hs always multiply hs by an odd factor:
+ *   - For fb >= 2 (or p2 == 2), hs must be odd so fine levels do not collapse onto a coarser sublattice.
+ *   - For fb == 1 and p2 >= 4, hs must not be divisible by p2/2 (avoids midpoint/coarse collisions). */
+static inline int non_aliasing_hs_mask(uint32_t fb, int coarse_i8_gcd) {
+    if (fb == 0u || coarse_i8_gcd <= 1) return 0;
+    const int p2 = coarse_i8_gcd & -coarse_i8_gcd;
+    if (p2 <= 1) return 0;
+    if (fb >= 2u || p2 == 2) return 1;
+    return (p2 >> 1) - 1;
+}
+
+static inline bool half_step_is_non_aliasing(int hs, uint32_t fb, int coarse_i8_gcd) {
+    const int mask = non_aliasing_hs_mask(fb, coarse_i8_gcd);
+    return mask == 0 || (hs & mask) != 0;
+}
+
+static inline float snap_int8_fine_delta_for(float d_dyadic, uint32_t fb, int coarse_i8_gcd) {
+    const int mask = non_aliasing_hs_mask(fb, coarse_i8_gcd);
+    if (mask == 0) return snap_int8_fine_delta(d_dyadic);
+    const float d_half = d_dyadic * 32.0f;
+    int hs = (int)std::lrintf(d_half);
+    if (hs < 1) hs = 1;
+    if (hs > 63) hs = 63;
+    if ((hs & mask) == 0) {
+        int hs_lo = hs - 1;
+        while (hs_lo >= 1 && (hs_lo & mask) == 0) --hs_lo;
+        int hs_hi = hs + 1;
+        while (hs_hi <= 63 && (hs_hi & mask) == 0) ++hs_hi;
+        if (hs_lo < 1) {
+            hs = hs_hi;
+        } else if (hs_hi > 63) {
+            hs = hs_lo;
+        } else {
+            const float d_lo = std::fabs(d_half - (float)hs_lo);
+            const float d_hi = std::fabs((float)hs_hi - d_half);
+            hs = (d_hi <= d_lo) ? hs_hi : hs_lo;
+        }
+    }
+    return (float)(2 * hs) * ftq_internal::FTQ_INT8_DYADIC_SCALE;
 }
 
 /* Quantize one fine residual with NaN-safe clamping and exact INT8 [-127, 127] range guarantee. */
@@ -1498,7 +1555,7 @@ static WorkerScratch make_probe_beam_scratch(const WorkerScratch &ws, uint32_t p
 static inline float effective_default_fine_delta(const ftq_rate_spec &rs, const StateTable &st) {
     if (rs.fine_bits == 0u) return 0.0f;
     const float scaled = (st.rms > 0.0f) ? (rs.default_delta * st.rms) : rs.default_delta;
-    return st.use_i8_lut ? snap_int8_fine_delta(scaled) : scaled;
+    return st.use_i8_lut ? snap_int8_fine_delta_for(scaled, rs.fine_bits, st.coarse_i8_gcd) : scaled;
 }
 
 static inline float quantize_row_scale_for_fmt(float sc, uint8_t scale_kind) {
@@ -1551,6 +1608,7 @@ static float search_discrete_dyadic_fine_delta(
     auto push_hs = [&](int hs) {
         if (hs < 1) hs = 1;
         if (hs > 63) hs = 63;
+        if (!half_step_is_non_aliasing(hs, rs.fine_bits, st.coarse_i8_gcd)) return;
         for (int i = 0; i < n_cands; ++i) if (cand_hs[i] == hs) return;
         cand_hs[n_cands++] = hs;
     };
@@ -1837,7 +1895,9 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
                 float hi_d = 2.00f * def_delta;
                 if (new_d < lo_d) new_d = lo_d;
                 if (new_d > hi_d) new_d = hi_d;
-                float snapped_d = c->st->use_i8_lut ? snap_int8_fine_delta(new_d) : new_d;
+                float snapped_d = c->st->use_i8_lut
+                    ? snap_int8_fine_delta_for(new_d, rs.fine_bits, c->st->coarse_i8_gcd)
+                    : new_d;
                 if (snapped_d != dlt) changed = true;
                 dlt = snapped_d;
             }
@@ -2511,7 +2571,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt_in, const ftq_encode_opt
         double dsum = 0.0;
         for (uint32_t tr = 0; tr < tile_rows; tr++) dsum += tile_row_fine_deltas[tr];
         final_delta = (float)(dsum / (double)tile_rows);
-        if (use_i8_lut) final_delta = snap_int8_fine_delta(final_delta);
+        if (use_i8_lut) final_delta = snap_int8_fine_delta_for(final_delta, rs_nom.fine_bits, st_tab->coarse_i8_gcd);
         ftq_format fmt_locked = *fmt;
         fmt_locked.fine_delta = final_delta;
         ftq_encode_opts opts_final = opts;
