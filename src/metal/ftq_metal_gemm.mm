@@ -15,7 +15,7 @@ struct SplitKPlan {
     uint32_t slices = 1;
 };
 
-static SplitKPlan split_k_plan(const ftq_metal_tensor *w, uint32_t m, uint32_t n) {
+static SplitKPlan split_k_plan(const ftq_metal_ctx *c, const ftq_metal_tensor *w, uint32_t m, uint32_t n) {
     if (m < 16 || m > 512 || w->fmt.flags != FTQ_FLAG_ROT_BOTH_128 ||
         (w->fmt.lut_kind != FTQ_LUT_INT8_1024 && w->fmt.lut_kind != FTQ_LUT_FP16_1024 &&
          w->fmt.lut_kind != FTQ_LUT_E2M1_1024)) return {};
@@ -23,28 +23,43 @@ static SplitKPlan split_k_plan(const ftq_metal_tensor *w, uint32_t m, uint32_t n
     const uint32_t band = (m - 1) / 64;
     uint32_t tm = m == 16 ? 16 : m <= 32 ? 32 : 64;
     uint32_t slices = 1;
-    if (k == 2560 && n == 4096) {
-        constexpr uint32_t q[] = {5, 4, 2, 2, 3, 1, 2, 2};
-        slices = m == 16 ? 8 : m <= 32 ? 6 : q[band];
-        if (m > 64 && m <= 96) { tm = 96; slices = 5; }
-    } else if (k == 2560 && n == 1024) {
-        constexpr uint32_t kv[] = {16, 12, 8, 6, 4, 4, 4, 3};
-        slices = kv[band];
-        if (m > 16 && m <= 32) { tm = 16; slices = 12; }
-    } else if (k == 2560 && n == 9728 && m <= 128) {
-        slices = 3;
-        if (m > 64 && m <= 96) { tm = 96; slices = 2; }
-    } else if (n == 2560 && (k == 4096 || k == 9728)) {
-        constexpr uint32_t out[]  = {10, 5, 8, 6, 5, 4, 3, 3};
-        constexpr uint32_t down[] = {12, 12, 8, 6, 5, 4, 3, 3};
-        slices = k == 4096 ? out[band] : down[band];
-        if (m > 64 && m <= 96) { tm = 32; slices = 8; }
-    } else if (m <= 64 && k >= 2048 && n >= 1024 && (k % 128u) == 0u && (n % 128u) == 0u) {
-        /* Generalized occupancy Split-K for small prefill batches (M=16..64) when unsplit TGs < 160 (< 2 TGs/core on M5 Ultra). */
+    if (!c || c->gpuCores >= 64u) {
+        if (k == 2560 && n == 4096) {
+            constexpr uint32_t q[] = {5, 4, 2, 2, 3, 1, 2, 2};
+            slices = m == 16 ? 8 : m <= 32 ? 6 : q[band];
+            if (m > 64 && m <= 96) { tm = 96; slices = 5; }
+        } else if (k == 2560 && n == 1024) {
+            constexpr uint32_t kv[] = {16, 12, 8, 6, 4, 4, 4, 3};
+            slices = kv[band];
+            if (m > 16 && m <= 32) { tm = 16; slices = 12; }
+        } else if (k == 2560 && n == 9728 && m <= 128) {
+            slices = 3;
+            if (m > 64 && m <= 96) { tm = 96; slices = 2; }
+        } else if (n == 2560 && (k == 4096 || k == 9728)) {
+            constexpr uint32_t out[]  = {10, 5, 8, 6, 5, 4, 3, 3};
+            constexpr uint32_t down[] = {12, 12, 8, 6, 5, 4, 3, 3};
+            slices = k == 4096 ? out[band] : down[band];
+            if (m > 64 && m <= 96) { tm = 32; slices = 8; }
+        } else if (m <= 64 && k >= 2048 && n >= 1024 && (k % 128u) == 0u && (n % 128u) == 0u) {
+            /* Generalized occupancy Split-K for small prefill batches (M=16..64) when unsplit TGs < 160 (< 2 TGs/core on M5 Ultra). */
+            const uint32_t base_tgs = ((n + 63u) / 64u) * ((m + tm - 1u) / tm);
+            const uint32_t max_k_splits = std::max<uint32_t>(1u, (k / 32u) / 4u);
+            if (base_tgs > 0u && base_tgs < 160u && max_k_splits >= 2u) {
+                slices = std::min<uint32_t>({16u, max_k_splits, (320u + base_tgs - 1u) / base_tgs});
+            }
+        }
+    } else if (m <= 64u && k >= 2048u && n >= 512u && (k % 128u) == 0u && (n % 128u) == 0u) {
+        const uint32_t cores = c->gpuCores ? c->gpuCores : 10u;
+        const uint32_t target_tgs = 4u * cores;
         const uint32_t base_tgs = ((n + 63u) / 64u) * ((m + tm - 1u) / tm);
         const uint32_t max_k_splits = std::max<uint32_t>(1u, (k / 32u) / 4u);
-        if (base_tgs > 0u && base_tgs < 160u && max_k_splits >= 2u) {
-            slices = std::min<uint32_t>({16u, max_k_splits, (320u + base_tgs - 1u) / base_tgs});
+        if (base_tgs > 0u && max_k_splits >= 2u) {
+            if (m <= 32u) {
+                const uint32_t want = std::max<uint32_t>(2u, (target_tgs + base_tgs - 1u) / base_tgs);
+                slices = std::min<uint32_t>({8u, max_k_splits, want});
+            } else if (base_tgs < 2u * cores) {
+                slices = std::min<uint32_t>({8u, max_k_splits, (target_tgs + base_tgs - 1u) / base_tgs});
+            }
         }
     }
     if (slices <= 1) return {};
@@ -571,6 +586,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
         const uint32_t out_rows_lim = w->outSigns ? w->pr : w->fmt.rows;
         const uint32_t cfg[2] = {w->pc / 16u, out_rows_lim};
         const uint32_t gemv_groups = uint32_t((uint64_t(out_rows_lim) + 15u) / 16u);
+        const uint32_t target_sgs = metal_target_gemv_sgs(c);
         Buffer lut_buf = w->bind_e2m1 ? w->lutE2M1 : w->lutHalf2;
 
         // Fast direct path: consume bx directly without extra padding/rotation when 16B aligned and non-overlapping.
@@ -581,7 +597,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             bool enc_owned = true, enc_conc = false;
             Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
             if (!e) return FTQ_ERROR_BACKEND;
-            const uint32_t vi = gemv_opt_variant(w, cfg[0], gemv_groups, 2048u);
+            const uint32_t vi = gemv_opt_variant(w, cfg[0], gemv_groups, target_sgs);
             [e setComputePipelineState:w->gemv_f32_opt[vi]];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
@@ -623,7 +639,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:5];
             [e setBuffer:(do_post_fwht ? yf : by) offset:(do_post_fwht ? 0u : off_y) atIndex:6];
             [e setBytes:rcfg length:sizeof(rcfg) atIndex:7];
-            dispatch_rot_gemv(e, w, gemv_groups, 2048u);
+            dispatch_rot_gemv(e, w, gemv_groups, target_sgs);
             if (do_post_fwht) {
                 stage_barrier(e, enc_conc, yf);
                 uint32_t ocfg[2] = {w->fmt.rows, w->pr};
@@ -665,7 +681,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
         }
         stage_barrier(e, enc_conc, xf);
         {
-            const uint32_t vi = gemv_opt_variant(w, cfg[0], gemv_groups, 2048u);
+            const uint32_t vi = gemv_opt_variant(w, cfg[0], gemv_groups, target_sgs);
             [e setComputePipelineState:w->gemv_f32_opt[vi]];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
@@ -814,7 +830,9 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             const uint32_t out_rows_lim = w->outSigns ? w->pr : w->fmt.rows;
             const uint32_t cfg[2] = {w->pc / 16u, out_rows_lim};
             const uint32_t gemv_groups = uint32_t((uint64_t(out_rows_lim) + 15u) / 16u);
-            const uint32_t target_sgs_per_m = (auto_multi_gemv && enc_conc && batch >= 2u) ? (2048u / std::min<uint32_t>(batch, 2u)) : 2048u;
+            const uint32_t base_target_sgs = metal_target_gemv_sgs(c);
+            const uint32_t target_sgs_per_m =
+                (auto_multi_gemv && enc_conc && batch >= 2u) ? (base_target_sgs / std::min<uint32_t>(batch, 2u)) : base_target_sgs;
             const uint32_t vi = gemv_opt_variant(w, cfg[0], gemv_groups, target_sgs_per_m);
             bool prev_used_xf = false;
 
@@ -986,8 +1004,8 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                 size_t bytes = 0;
                 if (w->rot_tile_rows == 2 && w->fmt.cols == 2560 && w->fmt.rows == 6144 &&
                     batch >= 16 && batch <= 512) {
-                    const auto q = split_k_plan(w, batch, 4096);
-                    const auto kv = split_k_plan(w, batch, 1024);
+                    const auto q = split_k_plan(c, w, batch, 4096);
+                    const auto kv = split_k_plan(c, w, batch, 1024);
                     if (q.pipeline || kv.pipeline) {
                         // One checkout avoids aliasing between concurrent dispatches.
                         // Each region is bounded by the standalone 16 MiB plane budget.
@@ -1001,7 +1019,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                         }
                     }
                 } else {
-                    const auto plan = split_k_plan(w, batch, w->fmt.rows);
+                    const auto plan = split_k_plan(c, w, batch, w->fmt.rows);
                     size_t required = 0;
                     if (plan.pipeline && ftq_internal::safe_mul_size(yf_bytes, size_t(plan.slices), &required) &&
                         required <= (16u << 20)) {
@@ -1038,7 +1056,9 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                 uint64_t ld_y_u64 = need_y_scratch ? (uint64_t)part.rows : (uint64_t)ld_y;
                 const bool use_fp4_tensor =
                     (!use_w8a8) && (splits <= 1u) && ((w->pc & 31u) == 0u) && (w->gemm_fp4_tensor != nil);
-                const bool use_tensor = use_w8a8 || use_fp4_tensor || (w->gemm_f16_tensor != nil);
+                const bool allow_f16_tensor =
+                    (w->gemm_f16_tensor != nil) && (c->isApple10 || splits > 1u || batch > 32u);
+                const bool use_tensor = use_w8a8 || use_fp4_tensor || allow_f16_tensor;
                 const uint32_t tile_m = use_tensor ? split.tile_m : 32u;
                 Pipeline mma_pso = use_w8a8
                                        ? w->gemm_w8a8_tensor

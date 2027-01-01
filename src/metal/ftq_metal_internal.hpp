@@ -335,7 +335,8 @@ struct ftq_metal_ctx {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> librarySafe, libraryFast, libraryTensor, libraryTensorFp4;
-    bool hasTensor, hasFp4Tensor;
+    bool hasTensor, hasFp4Tensor, isApple10;
+    uint32_t gpuCores;
     NSString *name;
     ftq_metal_internal::Pipeline fwht, fwht16, fwhtColsF32, fwhtColsFromTToF16, f16ToF32Pad, f16ToF32PadFwht, fwht128F32ToF16,
                                  f32Pad, f32PadFwht, fwht128F32Crop, f32StridedPadFwhtBatch, f32StridedPadFwhtScaleF16Batch,
@@ -473,6 +474,18 @@ struct ftq_metal_moe_table {
 };
 
 namespace ftq_metal_internal {
+
+inline uint32_t metal_target_gemv_sgs(const ftq_metal_ctx *c) {
+    if (!c || c->isApple10) return 2048u;
+    const uint32_t cores = c->gpuCores ? c->gpuCores : 10u;
+    return std::clamp(32u * cores, 256u, 1024u);
+}
+
+inline bool metal_moe_auto_grouped_batch(const ftq_metal_ctx *c, uint32_t max_slots,
+                                         uint32_t n_tokens, uint32_t n_pairs) {
+    if (!c || c->isApple10) return (n_pairs > max_slots || n_tokens >= 16u);
+    return (uint64_t(n_pairs) >= 4ull * uint64_t(max_slots));
+}
 
 struct BorrowedEncoderState {
     Command cmd = nil;
@@ -698,6 +711,9 @@ FTQ_METAL_BRIDGE_API id ctx_get_epilogue_state(const ftq_metal_ctx *c);
 FTQ_METAL_BRIDGE_API void ctx_set_epilogue_state(const ftq_metal_ctx *c, id state);
 FTQ_METAL_BRIDGE_API bool ctx_has_tensor_ops(const ftq_metal_ctx *c);
 FTQ_METAL_BRIDGE_API bool ctx_has_fp4_tensor_ops(const ftq_metal_ctx *c);
+FTQ_METAL_BRIDGE_API bool ctx_is_apple10(const ftq_metal_ctx *c);
+FTQ_METAL_BRIDGE_API bool moe_auto_grouped_batch(const ftq_metal_ctx *c, uint32_t max_slots,
+                                                 uint32_t n_tokens, uint32_t n_pairs);
 FTQ_METAL_BRIDGE_API id<MTLComputePipelineState> ctx_pipeline(const ftq_metal_ctx *c, CtxPipe which);
 /* Returns false when w is NULL or not owned by c. */
 FTQ_METAL_BRIDGE_API bool tensor_view(const ftq_metal_ctx *c, const ftq_metal_tensor *w, TensorView *out);
@@ -722,6 +738,12 @@ struct MoeGroupedPlan {
     id<MTLComputePipelineState> grouped_pipe = nil;
 };
 
+struct DualMoePlan {
+    uint32_t harmonized_prec_flags = 0u;
+    MoeGroupedPlan gp{};
+    uint32_t force_tile_m = 0u;
+};
+
 struct MoeRawPrep {
     id<MTLBuffer> work = nil;
     id<MTLBuffer> x_sorted_f16 = nil;
@@ -739,6 +761,13 @@ FTQ_METAL_BRIDGE_API MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx
                                                              uint32_t flags,
                                                              uint32_t n_tokens,
                                                              uint32_t n_pairs);
+
+FTQ_METAL_BRIDGE_API DualMoePlan harmonize_dual_moe_prec(const ftq_metal_ctx *c,
+                                                         const ftq_metal_moe_part *tbl,
+                                                         const ftq_metal_moe_part *tbl_gate,
+                                                         uint32_t prec_flags,
+                                                         uint32_t n_tokens,
+                                                         uint32_t n_pairs);
 
 FTQ_METAL_BRIDGE_API ftq_status prepare_dense_mma_input(ftq_metal_ctx *c, const ftq_metal_tensor *w,
                                                         id<MTLCommandBuffer> cmd, uint32_t batch, id<MTLBuffer> bx,

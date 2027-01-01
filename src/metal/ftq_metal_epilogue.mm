@@ -34,6 +34,7 @@ __attribute__((visibility("hidden")))
     bool tried;
     bool ok;
     bool mmaTgMemOk;
+    bool isApple10;
     bool forceSimdgroupMma;
     id<MTLLibrary> lib;
     id<MTLLibrary> libFast;
@@ -509,8 +510,11 @@ constant constexpr uint kEpFbFactored = 6u;
 // - MoE M=1: all NSG for nc < 32 or fb <= 4; fb >= 5 keeps TG LUT + kEpFbAny.
 constant bool ep_e2m1_clut_fc [[function_constant(7)]];
 constant bool ep_e2m1_clut = is_function_constant_defined(ep_e2m1_clut_fc) ? ep_e2m1_clut_fc : false;
+constant bool ep_allow_clut_fc [[function_constant(8)]];
+constant bool ep_allow_clut = is_function_constant_defined(ep_allow_clut_fc) ? ep_allow_clut_fc : true;
 
 inline bool ep_dense_clut_key(uint nsg) {
+    if (!ep_allow_clut) return false;
     if (lut_is_e2m1 && !ep_e2m1_clut) return false;
     return !variable_rate &&
            (static_nc < 32u || static_fine_bits <= 1u || static_fine_bits == 4u ||
@@ -3343,6 +3347,7 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         return nil;
     }
     st->mmaTgMemOk = dev.maxThreadgroupMemoryLength >= 16384u;
+    st->isApple10 = br::ctx_is_apple10(c);
     const char *fm = std::getenv("FTQ_METAL_EPILOGUE_FORCE_MMA");
     st->forceSimdgroupMma = (fm != nullptr && fm[0] != '\0' && fm[0] != '0');
 
@@ -3388,6 +3393,7 @@ struct SpecKey {
     bool gemv_is_e2m1 = false;
     bool gemm_is_e2m1 = false;
     bool e2m1_clut = false;
+    bool allow_clut = true;
     bool clut_fits_64k = true;
     bool use_fp4_tensor = false;
     uint16_t nc = 0u, fine_bits = 0u;
@@ -3416,6 +3422,7 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const 
                                 (uint64_t(k.e2m1_clut ? 1u : 0u) << 46) |
                                 (uint64_t(k.use_fp4_tensor ? 1u : 0u) << 45) |
                                 (uint64_t(k.gemm_is_e2m1 ? 1u : 0u) << 44) |
+                                (uint64_t(k.allow_clut ? 1u : 0u) << 43) |
                                 (uint64_t(k.lut_entries) << 16) | (uint64_t(k.nc) << 4) | k.fine_bits);
     auto it = st->pipeMap.find(key);
     if (it == st->pipeMap.end()) {
@@ -3424,10 +3431,11 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const 
         bool gemv_e2m1 = !k.generic && k.gemv_is_e2m1;
         bool gemm_e2m1 = !k.generic && k.gemm_is_e2m1;
         bool e2m1_clut = !k.generic && k.e2m1_clut;
+        bool allow_clut = !k.generic && k.allow_clut;
         uint32_t shift = k.generic ? 0u : (k.lut_entries == 1024u ? 21u : 22u);
         uint32_t mask = k.generic ? 0u : (k.lut_entries - 1u);
         uint32_t tiles = 0u;
-        auto make_v = [&](bool is_e2m1_flag, bool clut_flag) {
+        auto make_v = [&](bool is_e2m1_flag, bool clut_flag, bool allow_clut_flag) {
             MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
             [v setConstantValue:&nc type:MTLDataTypeUShort atIndex:0];
             [v setConstantValue:&fb type:MTLDataTypeUShort atIndex:1];
@@ -3437,12 +3445,13 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const 
             [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
             [v setConstantValue:&is_e2m1_flag type:MTLDataTypeBool atIndex:6];
             [v setConstantValue:&clut_flag type:MTLDataTypeBool atIndex:7];
+            [v setConstantValue:&allow_clut_flag type:MTLDataTypeBool atIndex:8];
             return v;
         };
-        MTLFunctionConstantValues *v_gemv   = make_v(gemv_e2m1, e2m1_clut);
-        MTLFunctionConstantValues *v_gemm   = make_v(gemm_e2m1, false);
-        MTLFunctionConstantValues *v_h2_dev = gemm_e2m1 ? make_v(false, false) : v_gemm;
-        MTLFunctionConstantValues *v_fp4    = make_v(true, false);
+        MTLFunctionConstantValues *v_gemv   = make_v(gemv_e2m1, e2m1_clut, allow_clut);
+        MTLFunctionConstantValues *v_gemm   = make_v(gemm_e2m1, false, true);
+        MTLFunctionConstantValues *v_h2_dev = gemm_e2m1 ? make_v(false, false, true) : v_gemm;
+        MTLFunctionConstantValues *v_fp4    = make_v(true, false, true);
         EpPipes ep{};
         ep.denseM1[0] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s4", v_gemv);
         ep.denseM1[1] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s8", v_gemv);
@@ -3475,8 +3484,8 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const 
         ep.moeGroupedTensor = make_specialized(dev, st->libTensor, @"ep_moe_grouped_tensor", v_gemm);
         ep.moeGroupedFp4Tensor =
             (!k.generic && k.use_fp4_tensor && fb == 0u) ? make_specialized(dev, st->libTensorFp4, @"ep_moe_grouped_fp4_tensor", v_fp4) : nil;
-        ep.gemmW8A8Tensor = make_specialized(dev, st->libTensor, @"ep_gemm_w8a8_tensor", v_gemm);
-        ep.moeGroupedW8A8Tensor = make_specialized(dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v_gemm);
+        ep.gemmW8A8Tensor = st->isApple10 ? make_specialized(dev, st->libTensor, @"ep_gemm_w8a8_tensor", v_gemm) : nil;
+        ep.moeGroupedW8A8Tensor = st->isApple10 ? make_specialized(dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v_gemm) : nil;
         if (!ep.denseM1[0] || !ep.denseM1Glu[0] || !ep.denseM8 || !ep.moeGemv[0] || !ep.moeGemvGlu[0] ||
             !ep.moeGemvDev[0] || !ep.moeGemvGluDev[0] || !ep.moeReduceDev[0]) return false;
         it = st->pipeMap.emplace(key, std::move(ep)).first;
@@ -3485,7 +3494,7 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const 
     return true;
 }
 
-SpecKey dense_spec_key(const br::TensorView &a, const br::TensorView *b, bool glu) {
+SpecKey dense_spec_key(bool is_apple10, const br::TensorView &a, const br::TensorView *b, bool glu) {
     SpecKey k;
     if ((a.fmt.flags & FTQ_FLAG_VAR_RATE) != 0u) return k;
     const bool a_e2m1 = a.is_e2m1 && (a.lut_e2m1 != nil);
@@ -3500,10 +3509,11 @@ SpecKey dense_spec_key(const br::TensorView &a, const br::TensorView *b, bool gl
     }
     k.generic = false;
     const bool want_gemv_e2m1 = a_e2m1 && (a.e2m1_clut_override == 1 ||
-                                           (!glu && a.e2m1_clut_override < 0 && sa.fine_bits == 0u));
+                                           (is_apple10 && !glu && a.e2m1_clut_override < 0 && sa.fine_bits == 0u));
     k.gemv_is_e2m1 = want_gemv_e2m1;
     k.gemm_is_e2m1 = a_e2m1 && (a.e2m1_clut_override == 1);
     k.e2m1_clut = want_gemv_e2m1;
+    k.allow_clut = is_apple10 || want_gemv_e2m1;
     k.clut_fits_64k = true;
     k.use_fp4_tensor = a_e2m1 && a.use_fp4_tensor && (!b || b->use_fp4_tensor);
     k.nc = sa.nc;
@@ -3512,7 +3522,7 @@ SpecKey dense_spec_key(const br::TensorView &a, const br::TensorView *b, bool gl
     return k;
 }
 
-SpecKey moe_spec_key(const br::MoeTableView &a, const br::MoeTableView *b, bool is_weighted_reduce = false) {
+SpecKey moe_spec_key(bool is_apple10, const br::MoeTableView &a, const br::MoeTableView *b, bool is_weighted_reduce = false) {
     SpecKey k;
     if (!a.uniform_rate) return k;
     const bool a_e2m1 = a.all_e2m1 && (a.lut_e2m1_pool != nil);
@@ -3534,11 +3544,14 @@ SpecKey moe_spec_key(const br::MoeTableView &a, const br::MoeTableView *b, bool 
     const bool clut_rate_ok = (a.u_nc < 32u || a.u_fine_bits <= 4u);
     const bool want_gemv_e2m1 =
         e2m1_fits_64k && clut_rate_ok &&
-        (a.e2m1_clut_override == 1 || (is_weighted_reduce && a.e2m1_clut_override < 0 && !h2_fits_64k));
+        (a.e2m1_clut_override == 1 ||
+         (is_weighted_reduce && a.e2m1_clut_override < 0 &&
+          (!h2_fits_64k || (!is_apple10 && !a.single_unique_lut))));
     k.generic = false;
     k.gemv_is_e2m1 = want_gemv_e2m1;
     k.gemm_is_e2m1 = both_e2m1 && (a.e2m1_clut_override == 1);
     k.e2m1_clut = want_gemv_e2m1;
+    k.allow_clut = is_apple10 || want_gemv_e2m1;
     k.clut_fits_64k = want_gemv_e2m1 ? e2m1_fits_64k : h2_fits_64k;
     k.use_fp4_tensor = both_e2m1 && a.use_fp4_tensor && (!b || b->use_fp4_tensor);
     k.nc = a.u_nc;
@@ -3960,11 +3973,12 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
                                : ((exec_mode == FTQ_EXEC_PREFILL) ? (batch >= 1u) : (batch >= 16u));
         const bool f16_batch_ok = (exec_mode == FTQ_EXEC_DECODE) ? false
                                 : ((exec_mode == FTQ_EXEC_PREFILL) ? (batch >= 1u) : (batch > 8u));
+        const bool is_apple10 = st->isApple10;
         const bool w8_cand = ((gemm_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && w8_batch_ok &&
-                             br::ctx_has_tensor_ops(ctx) && wa.w8a8_eligible && (!dual || wg.w8a8_eligible) &&
+                             is_apple10 && br::ctx_has_tensor_ops(ctx) && wa.w8a8_eligible && (!dual || wg.w8a8_eligible) &&
                              (wa.pc <= br::kMaxW8A8K);
         const bool same_rot = !any_pt && (!dual || same_in_rotation(wa, wg));
-        const SpecKey dkey = any_pt ? SpecKey{} : dense_spec_key(wa, dual ? &wg : nullptr, glu);
+        const SpecKey dkey = any_pt ? SpecKey{} : dense_spec_key(is_apple10, wa, dual ? &wg : nullptr, glu);
         const EpPipes *pp = nullptr;
         if (fusable && !get_pipes(st, dev, dkey, &pp)) return FTQ_ERROR_BACKEND;
         const bool use_w8a8 =
@@ -3983,8 +3997,8 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
         const bool use_fp4_dense =
             (!use_w8a8) && !dkey.generic && dkey.use_fp4_tensor && ((wa.pc & 31u) == 0u) && pp &&
             (pp->gemmFp4Tensor != nil) && !force_mma;
-        const bool want_tensor =
-            use_w8a8 || use_fp4_dense || (pp && (pp->gemmTensor != nil) && !force_mma);
+        const bool allow_ep_tensor = (pp && (pp->gemmTensor != nil) && !force_mma) && (is_apple10 || batch > 32u);
+        const bool want_tensor = use_w8a8 || use_fp4_dense || allow_ep_tensor;
         const bool mma_avail = use_w8a8 || want_tensor || (pp && (pp->gemmMma != nil));
 
         EpDenseArgs ea{};
@@ -4155,7 +4169,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
             [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:11];
             [e setBuffer:by offset:off_y atIndex:12];
             [e setBytes:&ea length:sizeof(ea) atIndex:13];
-            const bool clut = (mb == 1u) && !dkey.generic && (!dkey.gemv_is_e2m1 || dkey.e2m1_clut) &&
+            const bool clut = (mb == 1u) && !dkey.generic && dkey.allow_clut && (!dkey.gemv_is_e2m1 || dkey.e2m1_clut) &&
                               (dkey.nc < 32u || dkey.fine_bits <= 1u || dkey.fine_bits == 4u ||
                                ((nsg <= 4u || dkey.gemv_is_e2m1) && dkey.fine_bits <= 3u));
             [e setThreadgroupMemoryLength:gemv_tg_bytes(glu, glu && ea.b_lut_same == 0u, clut, nsg, mb) atIndex:0];
@@ -4184,7 +4198,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
             const br::DenseRawPrep *prep_ptr = nullptr;
             if (dual && same_rot && exec_mode != FTQ_EXEC_DECODE) {
                 auto dense_mode = [&](const br::TensorView &tv) -> int {
-                    if ((gemm_flags & FTQ_PREC_ALLOW_W8A8) != 0u && w8_batch_ok && br::ctx_has_tensor_ops(ctx) &&
+                    if ((gemm_flags & FTQ_PREC_ALLOW_W8A8) != 0u && w8_batch_ok && is_apple10 && br::ctx_has_tensor_ops(ctx) &&
                         tv.w8a8_eligible && tv.pc <= br::kMaxW8A8K &&
                         br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_i8_batch) != nil)
                         return 2; /* w8a8 */
@@ -4523,18 +4537,19 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
         const bool same_moe_rot = !any_pt && (!dual || same_moe_in_rotation(ta, tg));
         const bool packed_ok = !is_packed || (out_rows % 16u) == 0u;
         const bool pc_ok = !dual || (tg.pc_max == ta.pc_max);
+        const bool is_apple10 = st->isApple10;
         const bool allow_grouped_count = (exec_mode == FTQ_EXEC_DECODE) ? false
                                        : ((exec_mode == FTQ_EXEC_PREFILL) ? (n_pairs >= 1u)
-                                       : (n_pairs > ta.max_slots || n_tokens >= 16u));
+                                       : br::moe_auto_grouped_batch(ctx, ta.max_slots, n_tokens, n_pairs));
         const bool can_w8a8 = !any_pt && ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && allow_grouped_count &&
-                              br::ctx_has_tensor_ops(ctx) && ta.all_w8a8_eligible && (!dual || tg.all_w8a8_eligible) &&
+                              is_apple10 && br::ctx_has_tensor_ops(ctx) && ta.all_w8a8_eligible && (!dual || tg.all_w8a8_eligible) &&
                               (ta.pc_max <= br::kMaxW8A8K);
         const bool can_fp16 = !any_pt && ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && allow_grouped_count &&
                               ta.all_fp16_mma_safe && (!dual || tg.all_fp16_mma_safe);
         const bool gemv_fusable = !any_pt && !overlap && !any_rot_in && !any_rot_out && packed_ok && pc_ok;
         /* Grouped MoE prefill prep (moe_prep_sorted_f16 / _i8) handles input rotation directly. */
         const bool grouped_fusable = !any_pt && !overlap && !any_rot_out && same_moe_rot && packed_ok && pc_ok;
-        const SpecKey mkey = any_pt ? SpecKey{} : moe_spec_key(ta, dual ? &tg : nullptr);
+        const SpecKey mkey = any_pt ? SpecKey{} : moe_spec_key(is_apple10, ta, dual ? &tg : nullptr);
         const EpPipes *pp = nullptr;
         const bool try_grouped = can_w8a8 || can_fp16;
         if (!any_pt && (try_grouped ? grouped_fusable : gemv_fusable) && !get_pipes(st, dev, mkey, &pp)) return FTQ_ERROR_BACKEND;
@@ -4590,7 +4605,8 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
             Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
             if (!e) return FTQ_ERROR_BACKEND;
             const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
-            const bool clut = !mkey.generic && mkey.clut_fits_64k && (!mkey.gemv_is_e2m1 || mkey.e2m1_clut) &&
+            const bool clut = !mkey.generic && (is_apple10 || mkey.e2m1_clut) && mkey.clut_fits_64k &&
+                              (!mkey.gemv_is_e2m1 || mkey.e2m1_clut) &&
                               (mkey.nc < 32u || mkey.fine_bits <= 4u);
             const auto &moe_pipes = clut ? (glu ? pp->moeGemvGlu : pp->moeGemv)
                                          : (glu ? pp->moeGemvGluDev : pp->moeGemvDev);
@@ -4870,19 +4886,10 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
             sub_raw.y_token_stride_bytes = uint64_t(top_k) * sub_raw.y_slot_stride_bytes;
             br::MoeRawPrep init_prep_a{};
             if (dual) {
-                br::MoeGroupedPlan res_a = br::resolve_moe_grouped_plan(ctx, tbl, sub_raw.prec_flags, n_tokens, n_pairs);
-                br::MoeGroupedPlan res_g = br::resolve_moe_grouped_plan(ctx, tbl_gate, sub_raw.prec_flags, n_tokens, n_pairs);
-                if (res_a.grouped && res_g.grouped && res_a.use_w8a8 != res_g.use_w8a8 &&
-                    (sub_raw.prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) {
-                    sub_raw.prec_flags &= ~(uint32_t)FTQ_PREC_ALLOW_W8A8;
-                    res_a = br::resolve_moe_grouped_plan(ctx, tbl, sub_raw.prec_flags, n_tokens, n_pairs);
-                    res_g = br::resolve_moe_grouped_plan(ctx, tbl_gate, sub_raw.prec_flags, n_tokens, n_pairs);
-                }
-                if (!res_a.grouped || !res_g.grouped || res_a.use_w8a8 != res_g.use_w8a8) {
-                    sub_raw.prec_flags &= ~(uint32_t)(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8);
-                } else {
-                    init_prep_a.force_tile_m = std::min(res_a.tile_m, res_g.tile_m);
-                }
+                br::DualMoePlan dp = br::harmonize_dual_moe_prec(
+                    ctx, tbl, tbl_gate, sub_raw.prec_flags, n_tokens, n_pairs);
+                sub_raw.prec_flags = dp.harmonized_prec_flags;
+                init_prep_a.force_tile_m = dp.force_tile_m;
             }
 
             br::MoeRawPrep prep_a{}, prep_g{};
@@ -5002,6 +5009,10 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
         sub.struct_size = sizeof(MetalMoeDesc);
         sub.y_slot_stride_bytes = 0u;
         sub.y_token_stride_bytes = 0u;
+        if (dual && !any_pt) {
+            sub.prec_flags = br::harmonize_dual_moe_prec(
+                ctx, tbl, tbl_gate, desc->prec_flags, n_tokens, n_pairs).harmonized_prec_flags;
+        }
 
         Buffer src_u = nil, src_g = nil;
         if (!glu) {
@@ -5151,8 +5162,11 @@ ftq_status metal_encode_moe_gemm_f32_weighted_reduce(
         if (!mtl_buf_ids || !mtl_buf_x || !mtl_buf_probs || !mtl_buf_y) return FTQ_ERROR_INVALID_ARG;
         if ((!ta.is_pt && !ta.uniform_rate) || ta.has_rot_in || ta.has_rot_out) return FTQ_ERROR_UNSUPPORTED;
 
-        const SpecKey mkey = ta.is_pt ? SpecKey{} : moe_spec_key(ta, nullptr, /*is_weighted_reduce=*/true);
-        const bool clut = !ta.is_pt && !mkey.generic && mkey.clut_fits_64k &&
+        const bool is_apple10 = br::ctx_is_apple10(ctx);
+        const SpecKey mkey = ta.is_pt ? SpecKey{} : moe_spec_key(is_apple10, ta, nullptr, /*is_weighted_reduce=*/true);
+        const bool force_reduce_tg_lut =
+            !is_apple10 && (ta.e2m1_clut_override != 1) && ta.single_unique_lut && (ta.u_lut_entries <= 1024u);
+        const bool clut = !ta.is_pt && !force_reduce_tg_lut && !mkey.generic && mkey.clut_fits_64k &&
                           (mkey.gemv_is_e2m1 ? mkey.e2m1_clut
                                              : (mkey.nc < 32u || mkey.fine_bits <= 1u || mkey.fine_bits == 4u));
         const bool bind_e2m1_reduce = !ta.is_pt && clut && mkey.gemv_is_e2m1;

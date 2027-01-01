@@ -76,7 +76,7 @@ static ftq_status encode_pt_moe_gemm_f32_impl(
     const uint32_t exec_mode = FTQ_EXEC_MODE(prec_flags);
     const bool grouped_batch = (exec_mode == FTQ_EXEC_DECODE) ? false
                              : ((exec_mode == FTQ_EXEC_PREFILL) ? (n_pairs >= 1u)
-                             : (n_pairs > tbl->max_slots || n_tokens >= 16u));
+                             : metal_moe_auto_grouped_batch(c, tbl->max_slots, n_tokens, n_pairs));
 
     MetalPtExecPlan plan{};
     ftq_status pst = metal_pt_resolve_plan(

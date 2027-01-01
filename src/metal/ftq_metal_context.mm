@@ -6,6 +6,7 @@
 // ftq_metal_bridge accessors used by ftq_metal_epilogue.mm.
 #include "ftq_metal_internal.hpp"
 
+#include <IOKit/IOKitLib.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -227,8 +228,11 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     uint32_t shift = w->lutEntries == 1024 ? 21 : 22, mask = w->lutEntries - 1;
     uint32_t tiles = w->pc / 16;
     const bool has_e2m1 = (!var && w->is_e2m1 && w->lutE2M1 != nil);
-    const bool gemv_e2m1 = has_e2m1 && metal_use_e2m1_clut_for_fb(fb, w->e2m1_clut_override);
+    const bool gemv_e2m1 =
+        has_e2m1 && (c->isApple10 ? metal_use_e2m1_clut_for_fb(fb, w->e2m1_clut_override)
+                                  : (w->e2m1_clut_override == 1));
     const bool gemm_e2m1 = has_e2m1 && (w->e2m1_clut_override == 1);
+    const bool allow_clut = c->isApple10 || gemv_e2m1;
     const bool use_fp4_t = has_e2m1 && w->use_fp4_tensor;
     w->bind_e2m1 = gemv_e2m1;
     w->bind_e2m1_gemm = gemm_e2m1;
@@ -252,9 +256,9 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         MTLFunctionConstantValues *v_gemm = (gemm_e2m1 == gemv_e2m1) ? v_gemv : make_constants(gemm_e2m1);
         MTLFunctionConstantValues *v_fp4  = gemv_e2m1 ? v_gemv : make_constants(true);
         Pipeline gemv_f32_precise = pipeline(c, c->librarySafe, @"gemv_f32_precise", v_gemv);
-        const bool opt_clut_s4 = (!var && (fb <= 4u));
-        const bool opt_clut_s8_16 = (!var && (gemv_e2m1 ? (fb <= 4u) : (fb <= 1u || fb == 4u)));
-        const bool opt_rot_in_clut = (!var && (gemv_e2m1 ? (fb <= 4u) : (nc < 32u || fb <= 1u || fb == 4u)));
+        const bool opt_clut_s4 = allow_clut && (!var && (fb <= 4u));
+        const bool opt_clut_s8_16 = allow_clut && (!var && (gemv_e2m1 ? (fb <= 4u) : (fb <= 1u || fb == 4u)));
+        const bool opt_rot_in_clut = allow_clut && (!var && (gemv_e2m1 ? (fb <= 4u) : (nc < 32u || fb <= 1u || fb == 4u)));
         Pipeline gemv_f32_opt = pipeline(c, c->libraryFast, opt_clut_s4 ? @"gemv_f32_opt_const_lut_s4" : @"gemv_f32_opt_s4", v_gemv);
         Pipeline gemv_f32_opt_s8 = pipeline(c, c->libraryFast, opt_clut_s8_16 ? @"gemv_f32_opt_const_lut_s8" : @"gemv_f32_opt_s8", v_gemv);
         Pipeline gemv_f32_opt_s16 = pipeline(c, c->libraryFast, opt_clut_s8_16 ? @"gemv_f32_opt_const_lut_s16" : @"gemv_f32_opt_s16", v_gemv);
@@ -282,7 +286,7 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
                                        : nil;
         if (gemm_f16_tensor && (gemm_f16_tensor.threadExecutionWidth != 32 || gemm_f16_tensor.maxTotalThreadsPerThreadgroup < 128))
             gemm_f16_tensor = nil;
-        Pipeline gemm_w8a8_tensor = (c->hasTensor && c->libraryTensor)
+        Pipeline gemm_w8a8_tensor = (c->isApple10 && c->hasTensor && c->libraryTensor)
                                         ? pipeline(c, c->libraryTensor, @"gemm_w8a8_tensor", v_gemm)
                                         : nil;
         if (gemm_w8a8_tensor && (gemm_w8a8_tensor.threadExecutionWidth != 32 || gemm_w8a8_tensor.maxTotalThreadsPerThreadgroup < 128))
@@ -391,8 +395,9 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
             w->rot_threads = 32u * sgs;
         }
     }
+    const uint32_t split_min_n = (c->gpuCores < 64u) ? 512u : 1024u;
     const bool measured = wide_shape ||
-                          (k >= 1024u && n >= 1024u && (k % 128u) == 0u && (n % 128u) == 0u);
+                          (k >= 1024u && n >= split_min_n && (k % 128u) == 0u && (n % 128u) == 0u);
     if (measured && w->gemm_f16_tensor && c->fwht128SplitK && w->fp16_mma_safe &&
         !var && nc <= 48u && fb <= 2u && mask == 1023 &&
         w->fmt.flags == FTQ_FLAG_ROT_BOTH_128 &&
@@ -646,6 +651,44 @@ ftq_status finalize_w8a8_eligibility(ftq_metal_ctx *c, ftq_metal_tensor *w) {
 }
 } // namespace
 
+static uint32_t query_metal_gpu_cores(id<MTLDevice> dev, bool is_apple10) {
+    const uint32_t fallback = is_apple10 ? 80u : 10u;
+    if (!dev) return fallback;
+    io_iterator_t iter = 0;
+    mach_port_t main_port = 0;
+#if defined(MAC_OS_VERSION_12_0) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_12_0
+    if (@available(macOS 12.0, *)) {
+        main_port = kIOMainPortDefault;
+    }
+#endif
+    if (IOServiceGetMatchingServices(main_port, IOServiceMatching("AGXAccelerator"), &iter) != KERN_SUCCESS || !iter) {
+        return fallback;
+    }
+    const uint64_t target_reg_id = dev.registryID;
+    uint32_t first_cores = 0u;
+    uint32_t matched_cores = 0u;
+    for (io_object_t svc = IOIteratorNext(iter); svc != 0; svc = IOIteratorNext(iter)) {
+        uint64_t entry_id = 0u;
+        const bool id_ok = (IORegistryEntryGetRegistryEntryID(svc, &entry_id) == KERN_SUCCESS);
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (prop) {
+            int32_t val = 0;
+            if (CFGetTypeID(prop) == CFNumberGetTypeID() &&
+                CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt32Type, &val) && val > 0) {
+                const uint32_t cores = static_cast<uint32_t>(val);
+                if (first_cores == 0u) first_cores = cores;
+                if (id_ok && entry_id == target_reg_id) matched_cores = cores;
+            }
+            CFRelease(prop);
+        }
+        IOObjectRelease(svc);
+        if (matched_cores > 0u) break;
+    }
+    IOObjectRelease(iter);
+    if (matched_cores > 0u) return matched_cores;
+    return first_cores > 0u ? first_cores : fallback;
+}
+
 static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) {
     if (!out)
         return FTQ_ERROR_INVALID_ARG;
@@ -658,6 +701,8 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             return FTQ_ERROR_OUT_OF_MEMORY;
         c->device = dev;
         c->name = c->device.name;
+        c->isApple10 = [c->device supportsFamily:(MTLGPUFamily)1010];
+        c->gpuCores = query_metal_gpu_cores(c->device, c->isApple10);
         c->queue = [c->device newCommandQueue];
         c->cache = [NSMutableDictionary new];
         c->rotGemvCache = [NSMutableDictionary new];
@@ -688,7 +733,8 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             NSLog(@"FTQ Metal fast shader compilation: %@", error);
             return FTQ_ERROR_BACKEND;
         }
-        if ([c->device supportsFamily:(MTLGPUFamily)1010] && [c->device supportsFamily:(MTLGPUFamily)5002]) {
+        if ((c->isApple10 || [c->device supportsFamily:(MTLGPUFamily)1009]) &&
+            [c->device supportsFamily:(MTLGPUFamily)5002]) {
             MTLCompileOptions *tOpts = [MTLCompileOptions new];
             tOpts.languageVersion = (MTLLanguageVersion)(4u << 16);
             if (@available(macOS 15.0, *)) {
@@ -710,9 +756,6 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
                 if (groupedT && groupedT.threadExecutionWidth == 32 && groupedT.maxTotalThreadsPerThreadgroup >= 128) {
                     c->libraryTensor = tLib;
                     c->moeGroupedF16Tensor = groupedT;
-                    Pipeline groupedW8 = pipeline(c.get(), tLib, @"moe_grouped_w8a8_tensor");
-                    if (groupedW8 && groupedW8.threadExecutionWidth == 32 && groupedW8.maxTotalThreadsPerThreadgroup >= 128)
-                        c->moeGroupedW8A8Tensor = groupedW8;
                     auto load_pt_t = [&](NSString *nm) -> Pipeline {
                         Pipeline p = pipeline(c.get(), tLib, nm);
                         if (p && (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128)) p = nil;
@@ -723,33 +766,41 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
                     c->ptGemmF16TensorFp8F4 = load_pt_t(@"pt_gemm_f16_tensor_fp8_f4");
                     c->ptGemmF16TensorMxfp4F1 = load_pt_t(@"pt_gemm_f16_tensor_mxfp4_f1");
                     c->ptGemmF16TensorNvfp4K16 = load_pt_t(@"pt_gemm_f16_tensor_nvfp4_k16");
-                    c->ptGemmW8A8Mxfp4Tensor = load_pt_t(@"pt_gemm_w8a8_mxfp4_tensor");
-                    c->ptGemmW8A8Nvfp4Tensor = load_pt_t(@"pt_gemm_w8a8_nvfp4_tensor");
                     c->ptMoeGroupedF16TensorK32 = load_pt_t(@"pt_moe_grouped_f16_tensor_k32");
                     c->ptMoeGroupedF16TensorNvfp4K16 = load_pt_t(@"pt_moe_grouped_f16_tensor_nvfp4_k16");
-                    c->ptMoeGroupedW8A8Mxfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_mxfp4_tensor");
-                    c->ptMoeGroupedW8A8Nvfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_nvfp4_tensor");
+                    if (c->isApple10) {
+                        Pipeline groupedW8 = pipeline(c.get(), tLib, @"moe_grouped_w8a8_tensor");
+                        if (groupedW8 && groupedW8.threadExecutionWidth == 32 &&
+                            groupedW8.maxTotalThreadsPerThreadgroup >= 128)
+                            c->moeGroupedW8A8Tensor = groupedW8;
+                        c->ptGemmW8A8Mxfp4Tensor = load_pt_t(@"pt_gemm_w8a8_mxfp4_tensor");
+                        c->ptGemmW8A8Nvfp4Tensor = load_pt_t(@"pt_gemm_w8a8_nvfp4_tensor");
+                        c->ptMoeGroupedW8A8Mxfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_mxfp4_tensor");
+                        c->ptMoeGroupedW8A8Nvfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_nvfp4_tensor");
+                    }
                     c->hasTensor = true;
 
-                    // Optional Metal 4.1 native metal_fp4_e2m1_format NAX matmul2d library (M5 family).
-                    MTLCompileOptions *fp4Opts = [MTLCompileOptions new];
-                    fp4Opts.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
-                    if (@available(macOS 15.0, *)) {
-                        fp4Opts.mathMode = MTLMathModeSafe;
-                        fp4Opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-                    }
-                    NSString *fp4Source = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShaderTensorFp4];
-                    NSError *fp4Err = nil;
-                    id<MTLLibrary> fp4Lib = [c->device newLibraryWithSource:fp4Source options:fp4Opts error:&fp4Err];
-                    if (!fp4Lib) {
-                        MTLCompileOptions *fp4Fallback = [MTLCompileOptions new];
-                        fp4Fallback.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
-                        fp4Err = nil;
-                        fp4Lib = [c->device newLibraryWithSource:fp4Source options:fp4Fallback error:&fp4Err];
-                    }
-                    if (fp4Lib) {
-                        c->libraryTensorFp4 = fp4Lib;
-                        c->hasFp4Tensor = true;
+                    // Optional Metal 4.1 native metal_fp4_e2m1_format NAX matmul2d library (Apple10 / M5 family only).
+                    if (c->isApple10) {
+                        MTLCompileOptions *fp4Opts = [MTLCompileOptions new];
+                        fp4Opts.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
+                        if (@available(macOS 15.0, *)) {
+                            fp4Opts.mathMode = MTLMathModeSafe;
+                            fp4Opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+                        }
+                        NSString *fp4Source = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShaderTensorFp4];
+                        NSError *fp4Err = nil;
+                        id<MTLLibrary> fp4Lib = [c->device newLibraryWithSource:fp4Source options:fp4Opts error:&fp4Err];
+                        if (!fp4Lib) {
+                            MTLCompileOptions *fp4Fallback = [MTLCompileOptions new];
+                            fp4Fallback.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
+                            fp4Err = nil;
+                            fp4Lib = [c->device newLibraryWithSource:fp4Source options:fp4Fallback error:&fp4Err];
+                        }
+                        if (fp4Lib) {
+                            c->libraryTensorFp4 = fp4Lib;
+                            c->hasFp4Tensor = true;
+                        }
                     }
                 }
             } else if (tErr) {
@@ -769,7 +820,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
         c->f32StridedPadFwhtBatch = pipeline(c.get(), c->librarySafe, @"f32_strided_pad_fwht_batch");
         c->f32StridedPadFwhtScaleF16Batch = pipeline(c.get(), c->librarySafe, @"f32_strided_pad_fwht_scale_f16_batch");
         c->fwht128BatchF32CropStrided = pipeline(c.get(), c->librarySafe, @"fwht128_batch_f32_crop_strided");
-        if (c->hasTensor && [c->name isEqualToString:@"Apple M5 Ultra"]) {
+        if (c->hasTensor) {
             Pipeline post = pipeline(c.get(), c->librarySafe, @"fwht128_split_k");
             if (post && post.threadExecutionWidth == 32 && post.maxTotalThreadsPerThreadgroup >= 256)
                 c->fwht128SplitK = post;
@@ -943,8 +994,8 @@ static ftq_status populate_pt_tensor(ftq_metal_ctx *c, ftq_metal_tensor *w, cons
     pm.pt_exact_i8 = false;
     pm.pt_approx_w8a8 = false;
 
-    /* Cold hasTensor-gated zero-payload-copy W8A8 sidecar construction. */
-    if (c->hasTensor) {
+    /* Cold Apple10+hasTensor-gated zero-payload-copy W8A8 sidecar construction. */
+    if (c->hasTensor && c->isApple10) {
         if (pm.pt_kind == FTQ_PT_E2M1_MXFP4) {
             std::vector<uint8_t> shifts;
             std::vector<float> rscales;
@@ -1248,7 +1299,7 @@ static ftq_status metal_ctx_get_info_cb(const void *impl, ftq_ctx_info *out_info
     out_info->backend = FTQ_BACKEND_METAL;
     uint32_t caps = FTQ_CAP_FP16_MMA | FTQ_CAP_UMA | FTQ_CAP_MOE_DYNAMIC |
                     FTQ_CAP_MOE_WEIGHTED_REDUCE | FTQ_CAP_EPILOGUE;
-    if (c->hasTensor) caps |= FTQ_CAP_W8A8;
+    if (c->hasTensor && c->isApple10) caps |= FTQ_CAP_W8A8;
     out_info->caps = caps;
     out_info->cpu_simd = 0u;
     out_info->min_buf_align = 4u;
@@ -1543,7 +1594,8 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
             const bool f16_batch_ok = (exec_mode == FTQ_EXEC_DECODE) ? false
                                     : ((exec_mode == FTQ_EXEC_PREFILL) ? (op->batch >= 1u) : (op->batch > 8u));
             const bool can_w8 = ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && w8_batch_ok &&
-                                c->hasTensor && w->w8a8_eligible && (!w_gate || w_gate->w8a8_eligible) &&
+                                c->isApple10 && c->hasTensor && (w->gemm_w8a8_tensor != nil) &&
+                                w->w8a8_eligible && (!w_gate || (w_gate->w8a8_eligible && w_gate->gemm_w8a8_tensor != nil)) &&
                                 w->pc <= kMaxMetalW8A8K && (!w_gate || w_gate->pc <= kMaxMetalW8A8K);
             const bool can_f16 = ((op->prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && f16_batch_ok &&
                                  w->fp16_mma_safe && (!w_gate || w_gate->fp16_mma_safe);
@@ -1836,7 +1888,7 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
         const bool is_wr = (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE);
         const bool grouped_batch = !is_wr && ((exec_mode == FTQ_EXEC_DECODE) ? false
                                              : ((exec_mode == FTQ_EXEC_PREFILL) ? (np >= 1u)
-                                             : (np > tbl->max_slots || op->n_tokens >= 16u)));
+                                             : metal_moe_auto_grouped_batch(c, tbl->max_slots, op->n_tokens, np)));
         auto pt_moe_caps = [&](const ftq_metal_moe_part *tp, bool &fp16_pipe, bool &w8_pipe, bool &fp16_safe,
                                bool &exact_i8, bool &approx_w8, bool &k_ok) {
             uint32_t pk_f16 = 0u, pk_i8 = 0u;
@@ -1920,28 +1972,10 @@ static ftq_status metal_moe_check_and_run(const ftq_metal_ctx *c, ftq_projection
         } else {
             uint64_t np64 = uint64_t(op->n_tokens) * uint64_t(op->top_k);
             uint32_t np = (np64 > UINT32_MAX) ? UINT32_MAX : uint32_t(np64);
-            const uint32_t gp_flags = op->prec_flags & (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_EXEC_MODE_MASK);
-            ftq_metal_bridge::MoeGroupedPlan gp = ftq_metal_bridge::resolve_moe_grouped_plan(
-                c, tbl, gp_flags, op->n_tokens, np);
-            if (tbl_gate && gp.grouped) {
-                ftq_metal_bridge::MoeGroupedPlan gp_g = ftq_metal_bridge::resolve_moe_grouped_plan(
-                    c, tbl_gate, gp_flags, op->n_tokens, np);
-                if (!gp_g.grouped) {
-                    gp.grouped = false;
-                } else if (gp.use_w8a8 != gp_g.use_w8a8) {
-                    if ((gp_flags & FTQ_PREC_ALLOW_FP16) != 0u) {
-                        gp = ftq_metal_bridge::resolve_moe_grouped_plan(
-                            c, tbl, gp_flags & ~FTQ_PREC_ALLOW_W8A8, op->n_tokens, np);
-                        gp_g = ftq_metal_bridge::resolve_moe_grouped_plan(
-                            c, tbl_gate, gp_flags & ~FTQ_PREC_ALLOW_W8A8, op->n_tokens, np);
-                        if (!gp.grouped || !gp_g.grouped || gp.use_w8a8 != gp_g.use_w8a8) gp.grouped = false;
-                    } else {
-                        gp.grouped = false;
-                    }
-                }
-            }
-            out_req->selected_path = gp.grouped ? (gp.use_w8a8 ? FTQ_PATH_W8A8_MMA : FTQ_PATH_FP16_MMA)
-                                                : FTQ_PATH_F32;
+            ftq_metal_bridge::DualMoePlan dp = ftq_metal_bridge::harmonize_dual_moe_prec(
+                c, tbl, tbl_gate, op->prec_flags, op->n_tokens, np);
+            out_req->selected_path = dp.gp.grouped ? (dp.gp.use_w8a8 ? FTQ_PATH_W8A8_MMA : FTQ_PATH_FP16_MMA)
+                                                   : FTQ_PATH_F32;
         }
         return FTQ_OK;
     }
@@ -2449,6 +2483,14 @@ bool ctx_has_fp4_tensor_ops(const ftq_metal_ctx *c) {
     return c && c->hasFp4Tensor && c->libraryTensorFp4 != nil;
 }
 
+bool ctx_is_apple10(const ftq_metal_ctx *c) {
+    return c && c->isApple10;
+}
+
+bool moe_auto_grouped_batch(const ftq_metal_ctx *c, uint32_t max_slots, uint32_t n_tokens, uint32_t n_pairs) {
+    return ftq_metal_internal::metal_moe_auto_grouped_batch(c, max_slots, n_tokens, n_pairs);
+}
+
 id<MTLComputePipelineState> ctx_pipeline(const ftq_metal_ctx *c, CtxPipe which) {
     if (!c) return nil;
     switch (which) {
@@ -2572,7 +2614,8 @@ MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c, const ftq_metal_
     if (!c || !tbl || tbl->owner != c || tbl->max_slots == 0u || n_pairs == 0u) return out;
     const uint32_t exec_mode = FTQ_EXEC_MODE(flags);
     if (exec_mode == FTQ_EXEC_DECODE) return out;
-    if (exec_mode != FTQ_EXEC_PREFILL && !(n_pairs > tbl->max_slots || n_tokens >= 16u)) return out;
+    if (exec_mode != FTQ_EXEC_PREFILL &&
+        !ftq_metal_internal::metal_moe_auto_grouped_batch(c, tbl->max_slots, n_tokens, n_pairs)) return out;
     id<MTLComputePipelineState> w8a8_pipe =
         tbl->uniform_rate ? tbl->moe_grouped_w8a8_tensor_uniform : c->moeGroupedW8A8Tensor;
     const bool use_w8a8 =
@@ -2608,6 +2651,52 @@ MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c, const ftq_metal_
         (use_tensor_grouped && c->device.maxThreadgroupMemoryLength >= 16384u && n_pairs > 22u * tbl->max_slots)
             ? 64u
             : 32u;
+    return out;
+}
+
+DualMoePlan harmonize_dual_moe_prec(const ftq_metal_ctx *c, const ftq_metal_moe_part *tbl,
+                                    const ftq_metal_moe_part *tbl_gate, uint32_t prec_flags,
+                                    uint32_t n_tokens, uint32_t n_pairs) {
+    DualMoePlan out{};
+    out.harmonized_prec_flags = prec_flags;
+    const uint32_t gp_flags = prec_flags & (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8 | FTQ_EXEC_MODE_MASK);
+    out.gp = resolve_moe_grouped_plan(c, tbl, gp_flags, n_tokens, n_pairs);
+    if (!tbl_gate) {
+        if (!out.gp.grouped) {
+            out.harmonized_prec_flags &= ~(uint32_t)(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8);
+        } else {
+            out.force_tile_m = out.gp.tile_m;
+        }
+        return out;
+    }
+    if (!out.gp.grouped) {
+        out.harmonized_prec_flags &= ~(uint32_t)(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8);
+        return out;
+    }
+    MoeGroupedPlan gp_g = resolve_moe_grouped_plan(c, tbl_gate, gp_flags, n_tokens, n_pairs);
+    if (!gp_g.grouped) {
+        out.gp.grouped = false;
+        out.harmonized_prec_flags &= ~(uint32_t)(FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8);
+        return out;
+    }
+    if (out.gp.use_w8a8 != gp_g.use_w8a8) {
+        if ((gp_flags & FTQ_PREC_ALLOW_FP16) != 0u) {
+            const uint32_t f16_flags = gp_flags & ~(uint32_t)FTQ_PREC_ALLOW_W8A8;
+            out.harmonized_prec_flags &= ~(uint32_t)FTQ_PREC_ALLOW_W8A8;
+            out.gp = resolve_moe_grouped_plan(c, tbl, f16_flags, n_tokens, n_pairs);
+            gp_g = resolve_moe_grouped_plan(c, tbl_gate, f16_flags, n_tokens, n_pairs);
+            if (!out.gp.grouped || !gp_g.grouped || out.gp.use_w8a8 != gp_g.use_w8a8) {
+                out.gp.grouped = false;
+                out.harmonized_prec_flags &= ~(uint32_t)FTQ_PREC_ALLOW_FP16;
+            }
+        } else {
+            out.gp.grouped = false;
+            out.harmonized_prec_flags &= ~(uint32_t)FTQ_PREC_ALLOW_W8A8;
+        }
+    }
+    if (out.gp.grouped && gp_g.grouped && out.gp.use_w8a8 == gp_g.use_w8a8) {
+        out.force_tile_m = std::min(out.gp.tile_m, gp_g.tile_m);
+    }
     return out;
 }
 

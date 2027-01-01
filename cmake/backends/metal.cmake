@@ -41,5 +41,5 @@ if(FTQ_ENABLE_METAL AND APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/
     if(FTQ_VERIFY_I8_OVERFLOW)
         target_compile_definitions(ftq_metal PRIVATE FTQ_VERIFY_I8_OVERFLOW=1)
     endif()
-    target_link_libraries(ftq_metal PRIVATE ${FTQ_GPU_LINK_TARGET} "-framework Foundation" "-framework Metal")
+    target_link_libraries(ftq_metal PRIVATE ${FTQ_GPU_LINK_TARGET} "-framework Foundation" "-framework Metal" "-framework IOKit")
 endif()

@@ -421,7 +421,10 @@ int ftq_test_metal_passthrough(void) {
         ftq_ctx_info_init(&minfo);
         CHECK(ftq_ctx_get_info(mctx, &minfo) == FTQ_OK, "metal ctx info");
         const bool has_w8a8 = (minfo.caps & FTQ_CAP_W8A8) != 0u;
-        printf("[INFO] Metal PT suite on %s (hasW8A8/hasTensor=%d)\n", minfo.device_name, has_w8a8 ? 1 : 0);
+        const bool has_pt_fp16_tensor =
+            has_w8a8 || ([dev supportsFamily:(MTLGPUFamily)1009] && [dev supportsFamily:(MTLGPUFamily)5002]);
+        printf("[INFO] Metal PT suite on %s (hasW8A8=%d, hasPtFp16Tensor=%d)\n",
+               minfo.device_name, has_w8a8 ? 1 : 0, has_pt_fp16_tensor ? 1 : 0);
 
         /* 1. Golden decode parity (F32, F16, I8) + tiny-amax bitwise CPU/Metal parity + Layer-2 Inf rejection + get_rows */
         {
@@ -726,7 +729,7 @@ int ftq_test_metal_passthrough(void) {
                 if (exp_sup) CHECK(rq.selected_path == exp_path, "op_check selected_path match");
                 return 0;
             };
-            const uint32_t exp_fp16 = has_w8a8 ? FTQ_PATH_PASSTHROUGH_FP16_MMA : FTQ_PATH_PASSTHROUGH_F32;
+            const uint32_t exp_fp16 = has_pt_fp16_tensor ? FTQ_PATH_PASSTHROUGH_FP16_MMA : FTQ_PATH_PASSTHROUGH_F32;
             const uint32_t exp_w8   = has_w8a8 ? FTQ_PATH_PASSTHROUGH_W8A8_MMA : FTQ_PATH_PASSTHROUGH_F32;
             /* FP8 (1,128): never drops to W8A8; ALLOW_W8A8 alone falls back to F32, never FP16 */
             CHECK(check_prec(m_fp8, 32u, 0u, 1u, FTQ_OK, FTQ_PATH_PASSTHROUGH_F32) == 0, "fp8 default");
@@ -2145,7 +2148,7 @@ int ftq_test_metal_passthrough(void) {
                               "7c F32 ref M=4");
                         CHECK(calc_rel_l2(y_ref.data(), y_pf.data(), y_pf.size()) <= 2e-2, "7c EXEC_PREFILL W8A8 M=4 accuracy");
                     }
-                    if (has_w8a8) {
+                    if (has_pt_fp16_tensor) {
                         lop.prec_flags = FTQ_EXEC_PREFILL | FTQ_PREC_ALLOW_FP16;
                         CHECK(ftq_op_check(mctx, &ca, &rq) == FTQ_OK && rq.supported == 1u &&
                               rq.selected_path == FTQ_PATH_PASSTHROUGH_FP16_MMA,

@@ -60,7 +60,7 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
                                               : nil;
         if (moe_fp4_tensor_uniform && (moe_fp4_tensor_uniform.threadExecutionWidth != 32 || moe_fp4_tensor_uniform.maxTotalThreadsPerThreadgroup < 128))
             moe_fp4_tensor_uniform = nil;
-        Pipeline moe_w8a8_tensor_uniform = (c->hasTensor && c->libraryTensor)
+        Pipeline moe_w8a8_tensor_uniform = (c->isApple10 && c->hasTensor && c->libraryTensor)
                                                ? pipeline(c, c->libraryTensor, @"moe_grouped_w8a8_tensor_uniform", v_grp)
                                                : nil;
         if (moe_w8a8_tensor_uniform && (moe_w8a8_tensor_uniform.threadExecutionWidth != 32 || moe_w8a8_tensor_uniform.maxTotalThreadsPerThreadgroup < 128))
@@ -230,7 +230,7 @@ static ftq_status build_static_pt_moe_part(
             tbl->pt_block_rows = ftq_format_pt_block_rows(&tv.fmt);
             tbl->pt_block_cols = ftq_format_pt_block_cols(&tv.fmt);
             tbl->weight_class = locked_cls;
-            if (c->hasTensor) {
+            if (c->hasTensor && c->isApple10) {
                 if (tbl->pt_kind == FTQ_PT_E2M1_MXFP4) {
                     if (metal_pt_sidecar_bytes_per_slot(tbl->rows, tbl->cols, tbl->pt_kind, &sidecar_bytes_per_slot)) {
                         try_exact_i8 = true;
@@ -720,7 +720,7 @@ static ftq_status build_static_moe_part(
                 all_e2m1 && (tbl->lut_e2m1_pool != nil) && (e2m1_bytes <= 65536u) && clut_rate_ok &&
                 (tbl->e2m1_clut_override == 1);
             const bool grouped_is_e2m1 = all_e2m1 && (tbl->lut_e2m1_pool != nil) && (tbl->e2m1_clut_override == 1);
-            const bool use_clut = gemv_is_e2m1 || (clut_rate_ok && h2_bytes <= 65536u);
+            const bool use_clut = gemv_is_e2m1 || (c->isApple10 && clut_rate_ok && h2_bytes <= 65536u);
             tbl->bind_e2m1_gemv = gemv_is_e2m1;
             tbl->bind_e2m1_grouped = grouped_is_e2m1;
             Pipeline gemv_u = nil, gemv_u_norot = nil, gemv_u_norot_r4_s4 = nil, gemv_u_norot_r4_s8 = nil,
@@ -814,7 +814,7 @@ static ftq_status build_dynamic_pt_moe_part(
     const uint8_t pt_kind = weight_class->lut_kind;
     uint32_t sidecar_bytes_per_slot = 0u;
     if (opt_pt_w8a8) {
-        if (!c->hasTensor) return FTQ_ERROR_UNSUPPORTED;
+        if (!c->hasTensor || !c->isApple10) return FTQ_ERROR_UNSUPPORTED;
         /* Dynamic FTQ_MOE_TABLE_OPT_PT_W8A8 supports exact MXFP4 only; NVFP4 stays FP16/F32 on dynamic tables
          * so outlier dynamic experts are never unexpectedly quarantined by the Policy C adaptive weight gate. */
         if (pt_kind != FTQ_PT_E2M1_MXFP4) return FTQ_ERROR_UNSUPPORTED;
@@ -1071,7 +1071,7 @@ static ftq_status build_dynamic_moe_part(
         const bool gemv_is_e2m1 =
             tbl->all_e2m1 && (tbl->lut_e2m1_pool != nil) && clut_rate_ok && (tbl->e2m1_clut_override == 1);
         const bool grouped_is_e2m1 = tbl->all_e2m1 && (tbl->lut_e2m1_pool != nil) && (tbl->e2m1_clut_override == 1);
-        const bool use_clut = gemv_is_e2m1 || (clut_rate_ok && h2_bytes <= 65536u);
+        const bool use_clut = gemv_is_e2m1 || (c->isApple10 && clut_rate_ok && h2_bytes <= 65536u);
         tbl->bind_e2m1_gemv = gemv_is_e2m1;
         tbl->bind_e2m1_grouped = grouped_is_e2m1;
         Pipeline gemv_u = nil, gemv_u_norot = nil, gemv_u_norot_r4_s4 = nil, gemv_u_norot_r4_s8 = nil,
