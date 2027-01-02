@@ -856,7 +856,7 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
     __half2 bias_h2 = __float2half2_rn(-w.fixed.fine_delta * (fb ? 0.5f * float((1u << fb) - 1u) : 0.0f));
     const uint32_t *row_words = nullptr;
     if (active_n) {
-        if constexpr (NC > 0 || FB >= 0) {
+        if constexpr (NC > 0 && FB >= 0) {
             rate = w.fixed;
             rate.byte_offset = size_t(tr) * w.tile_row_pitch_bytes;
         } else {

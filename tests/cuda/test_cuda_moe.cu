@@ -450,6 +450,29 @@ int ftq_test_cuda_moe(void) {
         cudaFree(d_strided);
         cudaFree(d_tight);
 
+        // Uniform coarse-only tables must read the runtime width even when
+        // dispatch specializes only the number of fine bits.
+        for (unsigned q3 : {8u, 9u, 10u, 11u, 13u, 15u, 17u, 19u, 23u}) {
+            auto weight = make_synth_tensor(128u, 256u, q3, FTQ_LUT_INT8_1024, 0.0f, -1, 1000u + q3);
+            std::vector<uint8_t> blob;
+            if (serialize_blob(weight.view, blob) != 0) return 1;
+            uint8_t *device = nullptr;
+            CCHECK(cudaMalloc(&device, blob.size()) == cudaSuccess, "coarse malloc");
+            CCHECK(cudaMemcpy(device, blob.data(), blob.size(), cudaMemcpyHostToDevice) == cudaSuccess, "coarse copy");
+            ftq_moe_table *table = nullptr;
+            CCHECK(create_static_moe_table_1part(ctx, 1u, device, blob.size(), 0ull, blob.data(), &table) == 0,
+                   "coarse table");
+            int result = run_moe_case(table, {weight.view}, 32u, 1u, 1u, 0u, nullptr, {0},
+                                      0, 0, 0, 0, 0, 0, FTQ_PREC_ALLOW_FP16, 0u, 1.0f, 5e-3,
+                                      false, false, "coarse FP16 prefill");
+            ftq_moe_table_destroy(table);
+            cudaFree(device);
+            if (result) {
+                std::fprintf(stderr, "coarse FP16 prefill q3=%u\n", q3);
+                return result;
+            }
+        }
+
         /* 5) Odd shape (137, 195) with rotations + M = 5, 35 */
         {
             const uint32_t OR = 137u, OC = 195u, OE = 4u;
