@@ -1051,7 +1051,13 @@ int ftq_test_cuda_moe(void) {
                         }
                     }
                     if (slot >= 0 && uint32_t(slot) < n_slots) {
-                        CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < tol, tag);
+                        const double rel = std::sqrt(err2 / (norm2 + 1e-12));
+                        if (!(rel < tol)) {
+                            std::fprintf(stderr, "%s T=%u p=%u slot=%d glu=%u flags=%u rel=%.8g abs=%.8g norm=%.8g\n",
+                                         tag, n_tokens, p, slot, ep_in.glu_op, ep_in.flags,
+                                         rel, std::sqrt(err2), std::sqrt(norm2));
+                        }
+                        CCHECK(rel < tol, tag);
                     }
                 }
 
@@ -1257,6 +1263,17 @@ int ftq_test_cuda_moe(void) {
                         {tbl_p32, &tv_p32, W8 | H2, 1.5e-2, "moe pf glu w8a8|fp16 32/2"},
                         {tbl_p32, &tv_p32, 0u, 1e-4, "moe pf glu default f32 fallback"},
                     };
+                    // Exercise the cancellation-sensitive clamped, swapped GLU
+                    // with an extra partial token group and physical expert IDs.
+                    ftq_epilogue_init(&ep);
+                    ep.glu_op = FTQ_GLU_SWIGLU_CLAMP;
+                    ep.glu_limit = 4.0f;
+                    ep.flags = FTQ_EPI_PACKED_GATE_UP | FTQ_EPI_PACKED_SWAPPED | FTQ_EPI_CUSTOM_LIMIT;
+                    ep.bias_kind = FTQ_BIAS_BCAST;
+                    ep.gate_bias_kind = FTQ_BIAS_EXPERT;
+                    if (run_moe_with_epilogue(tbl_p22, nullptr, tv_p22, nullptr, T + 1, K, 1u, 0u, nullptr,
+                                              make_ids(T + 1, false), out_r, cols, ep, H2, 0u, false, 3e-3,
+                                              "moe pf glu fp16 44/0 partial") != 0) return 1;
                     for (const PfCase &pc : cases) {
                         for (int variant = 0; variant < 4; ++variant) {
                             ftq_epilogue_init(&ep);

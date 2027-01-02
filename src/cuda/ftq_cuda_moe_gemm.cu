@@ -1064,7 +1064,9 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
                     }
                 }
                 if constexpr (F16Acc) {
-                    if (((k0 & 192u) == 192u) || (k0 + 64u >= w.pc)) {
+                    // Widen every eight MMA steps. A 256-wide half sum can pass
+                    // the overflow guard but lose precision before the GLU.
+                    if ((k0 & 64u) != 0u || k0 + 64u >= w.pc) {
                         #pragma unroll
                         for (int ch = 0; ch < N_CHUNKS; ++ch) {
                             if (unsigned(ch) >= active_chunks) break;
