@@ -3314,19 +3314,9 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
     if (!common) return nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
     apply_safe_math(opts);
-    NSError *error = nil;
     NSString *src = [NSString stringWithFormat:@"%s\n%s\n%s", common, ep_shader_common, ep_shader_main];
-    st->lib = [dev newLibraryWithSource:src options:opts error:&error];
-    if (!st->lib) {
-        NSLog(@"FTQ Metal epilogue shader compilation: %@", error);
-        return nil;
-    }
+    if (!br::compile_pair(dev, src, opts, st->lib, st->libFast, "epilogue")) return nil;
     st->archive = br::archive_open(dev, "ep", src, "safe");
-    st->libFast = [dev newLibraryWithSource:src options:[MTLCompileOptions new] error:&error];
-    if (!st->libFast) {
-        NSLog(@"FTQ Metal epilogue fast shader compilation: %@", error);
-        return nil;
-    }
     st->archiveFast = br::archive_open(dev, "ep", src, "fast");
     st->applyDense = make_pipeline(st, dev, st->libFast, @"ep_apply_dense", 256u); /* dispatched as 64 x 4 */
     st->applyMoe = make_pipeline(st, dev, st->libFast, @"ep_apply_moe", 256u);

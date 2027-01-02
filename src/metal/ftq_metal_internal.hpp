@@ -657,6 +657,33 @@ inline void dispatch(Encoder e, size_t x, size_t y, unsigned threads) {
  * The epilogue does not use ftq_metal_internal directly; it only reaches the core backend through these. ---------- */
 namespace ftq_metal_bridge {
 
+// Both variants are required before publishing the context. Compile independently
+// and join here, without changing the math options or sharing an error slot.
+inline bool compile_pair(id<MTLDevice> dev, NSString *source, MTLCompileOptions *safe_options,
+                         id<MTLLibrary> __strong &safe, id<MTLLibrary> __strong &fast, const char *label) {
+    struct Result { id<MTLLibrary> library; NSError *error; };
+    Result results[2]{};
+    Result *slots = results;
+    dispatch_apply(2, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        @autoreleasepool {
+            NSError *error = nil;
+            MTLCompileOptions *opts = i == 0 ? safe_options : [MTLCompileOptions new];
+            slots[i].library = [dev newLibraryWithSource:source options:opts error:&error];
+            slots[i].error = error;
+        }
+    });
+    for (size_t i = 0; i < 2; ++i) {
+        if (!results[i].library) {
+            NSLog(@"FTQ Metal %s %s compilation: %@", label, i == 0 ? "safe" : "fast", results[i].error);
+            return false;
+        }
+    }
+    safe = results[0].library;
+    fast = results[1].library;
+    return true;
+}
+
+
 static constexpr uint32_t kMaxW8A8K = ftq_metal_internal::kMaxMetalW8A8K;
 
 /* Read-only view of a dense ftq_metal_tensor. */

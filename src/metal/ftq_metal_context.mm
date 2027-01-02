@@ -816,22 +816,10 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             options.fastMathEnabled = NO;
 #pragma clang diagnostic pop
         }
-        NSError *error = nil;
         NSString *mainSource = [NSString stringWithFormat:@"%s\n%s%s", kShaderCommon, kShaderCore, kShaderGemmMoe];
-        c->librarySafe = [c->device newLibraryWithSource:mainSource
-                                             options:options
-                                               error:&error];
-        if (!c->librarySafe) {
-            NSLog(@"FTQ Metal shader compilation: %@", error);
+        if (!ftq_metal_bridge::compile_pair(dev, mainSource, options, c->librarySafe, c->libraryFast, "core"))
             return FTQ_ERROR_BACKEND;
-        }
-        c->archiveSafe = ftq_metal_bridge::archive_open(c->device, "core", mainSource, "safe");
-        c->libraryFast = [c->device newLibraryWithSource:mainSource
-                                                 options:[MTLCompileOptions new] error:&error];
-        if (!c->libraryFast) {
-            NSLog(@"FTQ Metal fast shader compilation: %@", error);
-            return FTQ_ERROR_BACKEND;
-        }
+        c->archiveSafe = ftq_metal_bridge::archive_open(dev, "core", mainSource, "safe");
         c->archiveFast = ftq_metal_bridge::archive_open(c->device, "core", mainSource, "fast");
         if ((c->isApple10 || [c->device supportsFamily:(MTLGPUFamily)1009]) &&
             [c->device supportsFamily:(MTLGPUFamily)5002]) {
