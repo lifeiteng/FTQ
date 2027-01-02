@@ -754,6 +754,9 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
     const uint32_t *d_pair_ids, uint32_t top_k, uint32_t n_x_slots, bool x_is_sorted, bool f16_acc_safe,
     const uint16_t *d_x16, unsigned x16_stride, unsigned cols, const float *d_x_scales,
     float *d_y_rot, unsigned pr_max, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride, unsigned rows) {
+    // A partial tag can silently turn the runtime tile stride into zero.
+    static_assert((NC > 0 && FB >= 0) || (NC == 0 && FB == -1),
+                  "Grouped FP16 MoE requires a complete or fully dynamic rate");
     constexpr int N_CHUNKS = M_TILE / 8;
     using FineH2Sm = typename std::conditional<(FB >= 1 && FB <= 4), FineStorageH2<FB>, FineStorageH2<0>>::type;
     __shared__ uint32_t lut_sm[FTQ_LUT_MAX_ENTRIES];
@@ -1138,11 +1141,8 @@ void launch_moe_grouped_f16_m(
             d_x16, x16_stride, eff_cols, d_f16_sc,
             d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, eff_rows);
     };
-    if (!tbl->uniform_fixed) {
+    if (!tbl->uniform_fixed || !dispatch_rate<HalfGemvRates>(tbl->uniform_nc, tbl->uniform_fb, launch)) {
         launch(RateTag<0, -1>{});
-    } else if (!dispatch_rate<HalfGemvRates>(tbl->uniform_nc, tbl->uniform_fb, launch)) {
-        if (tbl->uniform_fb == 0u) launch(RateTag<0, 0>{});
-        else launch(RateTag<0, -1>{});
     }
 }
 
