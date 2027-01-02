@@ -7,6 +7,7 @@
 #include "test_common.hpp"
 #include "test_metal_v2_helpers.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -91,6 +92,16 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
             }
         }
     }
+    // Capture the exact single-token output. Batch parity alone cannot detect
+    // identical changes to the reduction order in both dispatches.
+    auto fingerprint = [sweep](const Case &c, const char *op, const std::vector<float> &values) {
+        if (!sweep) return;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(values.data(), static_cast<CC_LONG>(values.size() * sizeof(float)), digest);
+        printf("[BITS] %s N=%u K=%u rate_q3=%u LUT=%u ", op, c.n, c.k, unsigned(c.rate), unsigned(c.lut));
+        for (unsigned char byte : digest) printf("%02x", unsigned(byte));
+        printf("\n");
+    };
     double worst = 0, worst_glu = 0;
     size_t glu_cases = 0;
     uint32_t seed = 3729023;
@@ -146,6 +157,7 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
         for (uint32_t m = 0; m < 2; ++m) {
             const float *src = x.data() + m * c.k;
             CHECK(run(1, src, single.data()) == FTQ_OK, "rotated decode single");
+            fingerprint(c, m == 0 ? "linear0" : "linear1", single);
             CHECK(!std::memcmp(single.data(), y.data() + m * c.n, c.n * sizeof(float)), "decode batch parity");
             CHECK(ftq_test::cpu_gemv_f32(&tv, src, ref.data(), nullptr) == FTQ_OK, "rotated decode CPU");
             double err = 0, norm = 0;
@@ -175,6 +187,7 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
             const float *src = x.data() + c.k; // ref holds the last Up output.
             CHECK(ftq_metal_test::sync_linear_f32(ctx, w, wg, 1, src, single.data(),
                   FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16, &ep) == FTQ_OK, "rotated SwiGLU");
+            fingerprint(c, "swiglu", single);
             // Two-token decode retains the separate GEMVs and the safe-math epilogue.
             // The single-token fusion must preserve both intermediate reduction trees.
             ftq_ctx_info device{};
@@ -194,6 +207,7 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
                     std::vector<float> actual(c.n);
                     CHECK(ftq_metal_test::sync_linear_f32(ctx, w, wg, 1, src, actual.data(),
                           FTQ_EXEC_DECODE | FTQ_PREC_ALLOW_FP16, &ep) == FTQ_OK, "SwiGLU single");
+                    if (!shared) fingerprint(c, "swiglu-distinct", actual);
                     CHECK(!std::memcmp(actual.data(), y.data() + c.n, c.n * sizeof(float)), "SwiGLU bit parity");
                 }
                 gate.signs_in = in.data();
