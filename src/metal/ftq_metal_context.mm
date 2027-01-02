@@ -1483,7 +1483,7 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
         return reject(FTQ_ERROR_UNSUPPORTED);
     }
     if (op->is_scattered != 0u || op->beta != 0.0f) return reject(FTQ_ERROR_UNSUPPORTED);
-    if (w->is_row_tile && (!w->gemm_row128[0] || op->epilogue != nullptr || op->x_dtype != FTQ_DTYPE_F32 || op->y_dtype != FTQ_DTYPE_F32))
+    if (w->is_row_tile && (!w->gemm_row128[0] || (w->payload_offset_bytes & 1u) != 0u || op->epilogue != nullptr || op->x_dtype != FTQ_DTYPE_F32 || op->y_dtype != FTQ_DTYPE_F32))
         return reject(FTQ_ERROR_UNSUPPORTED);
     if (op->x_dtype != FTQ_DTYPE_I8 && op->act_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
     if (op->x_dtype != FTQ_DTYPE_BLOCK_I8 && op->act_block_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);

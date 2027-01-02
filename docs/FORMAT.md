@@ -167,7 +167,7 @@ Intended for sparse row-lookup tables (such as `token_embd` and large n-gram tab
 - **Coarse Stream (`bytes [0, nc)`)**: `64` tail-biting Viterbi steps packed MSB-first across an `8 * nc`-bit ring (`nc` bytes, `end_b(j) = ((j + 1) * nc) >> 3`). State extraction uses a circular 24-bit window across `(i0, (i0 + 1) % nc, (i0 + 2) % nc)`.
 - **Fine Stream (`bytes [nc, nc + 16 * fine_bits)`)**: `8` groups (`g ∈ [0, 7]`) of `16` columns encoded in the same plane-major sub-planes (`b1` `u16[8]` = 16 B, `b2` `u32[8]` = 32 B, `b4_lo`/`b4_hi` `u32[8]` = 32 B each) as standard `16 × 16` tiles.
 - **Row Gather APIs**: `ftq_get_rows_f32` / `ftq_get_rows_f16` (CPU), `ftq_metal_encode_get_rows_f32` (Metal), and `ftq_cuda_get_rows_f32_device` (CUDA) gather requested `row_ids` cleanly.
-- **Linear**: Metal `ftq_linear` and the `gemv`/`gemm` F32 entry points multiply row tiles directly (F32 `x`/`y`, any batch, optional `ROT_IN_128`, no epilogue; probe with `FTQ_METAL_HAS_ROW_TILE_LINEAR`), so a tied `token_embd` can also serve as the output head. Cost grows with the batch; decode once to F16 for batches above about 16. Other backends, F16 GEMV, fused epilogues, `dequant_i8` and MoE paths still reject `FTQ_FLAG_ROW_TILE` with `FTQ_ERROR_UNSUPPORTED`.
+- **Linear**: Metal `ftq_linear` and the `gemv`/`gemm` F32 entry points multiply row tiles directly (F32 `x`/`y`, any batch, optional `ROT_IN_128`, no epilogue; query with `ftq_op_check`), so a tied `token_embd` can also serve as the output head. Cost grows with the batch; decode once to F16 for batches above about 16. Other backends, F16 GEMV, fused epilogues, `dequant_i8` and MoE paths still reject `FTQ_FLAG_ROW_TILE` with `FTQ_ERROR_UNSUPPORTED`.
 
 ---
 

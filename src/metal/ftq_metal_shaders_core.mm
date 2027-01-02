@@ -2972,7 +2972,7 @@ kernel void gemm_row128_f32(device const ushort *payload [[buffer(0)]], constant
     const uint nc = static_nc;
     const uint first = (group * 8u + sg) * kRow128RowsPerSg;
     if (first >= cfg.rows) return;
-    const uint last = first + min(kRow128RowsPerSg, cfg.rows - first);
+    const uint count = min(kRow128RowsPerSg, cfg.rows - first);
     const uint pitch = cfg.tiles * cfg.tile_u16;
     const float fcenter = 0.5f * float((1u << static_fine_bits) - 1u);
     const uint g = lane & 7u;
@@ -2982,12 +2982,13 @@ kernel void gemm_row128_f32(device const ushort *payload [[buffer(0)]], constant
     uint wi[5];
     #pragma unroll
     for (uint i = 0u; i < 5u; ++i) wi[i] = ((start >> 4u) + i) % words;
-    for (uint row = first; row < last; row += N) {
+    for (uint r = 0u; r < count; r += N) {
+        const uint row = first + r;
         device const ushort *tile[N];
         float coarse[N][M], fine[N][M];
         #pragma unroll
         for (uint n = 0u; n < N; ++n) {
-            tile[n] = payload + ulong(min(row + n, cfg.rows - 1u)) * pitch + (lane >> 3u) * cfg.tile_u16;
+            tile[n] = payload + ulong(first + min(r + n, count - 1u)) * pitch + (lane >> 3u) * cfg.tile_u16;
             #pragma unroll
             for (uint m = 0u; m < M; ++m) coarse[n][m] = fine[n][m] = 0.0f;
         }
@@ -3024,7 +3025,7 @@ kernel void gemm_row128_f32(device const ushort *payload [[buffer(0)]], constant
             #pragma unroll
             for (uint m = 0u; m < M; ++m) {
                 float acc = simd_sum(coarse[n][m] + cfg.fine_delta * fine[n][m]);
-                if (lane == 0u && row + n < last) y[ulong(m) * cfg.ld_y + row + n] = acc * scales[row + n];
+                if (lane == 0u && r + n < count) y[ulong(m) * cfg.ld_y + row + n] = acc * scales[row + n];
             }
         }
     }

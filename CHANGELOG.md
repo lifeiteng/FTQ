@@ -6,7 +6,7 @@ All notable changes to **FTQ (Flexible Trellis Quantization)** are documented in
 
 ### Added
 - CPU codec views (`FTQ_HAS_CPU_CODEC_VIEW`) allow synchronous `ftq_cpu_get_rows_view` and `ftq_cpu_decode_view` calls without temporary bindings. ROW_TILE gather checks only the requested scales.
-- Metal `ftq_linear` and F32 GEMV/GEMM accept `FTQ_FLAG_ROW_TILE` weights (`FTQ_METAL_HAS_ROW_TILE_LINEAR`), so a tied token embedding can be used for both lookup and the output head.
+- Metal `ftq_linear` and F32 GEMV/GEMM accept `FTQ_FLAG_ROW_TILE` weights (query with `ftq_op_check`), so a tied token embedding can be used for both lookup and the output head.
 
 ### Changed
 - CPU gather and decode reject misaligned typed buffers. Align row IDs and FP32 outputs to four bytes and FP16 outputs to two bytes.
