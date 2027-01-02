@@ -472,7 +472,13 @@ int ftq_test_cuda_gemm_matrix(void) {
                     double rv = double(ref_y[size_t(m) * R + r]);
                     norm2 += rv * rv;
                 }
-                CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 3e-3, "gemm_f16 oop per-row L2 parity");
+                const double rel = std::sqrt(err2 / (norm2 + 1e-12));
+                if (!(rel < 3e-3)) {
+                    std::fprintf(stderr, "R=%u C=%u q3=%u lut=%u flags=%u batch=%u m=%u rel=%.8g abs=%.8g norm=%.8g\n",
+                                 R, C, tv.fmt.rate_q3, tv.fmt.lut_kind, tv.fmt.flags, batch, m,
+                                 rel, std::sqrt(err2), std::sqrt(norm2));
+                }
+                CCHECK(rel < 3e-3, "gemm_f16 oop per-row L2 parity");
             }
 
             if (check_overlap && ld_x == ld_y && C == R) {
@@ -675,6 +681,10 @@ int ftq_test_cuda_gemm_matrix(void) {
                                            &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
                 if (verify_gemm_f16(enc.view(), 5u, 0, 0, shp.first == 256u) != 0) return 1;
                 if (shp.first == 256u) {
+                    // Cancellation after both rotations, including an odd last
+                    // panel and overlapping output in the original workspace.
+                    if (fl == FTQ_FLAG_ROT_BOTH_128 &&
+                        verify_gemm_f16(enc.view(), 17u, 0, 0, true) != 0) return 1;
                     if (verify_gemm_f16(enc.view(), 16u, 0, 0, false) != 0) return 1;
                     if (verify_gemm_f16(enc.view(), 5u, 256 + 7, 256 + 5, false) != 0) return 1;
                 }

@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2(
     }
 }
 
-template<int NC_STATIC, int FB_STATIC, bool FullTile, int N_CHUNKS, class Y>
+template<int NC_STATIC, int FB_STATIC, bool FullTile, int N_CHUNKS, class Y, bool Residual = false>
 __global__ void __launch_bounds__(256) gemm_f16_mma(
     Weights w, uint32_t batch, const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
     Y *y, ptrdiff_t ld_y, unsigned ny, const float *x_scales,
@@ -243,6 +243,15 @@ __global__ void __launch_bounds__(256) gemm_f16_mma(
                     }
                 }
                 mma_m16n8k16_f16_f32(c[ch][0], c[ch][1], c[ch][2], c[ch][3], a0, a1, a2, a3, b0, b1);
+                if constexpr (Residual) {
+                    uint32_t lo0 = 0, lo1 = 0;
+                    if (m_tok < batch) {
+                        const uint16_t *lo = x + (batch + m_tok) * ld_x + tc * 16u + 2u * t;
+                        lo0 = *reinterpret_cast<const uint32_t *>(lo);
+                        lo1 = *reinterpret_cast<const uint32_t *>(lo + 8);
+                    }
+                    mma_m16n8k16_f16_f32(c[ch][0], c[ch][1], c[ch][2], c[ch][3], a0, a1, a2, a3, lo0, lo1);
+                }
             }
         }
 
@@ -1735,6 +1744,26 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
         }
         FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f16(
             d_x, ld_x, nx, batch, kFp16FwhtInputLimit, scales, inv_scales, stream));
+        // On short reductions (at most two tiles per warp), cancellation can
+        // amplify the FWHT cast error. Reuse the decoded A fragment for a
+        // second MMA with the low half. Two panels fit in the original scratch.
+        if (allow_mma && w->signs_out_ptr && batch >= 2 && w->pc <= 2 * WARPS * 16) {
+            for (uint32_t start = 0; start < batch;) {
+                const uint32_t count = std::min(batch / 2, batch - start);
+                FTQ_RETURN_IF_ERROR(launch_fwht_f16_residual(
+                    d_x + size_t(start) * ld_x, ld_x, nx, packed, count, in_bpr,
+                    w->signs_in_ptr, inv_scales + start, stream));
+                const dim3 g(w->pr / 16, std::min(65535u, (count + 7) / 8));
+                gemm_f16_mma<0, -1, true, 1, float, true><<<g, gemv_threads, 0, stream>>>(
+                    w->view(), count, packed, w->pc, w->pc, out + size_t(start) * w->pr,
+                    w->pr, w->pr, scales + start, 1u, false);
+                FTQ_RETURN_IF_ERROR(status(cudaGetLastError()));
+                start += count;
+            }
+            const size_t blocks = w->pr / 128u;
+            return launch_fwht_f32_to_f16_post_batch(
+                out, d_y, ld_y, w->fmt.rows, batch, blocks, w->signs_out_ptr, stream);
+        }
         FTQ_RETURN_IF_ERROR(launch_fwht_f16_pad_copy_pre_batch(
             d_x, ld_x, nx, packed, batch, in_bpr, w->signs_in_ptr, inv_scales, stream));
         input = packed;

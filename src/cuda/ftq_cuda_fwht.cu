@@ -536,7 +536,7 @@ __global__ void scale_and_pack_pairs(const uint2 *x, uint16_t *dst, unsigned bat
 }
 
 // Batched rotated GEMM forward/backward helpers supporting arbitrary ld_x / ld_y strides without extra padding/slice launches.
-template<bool PackMMA = false>
+template<bool PackMMA = false, bool Residual = false>
 __global__ void fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
                                             uint16_t *dst_f16, unsigned batch, size_t blocks_per_row,
                                             const uint8_t *signs, const float *inv_scales) {
@@ -580,7 +580,11 @@ __global__ void fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, u
                 const unsigned pos = (i & 6u) * 2u + ((i & 8u) >> 2) + (i & 1u);
                 out = dst_f16 + (tile * batch + m) * 16u + pos;
             }
-            write_value(out, a[k] * 0.08838834764831844f);
+            const float v = a[k] * 0.08838834764831844f;
+            write_value(out, v);
+            if constexpr (Residual) {
+                write_value(out + total_blocks * 128, v - __half2float(__float2half_rn(v)));
+            }
         }
     }
 }
@@ -1060,6 +1064,14 @@ ftq_status launch_splitk_pre(const uint16_t *x, uint16_t *dst, unsigned batch, u
         fwht_f16_pad_copy_pre_batch<true><<<batch * blocks / 4, threads, 0, stream>>>(
             x, cols, cols, dst, batch, blocks, signs, inv_scales);
     }
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_fwht_f16_residual(const uint16_t *x, ptrdiff_t ld_x, unsigned cols,
+                                    uint16_t *dst, unsigned batch, size_t blocks,
+                                    const uint8_t *signs, const float *inv, cudaStream_t stream) {
+    fwht_f16_pad_copy_pre_batch<false, true><<<grid((batch * blocks + 3) / 4), threads, 0, stream>>>(
+        x, ld_x, cols, dst, batch, blocks, signs, inv);
     return status(cudaGetLastError());
 }
 
