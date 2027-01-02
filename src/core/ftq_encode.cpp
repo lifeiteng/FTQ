@@ -570,13 +570,28 @@ static uint32_t viterbi_exact_pass_spec(const StateTable &st,
     build_step(0u);
     const size_t bp_stride = (nc >= 24u) ? 8192u : 16384u;
 
-    for (uint32_t j = 1u; j < N_PAIRS; ++j) {
-        const uint32_t f_prev = fresh[j - 1u];
+    // An open-path winner only accounts for the suffix at the seam. Extend
+    // through two groups of the prefix, then trace back to the actual seam.
+    // The fixed-boundary pass still scores each pair exactly once.
+    constexpr uint32_t lookahead = 16u;
+    static_assert(N_PAIRS % 8u == 0 && lookahead % 8u == 0);
+    const uint32_t steps = N_PAIRS + (start_state < 0 ? lookahead : 0u);
+    for (uint32_t step = 1u; step < steps; ++step) {
+        const uint32_t j = step % N_PAIRS;
+        const uint32_t f_prev = fresh[(step - 1u) % N_PAIRS];
+        if (step == N_PAIRS && save_open_cost) {
+            // Adaptive closure requires the original, unextended open costs.
+            for (uint32_t s = 0; s < 65536u; ++s) {
+                const float err = IS_E2M1 ? pair_cost[st.signed_code[s]]
+                                          : step_err[st.signed_pair_index[s]];
+                ws.open_cost[s] = cur_gmin[s >> f_prev] + err;
+            }
+        }
         const uint32_t f_cur  = fresh[j];
         const uint32_t G_cur  = 1u << (16u - f_cur);
         const uint32_t H_cur  = 1u << f_cur;
         const uint32_t shift_top = 16u - f_cur;
-        uint8_t *__restrict bp_row = record_bp ? (ws.bp + (size_t)j * bp_stride) : nullptr;
+        uint8_t *__restrict bp_row = (record_bp || step >= N_PAIRS) ? (ws.bp + (size_t)j * bp_stride) : nullptr;
         const float *__restrict se = IS_E2M1 ? pair_cost : step_err;
         const auto *__restrict p_ptr = [&]() {
             if constexpr (IS_E2M1) return st.blocked_code[f_cur - 2u];
@@ -675,17 +690,6 @@ static uint32_t viterbi_exact_pass_spec(const StateTable &st,
     const float *__restrict se_last = IS_E2M1 ? pair_cost : step_err;
     uint32_t best_s = 0u;
     float best_c = FLT_MAX;
-    if (save_open_cost) {
-        float *oc = ws.open_cost;
-        for (uint32_t s = 0; s < 65536u; ++s) {
-            const float c = cur_gmin[s >> f_last] +
-                (IS_E2M1 ? se_last[st.signed_code[s]] : se_last[st.signed_pair_index[s]]);
-            oc[s] = c;
-            if (c < best_c) { best_c = c; best_s = s; }
-        }
-        return best_s;
-    }
-
 #if defined(__ARM_NEON)
     float32x4_t bc_lo = vdupq_n_f32(FLT_MAX), bc_hi = vdupq_n_f32(FLT_MAX);
     uint32x4_t bs_lo = {0u, 1u, 2u, 3u}, bs_hi = {4u, 5u, 6u, 7u};
@@ -737,6 +741,11 @@ static uint32_t viterbi_exact_pass_spec(const StateTable &st,
         if (c < best_c) { best_c = c; best_s = s; }
     }
 #endif
+    for (uint32_t j = lookahead; j-- > 0;) {
+        const uint32_t g = best_s >> fresh[j];
+        const uint32_t top = ws.bp[(size_t)j * bp_stride + g];
+        best_s = g | (top << (16u - fresh[j]));
+    }
     return best_s;
 }
 
@@ -2008,10 +2017,18 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
             }
 
             double best_seed_sse = std::numeric_limits<double>::infinity();
-            for (uint32_t si = 0u; si < n_seeds; ++si) {
+            // On sparse grids the snapped least-squares update can stay on
+            // one odd half-step for every scale seed. Variable-rate bands
+            // have no tensor-wide discrete search, so probe the next finer
+            // non-aliasing step as well.
+            const bool sparse_band = (c->fmt->flags & FTQ_FLAG_VAR_RATE) &&
+                c->fmt->fine_delta == 0.0f && c->st->use_i8_lut && rs.fine_bits >= 2u &&
+                non_aliasing_hs_mask(rs.fine_bits, c->st->coarse_i8_gcd) && init_delta > 2.f / 32.f;
+            const uint32_t trials = sparse_band ? 2u * n_seeds : n_seeds;
+            for (uint32_t si = 0u; si < trials; ++si) {
                 float sci[16];
-                std::memcpy(sci, seed_list[si], tile_rows_block * sizeof(float));
-                float di = init_delta;
+                std::memcpy(sci, seed_list[si % n_seeds], tile_rows_block * sizeof(float));
+                float di = si < n_seeds ? init_delta : init_delta - 2.f / 32.f;
                 double rnum[16], rden[16], dnum = 0.0, dden = 0.0;
                 double ssei = run_pass(pws, sci, di, seed_beam, nullptr, rnum, rden, dnum, dden, seed_stride);
                 step_update(sci, di, rnum, rden, dnum, dden);

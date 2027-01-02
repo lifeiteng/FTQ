@@ -158,6 +158,32 @@ int check_adaptive_closure() {
     return 0;
 }
 
+int check_ring_boundary_error() {
+    // Put the same large but representable value at the start of every tile.
+    // A ring chosen from the open path alone can sacrifice this pair.
+    ftq_test::Rng rng;
+    std::vector<float> w(16 * 128), decoded(w.size());
+    for (float &v : w) v = rng.grand();
+    for (unsigned i = 0; i < 128; i += 16) w[i] = 3.1f;
+    ftq_encode_opts opts{};
+    ftq_encode_opts_init(&opts);
+    opts.refine_iters = 1;
+    for (uint16_t rate : {64, 63, 58, 48}) {
+        const auto enc = ftq::encode_f32(w.data(), 16, 128, rate, 0, FTQ_QUALITY_EXACT, nullptr, &opts);
+        const auto tv = enc.view();
+        CHECK(ftq_test::cpu_decode_f32(&tv, 0, 0, decoded.data(), 512, 0, nullptr) == FTQ_OK,
+              "ring boundary decode");
+        double head = 0, rest = 0;
+        for (size_t i = 0; i < w.size(); ++i) {
+            const double d = double(w[i]) - decoded[i];
+            (i < 128 && i % 16 < 2 ? head : rest) += d * d;
+        }
+        if (!(head < rest / 4)) fprintf(stderr, "rate %u: head %g rest %g\n", rate, head, rest);
+        CHECK(head < rest / 4, "tile starts dominate reconstruction error");
+    }
+    return 0;
+}
+
 int check_exact_fixed_boundary() {
     ftq_test::Rng rng;
     std::vector<float> w(128), decoded(128);
@@ -246,6 +272,7 @@ int ftq_test_cpu_codec(void) {
     errors += check_variable_size_bound();
     errors += check_external_up();
     errors += check_exact_fixed_boundary();
+    errors += check_ring_boundary_error();
     errors += check_adaptive_closure();
     if (errors) return 1;
     ftq_test::Rng rng;
