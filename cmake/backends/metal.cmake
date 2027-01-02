@@ -47,6 +47,7 @@ endif()
 # A stock Command Line Tools install may lack the optional Metal compiler.
 # Probe each language level independently so older SDKs can still ship core MSL.
 option(FTQ_METAL_UNIVERSAL "Require an embedded M3 through M5 binary archive" OFF)
+set(FTQ_METAL_NATIVE_MANIFEST "" CACHE FILEPATH "Verified native Metal slices for universal builds")
 function(ftq_embed_metal target)
     if(FTQ_METAL_UNIVERSAL)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
@@ -113,6 +114,13 @@ function(ftq_embed_metal target)
             set(pack "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/metal_archive.py")
             if(FTQ_METAL_UNIVERSAL)
                 set(mode_arg --universal)
+                if(FTQ_METAL_NATIVE_MANIFEST)
+                    get_filename_component(native_dir "${FTQ_METAL_NATIVE_MANIFEST}" DIRECTORY)
+                    file(GLOB native_bins CONFIGURE_DEPENDS "${native_dir}/*-applegpu_*.bin")
+                    set(verify_args --native-manifest "${FTQ_METAL_NATIVE_MANIFEST}")
+                    list(APPEND mode_arg "${FTQ_METAL_NATIVE_MANIFEST}")
+                    list(APPEND libraries "${FTQ_METAL_NATIVE_MANIFEST}" ${native_bins})
+                endif()
                 set(archive_output "${dir}/universal.metallib" "${dir}/universal-26.metallib"
                     "${dir}/universal-15.metallib" "${dir}/universal-14.metallib")
                 target_compile_definitions(${target} PRIVATE FTQ_METAL_UNIVERSAL)
@@ -125,8 +133,9 @@ function(ftq_embed_metal target)
             target_compile_definitions(${target} PRIVATE FTQ_DEVICE_ARCHIVE)
             if(FTQ_METAL_UNIVERSAL)
                 add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND Python3::Interpreter "${src}/../../tests/metal/test_native_slices.py"
                     COMMAND Python3::Interpreter "${src}/../../tests/metal/check_universal.py"
-                        "${dir}/universal.metallib" "$<TARGET_FILE:${target}>" VERBATIM)
+                        "${dir}/universal.metallib" "$<TARGET_FILE:${target}>" ${verify_args} VERBATIM)
             endif()
             set(FTQ_ARCHIVE_DIR "${dir}" PARENT_SCOPE)
         endif()

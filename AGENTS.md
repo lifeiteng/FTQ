@@ -30,6 +30,7 @@ ctest --preset linux-x64-cuda-full
 
 - Other GPUs (e.g. `sm_89`): use the multi-arch release preset (`linux-x64-cuda`), then `ctest --test-dir build/linux-x64-cuda -L '^full$'`. A `120-real` binary does not run on `sm_89`, and vice versa.
 - For M3–M5 macOS distribution, configure a native arm64 build with `-DFTQ_ENABLE_METAL=ON -DFTQ_METAL_UNIVERSAL=ON`. Require all 23 OS/GPU combinations across the eight GPU architectures and run `python3 tests/metal/check_universal.py <build>/ftq-msl/universal.metallib <linked-product>`. Keep offline constants aligned with native harvesting and check actual pipeline hits on available devices.
+- For harvested foreign GPU slices, use the exact release IR and the manifest workflow in `docs/ARCHITECTURE.md`. Verify the linked product with `--native-manifest`. Confirm strict hits on hardware without redirecting the archive URL.
 - Before a full run, unset `FTQ_METAL_SECTION` and `FTQ_ALLOW_NO_GPU`. CI sets `FTQ_ALLOW_NO_GPU=1`, so a green CI run is **not** GPU coverage. Never report GPU tests as passing when they were skipped.
 - Install: build the default `all` target, then `cmake --install <build-dir> --prefix <stage>`. Release presets default `FTQ_BUILD_STATIC=ON`, so building only the GPU and CLI targets leaves `ftq_static` missing at install time.
 

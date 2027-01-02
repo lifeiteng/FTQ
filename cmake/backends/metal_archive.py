@@ -5,9 +5,9 @@ import re
 import subprocess
 import sys
 
-if sys.argv[3:] == ['--universal']:
+if sys.argv[3:4] == ['--universal']:
     from metal_universal import build
-    build(sys.argv[1], Path(sys.argv[2]).resolve())
+    build(sys.argv[1], Path(sys.argv[2]).resolve(), Path(sys.argv[4]) if len(sys.argv) == 5 else None)
     sys.exit(0)
 
 tool, directory = sys.argv[1:]

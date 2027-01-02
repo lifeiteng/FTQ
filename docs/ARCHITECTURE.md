@@ -24,6 +24,22 @@ Native arm64 macOS builds also run `ftq_archive_builder` on the build GPU when a
 
 For macOS distribution, `-DFTQ_METAL_UNIVERSAL=ON` requires an arm64 Mac with a GPU and a Metal toolchain supporting all targets through macOS 27. The builder exports the shared pipeline plan, preserves the matching native slice and uses `metal-tt` for portable core and epilogue pipelines on the other architectures. Tensor specializations unsupported by offline translation use normal pipeline creation. `metal-lipo` assembles a separate fat archive for each OS generation. The macOS 27 archive is `ftq-msl/universal.metallib`, alongside `universal-{14,15,26}.metallib`. They cover 3, 5, 7 and 8 architectures in chronological order. macOS 15 and 26 on the same M4 can both open a binary yet require different pipeline records. The linked binary contains separately compressed slices, so only one matching OS/GPU slice is inflated. Run `tests/metal/check_universal.py` with the archive and the final linked product to detect missing or stale data. This verifies packaging. Runtime hit counts still depend on the driver and workload.
 
+#### Importing a verified native slice
+
+Some drivers accept an offline archive but miss all specialized functions, including functions specialized with an empty constant set. A device harvest can cover these and the optional tensor pipelines. The harvest needs the exact release IR. It does not require the model. On the target Mac, use the same revision of `cmake/backends/metal_archive.mm` and the release build’s `core_safe`, `core_fast`, `ep_fast`, `tensor_safe` and `ep_tensor_safe` metallibs. In an isolated directory containing those files, run the following from the FTQ checkout with `IR` set to the absolute directory.
+
+```sh
+set -e
+xcrun clang++ -std=c++17 -fobjc-arc -framework Metal -framework Foundation cmake/backends/metal_archive.mm -o "$IR/harvest"
+arch=$("$IR/harvest" "$IR" --universal)
+os=$(sw_vers -productVersion | cut -d. -f1)
+xcrun metal-lipo "$IR/device.bin" -thin "$arch" -output "$IR/$os-$arch.bin"
+shasum -a 256 "$IR/$os-$arch.bin"
+PYTHONPATH=cmake/backends python3 -c 'import sys,pathlib,metal_universal as m; print(m.input_digest(pathlib.Path(sys.argv[1])))' "$IR"
+```
+
+Configure with `-DFTQ_METAL_UNIVERSAL=ON -DFTQ_METAL_NATIVE_MANIFEST=/absolute/path/manifest.json`. This JSON array contains one object per validated slice, e.g. `[{"os":15,"arch":"applegpu_g16g","inputs":"<input_digest>","sha256":"<slice digest>"}]`. Keep the corresponding `15-applegpu_g16g.bin` beside it. Use trusted artifacts and compare hashes after transfer. An explicit manifest fails closed on stale IR, an incompatible harvesting plan, a missing or corrupt file, or an unexpected architecture. Other targets retain the normal compilation path. Pass the same manifest to `check_universal.py` via `--native-manifest` to verify the actual embedded slices. Verify strict hit counts and outputs on the target OS before claiming coverage.
+
 On matching GPU architectures, the default path opens the embedded archive once through a private temporary file and immediately unlinks it. Metal checks each specialized function for a binary match. An unreadable archive, an incompatible GPU or an uncovered specialization falls back to normal pipeline creation. No device archive is rebuilt on a default inference request. `FTQ_METAL_CACHE=0` disables archive use and `FTQ_METAL_CACHE=1` explicitly selects the separate writable cache. `FTQ_METAL_CACHE_LOG=1` reports archive hits and misses. For embedded archives, sum all flush intervals and check that additions stay at zero.
 
 ---

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Cross-compile portable pipelines and preserve native tensor specializations."""
+import hashlib
 import json
 import pathlib
 import platform
@@ -18,6 +19,40 @@ TARGETS = {
     15: {'15.0': M3 + M4},
     14: {'14.0': ['g15g', 'g15d'], '14.4': ['g15s']},
 }
+
+
+def input_digest(root):
+    # The archive is only valid for this exact shader IR and harvesting plan.
+    digest = hashlib.sha256()
+    files = [pathlib.Path(__file__).with_name('metal_archive.mm')]
+    files.extend(root / (key + '.metallib') for key in
+                 ('core_safe', 'core_fast', 'ep_fast', 'tensor_safe', 'ep_tensor_safe'))
+    for path in files:
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def native_slices(root, manifest):
+    if not manifest:
+        return {}
+    inputs = input_digest(root)
+    selected = {}
+    for entry in json.loads(manifest.read_text()):
+        os, arch = entry['os'], entry['arch']
+        allowed = {'applegpu_' + a for group in TARGETS.get(os, {}).values() for a in group}
+        if arch not in allowed or (os, arch) in selected:
+            raise ValueError(f'Invalid or duplicate Metal slice: {os}/{arch}')
+        if entry['inputs'] != inputs:
+            raise ValueError(f'Stale Metal inputs for {os}/{arch}, expected {inputs}')
+        path = manifest.parent / f'{os}-{arch}.bin'
+        if hashlib.sha256(path.read_bytes()).hexdigest() != entry['sha256']:
+            raise ValueError(f'Metal slice digest mismatch: {path}')
+        if subprocess.check_output(['xcrun', 'metal-lipo', '-archs', path], text=True).split() != [arch]:
+            raise ValueError(f'Wrong Metal architecture: {path}')
+        selected[os, arch] = path
+    if not selected:
+        raise ValueError('Empty Metal native manifest')
+    return selected
 
 
 def configuration(root):
@@ -49,7 +84,8 @@ def configuration(root):
                                specialized_functions=functions), pipelines=dict(compute_pipelines=pipelines))
 
 
-def build(tool, root):
+def build(tool, root, manifest=None):
+    imported = native_slices(root, manifest)
     native = subprocess.check_output([tool, root, '--universal'], text=True).strip()
     host = int(platform.mac_ver()[0].split(".")[0])
     config = root / 'universal.mtlp-json'
@@ -59,38 +95,41 @@ def build(tool, root):
         with (tmp / 'device.inc').open('w') as stream:
             stream.write('const auto os = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;\n')
             for os, groups in TARGETS.items():
-                paths = []
+                paths = {}
                 for target, group in groups.items():
                     arches = ['applegpu_' + a for a in group]
-                    # Only the current OS can use the locally harvested tensor PSOs.
+                    # A harvest from matching hardware also covers tensor PSOs.
                     local = native if os == host else None
-                    offline = [a for a in arches if a != local]
+                    offline = [a for a in arches if a != local and (os, a) not in imported]
                     output = tmp / (target + '.metallib')
                     args = [arg for arch in offline for arg in ('-arch', arch)]
                     if offline:
                         subprocess.run(['xcrun', 'metal-tt', config, '-target', 'air64-apple-macos' + target,
-                                    *args, '-o', output], check=True)
+                                        *args, '-o', output], check=True)
                     for arch in arches:
+                        if (os, arch) in imported:
+                            print(f'Using harvested Metal slice: {os}/{arch}')
+                            paths[arch] = imported[os, arch]
+                            continue
                         source = root / 'device.bin' if arch == local else output
                         path = tmp / arch
                         if arch != local and len(offline) == 1:
                             path.write_bytes(source.read_bytes())
                         else:
                             subprocess.run(['xcrun', 'metal-lipo', source, '-thin', arch, '-output', path], check=True)
-                        paths.append(path)
+                        paths[arch] = path
                 archive = root / ('universal.metallib' if os == 27 else f'universal-{os}.metallib')
-                subprocess.run(['xcrun', 'metal-lipo', '-create', *paths, '-output', archive], check=True)
+                subprocess.run(['xcrun', 'metal-lipo', '-create', *paths.values(), '-output', archive], check=True)
                 stream.write(f'if (os >= {os}) {{\n')
-                for path in paths:
-                    emit_slice(stream, path)
+                for arch, path in paths.items():
+                    emit_slice(stream, path, arch)
                 stream.write('return nil;\n}\n')
         (tmp / 'device.inc').replace(root / 'device.inc')
         (root / 'device.h').write_text('#define FTQ_DEVICE_ARCH "' + native + '"\n')
 
 
-def emit_slice(stream, path):
+def emit_slice(stream, path, arch):
     # Compress separately so startup inflates only the selected OS and GPU.
-    arch = path.name
     raw = path.read_bytes()
     packed = zlib.compress(raw, 9)[2:-4]
     stream.write('if ([gpu isEqualToString:@"' + arch + '"]) {\nstatic const char data[] =\n')
