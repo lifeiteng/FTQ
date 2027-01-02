@@ -3,7 +3,7 @@
 
 // Persistent regression test for FTQ Metal MTLBinaryArchive pipeline cache.
 // Verifies cold creation, warm cross-process cache hits (misses == 0), corrupt archive
-// recovery, FTQ_METAL_CACHE=0 isolation, and bit-exact outputs across all four modes.
+// recovery, default and disabled isolation, and bit-exact outputs across modes.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -249,7 +249,7 @@ int main(int argc, char **argv) {
     if (argc == 5 && std::strcmp(argv[1], "--worker") == 0) {
         if (setenv("FTQ_METAL_CACHE_LOG", "1", 1) ||
             setenv("FTQ_METAL_CACHE_DIR", argv[3], 1) ||
-            setenv("FTQ_METAL_CACHE", argv[4], 1)) return 1;
+            (argv[4][0] ? setenv("FTQ_METAL_CACHE", argv[4], 1) : unsetenv("FTQ_METAL_CACHE"))) return 1;
         return RunWorker(argv[2]);
     }
     @autoreleasepool {
@@ -272,6 +272,7 @@ int main(int argc, char **argv) {
     const fs::path cdir = tmp / "cache";
     const fs::path ddir = tmp / "disabled";
 
+    const auto normal = SpawnWorker(argv[0], (tmp / "default").string(), "", (tmp / "default.bin").string());
     const auto cold = SpawnWorker(argv[0], cdir.string(), "1", (tmp / "cold.bin").string());
     const size_t n_arcs = CountMetalArcs(cdir);
 
@@ -397,6 +398,8 @@ int main(int argc, char **argv) {
     };
     check(cold.exit_code == 0 && warm.exit_code == 0 && corrupt.exit_code == 0 && disabled.exit_code == 0,
           "all child workers exit 0");
+    check(normal.exit_code == 0 && normal.misses == 0 && CountMetalArcs(tmp / "default") == 0,
+          "default inference must not build a synchronous binary archive");
     check(n_arcs > 0, "cold run creates .metalarc files");
     check(cold.misses > 0 && cold.hits == 0, "cold run has misses > 0 and hits == 0");
     check(warm.hits > 0 && warm.misses == 0, "warm run hits all cached pipelines (hits > 0, misses == 0)");
@@ -428,7 +431,7 @@ int main(int argc, char **argv) {
     const auto bxc1 = ReadAll((tmp / "xp_cold1.bin").string());
     const auto bxw0 = ReadAll((tmp / "xp_warm0.bin").string());
     const auto bxw1 = ReadAll((tmp / "xp_warm1.bin").string());
-    check(!bc.empty() && bc == bw && bc == br && bc == bd && bc == bcw && bc == btd &&
+    check(!bc.empty() && bc == ReadAll((tmp / "default.bin").string()) && bc == bw && bc == br && bc == bd && bc == bcw && bc == btd &&
           bc == bxc0 && bc == bxc1 && bc == bxw0 && bc == bxw1,
           "all outputs bit-identical");
 

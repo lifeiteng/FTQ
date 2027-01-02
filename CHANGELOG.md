@@ -9,6 +9,7 @@ All notable changes to **FTQ (Flexible Trellis Quantization)** are documented in
 - Metal `ftq_linear` and F32 GEMV/GEMM accept `FTQ_FLAG_ROW_TILE` weights (query with `ftq_op_check`), so a tied token embedding can be used for both lookup and the output head.
 
 ### Changed
+- Metal uses the system pipeline cache by default to avoid synchronous archive creation on first use. Set `FTQ_METAL_CACHE=1` to persist an additional binary archive, optionally under `FTQ_METAL_CACHE_DIR`.
 - CPU gather and decode reject misaligned typed buffers. Align row IDs and FP32 outputs to four bytes and FP16 outputs to two bytes.
 - Rust tensor operations reuse successful CPU bindings. Python and C++ can read mutable row tiles without binding the full table.
 - **Public API naming (source- and link-breaking, no aliases; numeric values and struct layouts are unchanged, but the five renamed functions are new exported symbols, so callers must be recompiled and relinked)**:

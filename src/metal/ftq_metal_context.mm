@@ -55,7 +55,9 @@ ScopedMetalCmdEncoder::~ScopedMetalCmdEncoder() {
 
 static bool ftq_metal_cache_disabled() {
     const char *env = std::getenv("FTQ_METAL_CACHE");
-    if (!env || !*env) return false;
+    // Metal already caches pipelines. Building a second archive synchronously
+    // on a miss can dominate the first request, so require explicit opt-in.
+    if (!env || !*env) return true;
     return std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0;
 }
 
