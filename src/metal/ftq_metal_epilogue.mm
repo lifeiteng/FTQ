@@ -4179,7 +4179,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
             return FTQ_OK;
         }
 
-        // Keep the same ten reduction chains per tile as the standalone rotated GEMV.
+        // Match the standalone GEMV reduction tree and the group count selected at bind time.
         if (batch == 1 && exec_mode != FTQ_EXEC_PREFILL && dual && glu_op == FTQ_GLU_SWIGLU &&
             !any_pt && !xy_overlap && rb.kind == FTQ_BIAS_NONE && rgb.kind == FTQ_BIAS_NONE &&
             w->rot_swiglu[same_rot] && w_gate->rot_swiglu[same_rot] &&
@@ -4187,7 +4187,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
             const auto *u = w;
             const auto *g = w_gate;
             auto p = w->rot_swiglu[same_rot];
-            const uint32_t groups = w->fmt.rate_q3 < 48 && same_rot ? 32u : 20u;
+            const uint32_t groups = w->rot_swiglu_groups[same_rot];
             bool owned = false;
             bool concurrent = false;
             Encoder e = br::acquire_encoder(ctx, cmd, &owned, &concurrent);

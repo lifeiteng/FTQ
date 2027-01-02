@@ -1842,7 +1842,7 @@ kernel void gemv_f32_rot_wide(device const uint *payload [[buffer(0)]], device c
 
 constant uint ffn_order [[function_constant(10)]];   // 1: load each chain's first tile at its start; 2: prefetch it in the previous chain
 constant bool ffn_same_in [[function_constant(12)]]; // Gate and Up share input signs
-constant uint ffn_sgs [[function_constant(13)]];     // 20 (8 rounds) or 32 (5 rounds)
+constant uint ffn_sgs [[function_constant(13)]];     // 16 (M4), 20 or 32 (M5 Ultra)
 
 // Same operations as ep_fwht_post_apply_dense, which the library compiles with safe math.
 inline float4 exact_fwht128(float4 v, uint lane) {
@@ -1886,8 +1886,8 @@ inline void exact_load_x(device const float *x, device const uchar *signs, threa
     for (uint q = 0u; q < 4u; ++q) x_sm[i + 32u * q] = v[q];
 }
 
-// One threadgroup owns 128 hidden rows: 16 tile rows (Up 0-7, Gate 8-15), each cut into the reference's ten K chains.
-// The 160 chains are spread over the SIMD groups and run in rounds. Chain contents and reduction order are unchanged.
+// One threadgroup owns 128 hidden rows: 16 tile rows (Up 0-7, Gate 8-15), each using the standalone K splits.
+// The chains are spread over the SIMD groups and run in rounds. Chain contents and reduction order are unchanged.
 kernel void gemv_swiglu_rot(device const uint *pay_u [[buffer(0)]], device const TileRowRate *rr_u [[buffer(1)]],
                       constant uint4 *lut [[buffer(2)]], device const float *sc_u [[buffer(3)]],
                       device const float *x [[buffer(4)]], device const uchar *sin_u [[buffer(5)]],
@@ -1905,7 +1905,8 @@ kernel void gemv_swiglu_rot(device const uint *pay_u [[buffer(0)]], device const
     const uint tid = 32u * sg + lane;
     if (tid < 256u) table[tid] = lut[tid];
 
-    const uint splits = 10u, rounds = 160u / ffn_sgs, k_step = 2u * splits;
+    const uint splits = ffn_sgs == 16u ? 4u : 10u;
+    const uint rounds = 16u * splits / ffn_sgs, k_step = 2u * splits;
     const uint r = lane & 15u, half_base = lane & 16u, prev_lane = half_base | ((r - 1u) & 15u);
     const uint nc = static_nc, fb = static_fine_bits, stride = nc / 2u + 8u * fb;
     RingRowPlan rp{};
@@ -1919,6 +1920,8 @@ kernel void gemv_swiglu_rot(device const uint *pay_u [[buffer(0)]], device const
     RawTileWords cur{};
     load_tile_raw(cur_t, r, nc, fb, rp, cur);
     exact_load_x(x, sin_u, x_sm, sg, lane);
+    // M4 needs a second pass for the last four of the 20 input blocks.
+    if (ffn_sgs == 16u) exact_load_x(x, sin_u, x_sm, sg + 16u, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint t = 0u; t < rounds; ++t) {

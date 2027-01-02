@@ -417,6 +417,7 @@ struct ftq_metal_tensor {
     bool bind_e2m1_gemm;
     uint32_t rot_tile_rows = 1;
     uint32_t rot_threads = 0;
+    uint32_t rot_swiglu_groups[2] = {};
     ftq_metal_internal::Pipeline rot_swiglu[2] = {nil, nil};
     bool use_fp4_tensor;
     int8_t e2m1_clut_override;
