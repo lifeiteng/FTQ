@@ -657,6 +657,9 @@ inline void dispatch(Encoder e, size_t x, size_t y, unsigned threads) {
  * The epilogue does not use ftq_metal_internal directly; it only reaches the core backend through these. ---------- */
 namespace ftq_metal_bridge {
 
+id<MTLLibrary> load_library(id<MTLDevice> dev, const char *key, NSString *source,
+                            MTLCompileOptions *options, NSError **error);
+
 // Both variants are required before publishing the context. Compile independently
 // and join here, without changing the math options or sharing an error slot.
 inline bool compile_pair(id<MTLDevice> dev, NSString *source, MTLCompileOptions *safe_options,
@@ -668,7 +671,9 @@ inline bool compile_pair(id<MTLDevice> dev, NSString *source, MTLCompileOptions 
         @autoreleasepool {
             NSError *error = nil;
             MTLCompileOptions *opts = i == 0 ? safe_options : [MTLCompileOptions new];
-            slots[i].library = [dev newLibraryWithSource:source options:opts error:&error];
+            const bool core = !strcmp(label, "core");
+            const char *key = core ? (i ? "core_fast" : "core_safe") : (i ? "ep_fast" : "ep_safe");
+            slots[i].library = load_library(dev, key, source, opts, &error);
             slots[i].error = error;
         }
     });

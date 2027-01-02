@@ -3359,7 +3359,7 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         apply_safe_math(topts);
         NSError *terr = nil;
         const char *topts_tag = "t40s";
-        st->libTensor = [dev newLibraryWithSource:tsrc options:topts error:&terr];
+        st->libTensor = br::load_library(dev, "ep_tensor_safe", tsrc, topts, &terr);
         if (!st->libTensor) {
             NSLog(@"FTQ Metal epilogue tensor shader compilation with Safe math failed (%@), retrying with default math options", terr);
             MTLCompileOptions *fallback_opts = [MTLCompileOptions new];
@@ -3381,7 +3381,7 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
             apply_safe_math(fp4opts);
             NSError *fp4err = nil;
             const char *fp4opts_tag = "t41s";
-            st->libTensorFp4 = [dev newLibraryWithSource:fp4src options:fp4opts error:&fp4err];
+            st->libTensorFp4 = br::load_library(dev, "ep_fp4_safe", fp4src, fp4opts, &fp4err);
             if (!st->libTensorFp4) {
                 MTLCompileOptions *fp4fallback = [MTLCompileOptions new];
                 fp4fallback.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);

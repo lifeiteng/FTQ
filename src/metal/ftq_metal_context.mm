@@ -832,7 +832,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             NSString *tensorSource = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShaderTensor];
             NSError *tErr = nil;
             const char *tOptsTag = "t40s";
-            id<MTLLibrary> tLib = [c->device newLibraryWithSource:tensorSource options:tOpts error:&tErr];
+            id<MTLLibrary> tLib = ftq_metal_bridge::load_library(dev, "tensor_safe", tensorSource, tOpts, &tErr);
             if (!tLib) {
                 NSLog(@"FTQ Metal tensor shader compilation with Safe math failed (%@), retrying with default math options", tErr);
                 MTLCompileOptions *tFallbackOpts = [MTLCompileOptions new];
@@ -882,7 +882,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
                         NSString *fp4Source = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShaderTensorFp4];
                         NSError *fp4Err = nil;
                         const char *fp4OptsTag = "t41s";
-                        id<MTLLibrary> fp4Lib = [c->device newLibraryWithSource:fp4Source options:fp4Opts error:&fp4Err];
+                        id<MTLLibrary> fp4Lib = ftq_metal_bridge::load_library(dev, "fp4_safe", fp4Source, fp4Opts, &fp4Err);
                         if (!fp4Lib) {
                             MTLCompileOptions *fp4Fallback = [MTLCompileOptions new];
                             fp4Fallback.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
@@ -2558,6 +2558,28 @@ id<MTLDevice> ctx_device(const ftq_metal_ctx *c) {
 
 static std::mutex g_archive_serialize_mu;
 static std::atomic<uint64_t> g_archive_tmp_seq{0};
+
+#ifdef FTQ_METAL_EMBEDDED
+static dispatch_data_t embedded_library(const char *key) {
+    auto blob = [](const auto &bytes) {
+        return dispatch_data_create(bytes, sizeof(bytes) - 1, nullptr, ^{});
+    };
+#include "libraries.inc"
+    return nil;
+}
+#endif
+
+id<MTLLibrary> load_library(id<MTLDevice> dev, const char *key, NSString *source,
+                            MTLCompileOptions *options, NSError **error) {
+#ifdef FTQ_METAL_EMBEDDED
+    if (dispatch_data_t data = embedded_library(key)) {
+        if (id<MTLLibrary> library = [dev newLibraryWithData:data error:nil])
+            return library;
+    }
+#endif
+    // A newer SDK's metallib may be unreadable on the deployment OS.
+    return [dev newLibraryWithSource:source options:options error:error];
+}
 
 id archive_open(id<MTLDevice> dev, const char *tag, NSString *source, const char *opts_tag) {
     if (!dev || !tag || !source || !opts_tag) return nil;

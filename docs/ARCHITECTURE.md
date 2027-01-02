@@ -14,6 +14,12 @@ A key design question for a cross-platform quantization library is whether to wr
 
 Why not pure Rust for the core? Both **CUDA** (`nvcc`) and **Apple Metal** (`Objective-C++`) are native C/C++ ecosystems, and major inference engines (`llama.cpp`, `ccv`, `vLLM`/`PyTorch`, `TensorRT-LLM`) link directly against C/C++ static/shared libraries. Writing the core in C11/C++17 with thin idiomatic Rust (`ftq-sys` + `ftq`) and Python bindings gives **100% native speed in every ecosystem** from a single source of truth.
 
+### Metal library loading on macOS
+
+With Python 3.8+ and the Xcode Metal compiler available at configure time, CMake builds and embeds the supported shader libraries in `libftq_metal`. The configure log lists each supported MSL version. Core and epilogue kernels have separate safe/precise and fast variants. Tensor and FP4 libraries require MSL 4.0 and 4.1 respectively. No external shader files are required.
+
+The build reads the same raw MSL literals used by the runtime compiler. Keep the extraction in `cmake/backends/metal_library.py` in sync when changing their layout. Builds without the tools and devices that reject an embedded library use the original runtime compiler for that library. Device-specific pipeline creation and function specialization still run on the target GPU.
+
 ---
 
 ## 2. Core Algorithmic & Hardware Co-Design

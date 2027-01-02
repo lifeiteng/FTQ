@@ -6,6 +6,7 @@
 // recovery, default and disabled isolation, and bit-exact outputs across modes.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 
 #include "ftq/ftq.hpp"
 #include "ftq/ftq_metal.h"
@@ -36,6 +37,25 @@ namespace {
 
 int RunWorker(const char *out_path) {
     @autoreleasepool {
+#ifdef FTQ_TEST_METALLIB
+    // This worker runs in its own process. Reject source compilation of either
+    // baseline library while allowing optional MSL versions to fall back.
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    SEL selector = @selector(newLibraryWithSource:options:error:);
+    Method method = class_getInstanceMethod(object_getClass(device), selector);
+    if (!method) return 11;
+    using Compile = id (*)(id, SEL, NSString *, MTLCompileOptions *, NSError **);
+    Compile original = reinterpret_cast<Compile>(method_getImplementation(method));
+    method_setImplementation(method, imp_implementationWithBlock(
+        ^id(id obj, NSString *source, MTLCompileOptions *opts, NSError **error) {
+            if ([source containsString:@"kernel void fwht128_f32"] ||
+                [source containsString:@"kernel void ep_apply_dense"]) {
+                std::fprintf(stderr, "unexpected FTQ Metal source compilation\n");
+                std::exit(12);
+            }
+            return original(obj, selector, source, opts, error);
+        }));
+#endif
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
     ftq_ctx *ctx = nullptr;

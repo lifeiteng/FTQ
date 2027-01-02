@@ -43,3 +43,61 @@ if(FTQ_ENABLE_METAL AND APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/
     endif()
     target_link_libraries(ftq_metal PRIVATE ${FTQ_GPU_LINK_TARGET} "-framework Foundation" "-framework Metal" "-framework IOKit")
 endif()
+
+# A stock Command Line Tools install may lack the optional Metal compiler.
+# Probe each language level independently so older SDKs can still ship core MSL.
+function(ftq_embed_metal)
+    find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+    if(NOT Python3_Interpreter_FOUND)
+        return()
+    endif()
+    set(dir "${CMAKE_CURRENT_BINARY_DIR}/ftq-msl")
+    if(FTQ_VERIFY_I8_OVERFLOW)
+        string(APPEND dir "-verify")
+    endif()
+    file(MAKE_DIRECTORY "${dir}")
+    file(WRITE "${dir}/probe.metal" "#include <metal_stdlib>\nkernel void probe() {}\n")
+    set(generator "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/metal_library.py")
+    set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/metal")
+    foreach(version IN ITEMS 3.1 4.0 4.1)
+        execute_process(COMMAND xcrun -sdk macosx metal -std=metal${version}
+            -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise
+            "${dir}/probe.metal" -o "${dir}/probe.metallib"
+            RESULT_VARIABLE status OUTPUT_QUIET ERROR_QUIET)
+        if(NOT status STREQUAL "0")
+            break()
+        endif()
+        message(STATUS "FTQ: embedding Metal ${version} libraries")
+        if(version STREQUAL "3.1")
+            set(variants core_safe core_fast ep_safe ep_fast)
+            set(FTQ_METAL_EMBEDDED ON PARENT_SCOPE)
+        elseif(version STREQUAL "4.0")
+            set(variants tensor_safe ep_tensor_safe)
+        else()
+            set(variants fp4_safe ep_fp4_safe)
+        endif()
+        foreach(name IN LISTS variants)
+            string(REGEX REPLACE "_(safe|fast)$" "" group "${name}")
+            string(REGEX REPLACE "^.*_" "" mode "${name}")
+            set(out "${dir}/${name}.inc")
+            add_custom_command(OUTPUT "${out}"
+                COMMAND Python3::Interpreter "${generator}" "${src}" "${out}"
+                        ${group} ${mode} ${version} $<BOOL:${FTQ_VERIFY_I8_OVERFLOW}>
+                DEPENDS "${generator}" "${src}/ftq_metal_shaders_core.mm"
+                    "${src}/ftq_metal_shaders_gemm.mm" "${src}/ftq_metal_epilogue.mm"
+                VERBATIM)
+            target_sources(ftq_metal PRIVATE "${out}")
+            string(APPEND blobs "static const char ${name}[] =\n#include \"${name}.inc\"\n;\n")
+            string(APPEND lookup "if (!strcmp(key, \"${name}\")) return blob(${name});\n")
+        endforeach()
+    endforeach()
+    if(blobs)
+        file(GENERATE OUTPUT "${dir}/libraries.inc" CONTENT "${blobs}${lookup}")
+        target_include_directories(ftq_metal PRIVATE "${dir}")
+        target_compile_definitions(ftq_metal PRIVATE FTQ_METAL_EMBEDDED)
+    endif()
+endfunction()
+
+if(TARGET ftq_metal AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    ftq_embed_metal()
+endif()
