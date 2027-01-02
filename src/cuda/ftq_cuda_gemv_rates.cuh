@@ -7,7 +7,7 @@
 
 namespace ftq_cuda_internal {
 
-// Keep the full ladder local to the plain half-to-half GEMV. Other kernels
+// Opt in only for measured dense and routed FP16 and W8A8 paths. Other kernels
 // multiply each rate by several split, epilogue and batch configurations.
 template<int Q3>
 using HalfGemvRate = RateTag<(Q3 < 24 ? 2 * Q3 : 32 + 2 * (Q3 % 8)),

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_internal.cuh"
+#include "ftq_cuda_gemv_rates.cuh"
 
 using namespace ftq_cuda_internal;
 
@@ -464,7 +465,7 @@ static bool try_dispatch_moe_gemv_h2_fast(
     if (!tbl->uniform_lut_h2 || tr_dec == 0u || n_pairs == 0u || n_pairs > 65535u) return false;
     const dim3 g(tr_dec, n_pairs);
     constexpr unsigned block_threads = unsigned(H2_WARPS) * 32u;
-    return dispatch_rate_lut<Rate20>(tbl->uniform_nc, tbl->uniform_fb, tbl->uniform_lut_bits == 9u,
+    return dispatch_rate_lut<HalfGemvRates>(tbl->uniform_nc, tbl->uniform_fb, tbl->uniform_lut_bits == 9u,
         [&](auto rate, auto lb) {
             constexpr int NC = decltype(rate)::nc;
             constexpr int FB = decltype(rate)::fb;
@@ -502,7 +503,7 @@ static void dispatch_moe_gemv_h2_warps(
     };
     if (!full_aligned) {
         launch(RateTag<0, -1>{}, std::false_type{});
-    } else if (!dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, [&](auto rate) { launch(rate, std::true_type{}); })) {
+    } else if (!dispatch_rate<HalfGemvRates>(tbl->uniform_nc, tbl->uniform_fb, [&](auto rate) { launch(rate, std::true_type{}); })) {
         if (tbl->uniform_fb == 0u) launch(RateTag<0, 0>{}, std::true_type{});
         else launch(RateTag<0, -1>{}, std::true_type{});
     }

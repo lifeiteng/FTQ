@@ -79,3 +79,9 @@ jobs:
             -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_STATIC=OFF "-DFTQ_ENABLE_$backend=ON"
           cmake --build build/work --target "$target" -j 16
           "build/work/$target"
+          if [[ "$backend" == CUDA ]]; then
+            cmake --build build/work --target ftq-bench test_ftq_cuda_moe -j 16
+            python3 tests/cuda/check_rate_coverage.py build/work/libftq_cuda.so.1
+            python3 tests/cuda/check_moe_prefill_scratch.py build/work/ftq-bench
+            build/work/test_ftq_cuda_moe
+          fi

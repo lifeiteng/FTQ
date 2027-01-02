@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_internal.cuh"
+#include "ftq_cuda_gemv_rates.cuh"
 #include "ftq_cuda_moe_prefill_fast.cuh"
 
 using namespace ftq_cuda_internal;
@@ -1139,7 +1140,7 @@ void launch_moe_grouped_f16_m(
     };
     if (!tbl->uniform_fixed) {
         launch(RateTag<0, -1>{});
-    } else if (!dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, launch)) {
+    } else if (!dispatch_rate<HalfGemvRates>(tbl->uniform_nc, tbl->uniform_fb, launch)) {
         if (tbl->uniform_fb == 0u) launch(RateTag<0, 0>{});
         else launch(RateTag<0, -1>{});
     }

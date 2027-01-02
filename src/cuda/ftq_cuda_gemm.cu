@@ -1159,7 +1159,8 @@ ftq_status launch_gemm_f16_mma(Weights v, unsigned pr, uint32_t batch,
             v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
     } else {
         if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_ERROR_UNSUPPORTED;
-        using Rates = std::conditional_t<std::is_same_v<Y, float>, Rate20, Rate14>;
+        using Rates = std::conditional_t<std::is_same_v<Y, uint16_t>, HalfGemvRates,
+                      std::conditional_t<std::is_same_v<Y, float>, Rate20, Rate14>>;
         auto launch = [&](auto rate) {
             constexpr int NC = decltype(rate)::nc;
             constexpr int FB = decltype(rate)::fb;
@@ -1282,7 +1283,8 @@ ftq_status launch_gemm_w8a8_mma(Weights v, unsigned pr, uint32_t batch,
         }
     } else {
         if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_ERROR_UNSUPPORTED;
-        using Rates = std::conditional_t<std::is_same_v<Y, float>, Rate20, Rate14>;
+        using Rates = std::conditional_t<std::is_same_v<Y, uint16_t>, HalfGemvRates,
+                      std::conditional_t<std::is_same_v<Y, float>, Rate20, Rate14>>;
         auto launch = [&](auto rate) {
             constexpr int NC = decltype(rate)::nc;
             constexpr int FB = decltype(rate)::fb;

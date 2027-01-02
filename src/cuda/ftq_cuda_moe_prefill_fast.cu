@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_moe_prefill_fast.cuh"
+#include "ftq_cuda_gemv_rates.cuh"
 
 namespace ftq_cuda_internal {
 namespace {
@@ -652,7 +653,7 @@ void pf_launch_w8(const ::ftq_cuda_moe_table *tbl, const PfW8Launch &a, const Pf
         pf_launch_w8_one<0, -1, M_TILE, PackedGlu>(a, glu, g, stream);
         return;
     }
-    const bool matched = dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, [&](auto rate) {
+    const bool matched = dispatch_rate<HalfGemvRates>(tbl->uniform_nc, tbl->uniform_fb, [&](auto rate) {
         constexpr int NC = decltype(rate)::nc;
         constexpr int FB = decltype(rate)::fb;
         pf_launch_w8_one<NC, FB, M_TILE, PackedGlu>(a, glu, g, stream);
