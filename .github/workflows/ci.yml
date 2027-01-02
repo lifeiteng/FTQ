@@ -65,6 +65,12 @@ jobs:
           FTQ_ALLOW_NO_GPU: "1"
         run: ${{ matrix.test_bin }}
 
+      - name: Check Metal pipeline cache
+        if: runner.os == 'macOS'
+        env:
+          FTQ_ALLOW_NO_GPU: "1"
+        run: ctest --test-dir build/${{ matrix.preset }} -R '^test_ftq_metal_cache$' --no-tests=error --output-on-failure
+
       - name: Test Clean-Venv Python Packaging & Bindings
         shell: bash
         env:

@@ -10,6 +10,7 @@
 #include "ftq/ftq.hpp"
 #include "ftq/ftq_metal.h"
 
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -17,8 +18,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <regex>
+#include <spawn.h>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
@@ -26,6 +29,7 @@
 #include <unistd.h>
 #include <vector>
 
+extern char **environ;
 namespace fs = std::filesystem;
 
 namespace {
@@ -142,12 +146,26 @@ ChildRes SpawnWorker(const char *self, const std::string &cache_dir, const char 
                      const std::string &out_file) {
     ChildRes r;
     const std::string log_file = out_file + ".log";
-    std::ostringstream cmd;
-    cmd << "FTQ_METAL_CACHE_LOG=1 FTQ_METAL_CACHE_DIR=\"" << cache_dir << "\" ";
-    if (cache_enable) cmd << "FTQ_METAL_CACHE=" << cache_enable << " ";
-    cmd << "\"" << self << "\" --worker \"" << out_file << "\" > \"" << log_file << "\" 2>&1";
-    const int rc = std::system(cmd.str().c_str());
-    r.exit_code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+    // Keep paths literal and set per-worker cache options only in the child.
+    posix_spawn_file_actions_t files;
+    if (posix_spawn_file_actions_init(&files) != 0) return r;
+    int err = posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, log_file.c_str(),
+                                               O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (!err) err = posix_spawn_file_actions_adddup2(&files, STDOUT_FILENO, STDERR_FILENO);
+    char *args[] = {const_cast<char *>(self), const_cast<char *>("--worker"),
+                    const_cast<char *>(out_file.c_str()), const_cast<char *>(cache_dir.c_str()),
+                    const_cast<char *>(cache_enable), nullptr};
+    pid_t pid = 0;
+    if (!err) err = posix_spawnp(&pid, self, &files, nullptr, args, environ);
+    posix_spawn_file_actions_destroy(&files);
+    if (err) return r;
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != pid) return r;
+    r.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     std::ifstream ifs(log_file);
     std::stringstream ss;
     ss << ifs.rdbuf();
@@ -228,7 +246,10 @@ bool RunInProcessConcurrent(const std::string &cache_dir, int n_threads,
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc == 3 && std::strcmp(argv[1], "--worker") == 0) {
+    if (argc == 5 && std::strcmp(argv[1], "--worker") == 0) {
+        if (setenv("FTQ_METAL_CACHE_LOG", "1", 1) ||
+            setenv("FTQ_METAL_CACHE_DIR", argv[3], 1) ||
+            setenv("FTQ_METAL_CACHE", argv[4], 1)) return 1;
         return RunWorker(argv[2]);
     }
     @autoreleasepool {
@@ -237,17 +258,17 @@ int main(int argc, char **argv) {
             const char *allow = std::getenv("FTQ_ALLOW_NO_GPU");
             if (allow && std::strcmp(allow, "1") == 0) {
                 std::puts("[SKIP] No Metal GPU available");
-                return 0;
+                return 77;
             }
             std::fprintf(stderr, "FAIL: No Metal GPU available\n");
             return 1;
         }
     }
 
-    const fs::path tmp = fs::temp_directory_path() / ("ftq_metal_cache_test_" + std::to_string(getpid()));
+    std::string pattern = (fs::temp_directory_path() / "ftq cache $literal.XXXXXX").string();
+    if (!mkdtemp(pattern.data())) return 1;
+    const fs::path tmp(pattern);
     std::error_code ec;
-    fs::remove_all(tmp, ec);
-    fs::create_directories(tmp, ec);
     const fs::path cdir = tmp / "cache";
     const fs::path ddir = tmp / "disabled";
 
