@@ -220,7 +220,13 @@ FTQ_API ftq_status ftq_weight_bind(ftq_ctx *ctx, const ftq_weight_bind_desc *des
     if (st != FTQ_OK) return st;
 
     const uint32_t known_flags = FTQ_BIND_VERIFY_CRC | FTQ_BIND_COPY |
-                                 FTQ_BIND_FROM_SECTIONS | FTQ_BIND_FROM_HOST_TENSOR;
+                                 FTQ_BIND_FROM_SECTIONS | FTQ_BIND_FROM_HOST_TENSOR | FTQ_BIND_CUDA_HOST_MIRROR;
+    if (desc->flags & FTQ_BIND_CUDA_HOST_MIRROR) {
+        if (ctx->backend != FTQ_BACKEND_CUDA) return FTQ_ERROR_UNSUPPORTED;
+        if (desc->flags != FTQ_BIND_CUDA_HOST_MIRROR || !desc->host_hdr64 ||
+            desc->blob.size == FTQ_BUF_UNSIZED || desc->blob.size < FTQ1_WIRE_HEADER_SIZE)
+            return FTQ_ERROR_INVALID_ARG;
+    }
     if ((desc->flags & ~known_flags) != 0u) return FTQ_ERROR_UNSUPPORTED;
     const bool from_sec = (desc->flags & FTQ_BIND_FROM_SECTIONS) != 0u;
     const bool from_ht  = (desc->flags & FTQ_BIND_FROM_HOST_TENSOR) != 0u;

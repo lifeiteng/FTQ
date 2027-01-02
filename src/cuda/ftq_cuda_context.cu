@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_internal.cuh"
+#include <cstring>
 
 using namespace ftq_cuda_internal;
 
@@ -500,7 +501,8 @@ ftq_status get_builtin_lut_entry_shared(ftq_cuda_ctx *ctx, uint8_t lut_kind, uin
 }
 
 static ftq_status populate_tensor_luts(ftq_cuda_ctx *ctx, const ftq_format *fmt, const void *raw_lut,
-                                       const ftq_internal::PairLutF32 &precise, ftq_cuda_tensor *w) {
+                                       const ftq_internal::PairLutF32 &precise, ftq_cuda_tensor *w,
+                                       const float *custom_scales = nullptr, bool mirror = false) {
     if (!(fmt->flags & FTQ_FLAG_CUSTOM_LUT)) {
         std::shared_ptr<const BuiltinLutCacheEntry> be;
         FTQ_RETURN_IF_ERROR(get_builtin_lut_entry_shared(ctx, fmt->lut_kind, fmt->lut_id, fmt->lut_version, &be));
@@ -516,17 +518,50 @@ static ftq_status populate_tensor_luts(ftq_cuda_ctx *ctx, const ftq_format *fmt,
     }
     float2 pairs[FTQ_LUT_MAX_ENTRIES];
     for (unsigned i = 0; i < precise.entries; ++i) pairs[i] = {precise.a[i], precise.b[i]};
-    FTQ_RETURN_IF_ERROR(w->precise.upload(pairs, precise.entries));
     uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], entries;
     ftq_internal::resolve_lut_half2_u32(fmt->lut_kind, raw_lut, lut_h2, &entries, fmt->lut_id, fmt->lut_version);
-    FTQ_RETURN_IF_ERROR(w->lut_h2.upload(lut_h2, entries));
     uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
     uint32_t i8_entries = 0u;
     FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(fmt->lut_kind, fmt->lut_id, fmt->lut_version, raw_lut, lut_i8, &i8_entries));
-    if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(w->lut_i8_u16.upload(lut_i8, i8_entries));
-    w->precise_ptr = w->precise.p;
-    w->lut_h2_ptr = w->lut_h2.p;
-    w->lut_i8_u16_ptr = w->lut_i8_u16.p;
+    // Keep the most strictly aligned table first. One allocation and H2D
+    // transfer cover every derived table and optional converted row scales.
+    const size_t half_off = sizeof(float2) * precise.entries;
+    const size_t scale_off = half_off + sizeof(uint32_t) * entries;
+    const size_t scale_count = custom_scales ? w->pr : 0u;
+    const size_t i8_bytes = sizeof(uint16_t) * i8_entries;
+    if (scale_count > (SIZE_MAX - scale_off - i8_bytes) / sizeof(float)) return FTQ_ERROR_BAD_SHAPE;
+    const size_t i8_off = scale_off + sizeof(float) * scale_count;
+    const size_t bytes = i8_off + i8_bytes;
+    std::unique_ptr<uint8_t[]> packed(new(std::nothrow) uint8_t[bytes]);
+    if (!packed) return FTQ_ERROR_OUT_OF_MEMORY;
+    std::memcpy(packed.get(), pairs, half_off);
+    std::memcpy(packed.get() + half_off, lut_h2, scale_off - half_off);
+    if (custom_scales) std::memcpy(packed.get() + scale_off, custom_scales, i8_off - scale_off);
+    if (i8_bytes) std::memcpy(packed.get() + i8_off, lut_i8, i8_bytes);
+    if (mirror) {
+        // Share the caller's upload fence. Do not serialize with unrelated
+        // work on the legacy default stream. Wait before releasing staging.
+        auto &buf = w->packed_metadata;
+        if (ctx->mempool_supported) {
+            FTQ_CUDA_RETURN_IF_ERROR(cudaMallocAsync(reinterpret_cast<void **>(&buf.p), bytes, cudaStreamPerThread));
+        } else {
+            FTQ_RETURN_IF_ERROR(buf.alloc(bytes));
+        }
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_UPLOAD, bytes);
+#endif
+        const auto copy = cudaMemcpyAsync(buf.p, packed.get(), bytes, cudaMemcpyHostToDevice, cudaStreamPerThread);
+        const auto fence = cudaStreamSynchronize(cudaStreamPerThread);
+        FTQ_CUDA_RETURN_IF_ERROR(copy);
+        FTQ_CUDA_RETURN_IF_ERROR(fence);
+    } else {
+        FTQ_RETURN_IF_ERROR(w->packed_metadata.upload(packed.get(), bytes));
+    }
+    const auto *base = w->packed_metadata.p;
+    w->precise_ptr = reinterpret_cast<const float2 *>(base);
+    w->lut_h2_ptr = reinterpret_cast<const uint32_t *>(base + half_off);
+    if (custom_scales) w->scales_ptr = reinterpret_cast<const float *>(base + scale_off);
+    w->lut_i8_u16_ptr = i8_bytes ? reinterpret_cast<const uint16_t *>(base + i8_off) : nullptr;
     w->lut_shift = precise.shift;
     w->lut_mask = precise.mask;
     return FTQ_OK;
@@ -868,6 +903,7 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
         w->payload_ptr = reinterpret_cast<const uint8_t *>(sp->payload);
     }
 
+    std::unique_ptr<float[]> h_sc32;
     /* Scales: borrow directly if FP32, or convert tiny FP16 scales into FP32 sidecar. */
     if (fmt->scale_kind == FTQ_SCALE_FP32) {
         if (copy_to_owned) {
@@ -880,19 +916,26 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
         }
     } else {
         std::unique_ptr<uint16_t[]> h_sc16(new(std::nothrow) uint16_t[w->pr]);
-        std::unique_ptr<float[]> h_sc32(new(std::nothrow) float[w->pr]);
+        h_sc32.reset(new(std::nothrow) float[w->pr]);
         if (!h_sc16 || !h_sc32) return FTQ_ERROR_OUT_OF_MEMORY;
+        if (sp->host_scales) {
+            std::memcpy(h_sc16.get(), sp->host_scales, size_t(need_scales));
+        } else {
 #ifdef FTQ_TEST_COUNTERS
-        ftq_test_add(FTQ_TEST_DOWNLOAD, need_scales);
+            ftq_test_add(FTQ_TEST_DOWNLOAD, need_scales);
 #endif
-        FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_sc16.get(), sp->scales, size_t(need_scales), cudaMemcpyDeviceToHost));
+            FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_sc16.get(), sp->scales, size_t(need_scales), cudaMemcpyDeviceToHost));
+        }
         for (unsigned r = 0; r < w->pr; ++r) {
             float sc = ftq_internal::fp16_to_fp32(h_sc16[r]);
             if (!std::isfinite(sc) || sc < 0.0f) return FTQ_ERROR_CORRUPT;
             h_sc32[r] = sc;
         }
-        FTQ_RETURN_IF_ERROR(w->scales.upload(h_sc32.get(), w->pr));
-        w->scales_ptr = w->scales.p;
+        if (!(fmt->flags & FTQ_FLAG_CUSTOM_LUT)) {
+            FTQ_RETURN_IF_ERROR(w->scales.upload(h_sc32.get(), w->pr));
+            w->scales_ptr = w->scales.p;
+            h_sc32.reset();
+        }
     }
 
     /* LUT sidecars (tiny: <= 8 KB): resolve built-in or copy custom LUT from device. */
@@ -906,10 +949,14 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
             return FTQ_ERROR_CORRUPT;
         h_lut_buf.reset(new(std::nothrow) uint8_t[lb]);
         if (!h_lut_buf) return FTQ_ERROR_OUT_OF_MEMORY;
+        if (sp->host_lut) {
+            std::memcpy(h_lut_buf.get(), sp->host_lut, lb);
+        } else {
 #ifdef FTQ_TEST_COUNTERS
-        ftq_test_add(FTQ_TEST_DOWNLOAD, lb);
+            ftq_test_add(FTQ_TEST_DOWNLOAD, lb);
 #endif
-        FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_lut_buf.get(), sp->custom_lut, lb, cudaMemcpyDeviceToHost));
+            FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_lut_buf.get(), sp->custom_lut, lb, cudaMemcpyDeviceToHost));
+        }
         FTQ_RETURN_IF_ERROR(validate_custom_lut_host(fmt->lut_kind, h_lut_buf.get(), lb));
         h_lut_ptr = h_lut_buf.get();
         ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, h_lut_ptr, precise, fmt->lut_id, fmt->lut_version);
@@ -923,7 +970,8 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
         }
     }
     w->fp16_mma_safe = row_tile ? false : check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
-    FTQ_RETURN_IF_ERROR(populate_tensor_luts(ctx, fmt, h_lut_ptr, precise, w.get()));
+    const bool shared_fence = sp->host_scales && (fmt->flags & FTQ_FLAG_CUSTOM_LUT);
+    FTQ_RETURN_IF_ERROR(populate_tensor_luts(ctx, fmt, h_lut_ptr, precise, w.get(), h_sc32.get(), shared_fence));
     w->may_have_i8_grid_overflow = false;
     w->has_actual_i8_overflow = false;
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
@@ -954,11 +1002,15 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
             (sp->signs_in_bytes != size_t(FTQ_BUF_UNSIZED) && sp->signs_in_bytes != need_si))
             return FTQ_ERROR_CORRUPT;
         w->h_signs_in.resize(size_t(need_si));
+        if (sp->host_signs_in) {
+            std::memcpy(w->h_signs_in.data(), sp->host_signs_in, size_t(need_si));
+        } else {
 #ifdef FTQ_TEST_COUNTERS
-        ftq_test_add(FTQ_TEST_DOWNLOAD, need_si);
+            ftq_test_add(FTQ_TEST_DOWNLOAD, need_si);
 #endif
-        FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(w->h_signs_in.data(), sp->signs_in, size_t(need_si),
-                                            cudaMemcpyDeviceToHost));
+            FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(w->h_signs_in.data(), sp->signs_in, size_t(need_si),
+                                                cudaMemcpyDeviceToHost));
+        }
         if (copy_to_owned) {
             FTQ_RETURN_IF_ERROR(w->signs_in.alloc(size_t(need_si)));
             FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(w->signs_in.p, sp->signs_in, size_t(need_si),
@@ -987,13 +1039,16 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
         FTQ_RETURN_IF_ERROR(probe_actual_i8_overflow(*w, &w->has_actual_i8_overflow));
     }
 #endif
-    FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
+    if (!shared_fence) {
+        FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
+        if (sp->host_scales) FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
+    }
     *out = w.release();
     return FTQ_OK;
 }
 
 ftq_status cuda_tensor_from_device_blob(::ftq_cuda_ctx *ctx, const void *d_blob, size_t blob_bytes,
-                                        const void *host_hdr64, bool verify_crc, bool copy_to_owned,
+                                        const void *host_hdr64, bool verify_crc, bool copy_to_owned, bool mirror,
                                         ::ftq_cuda_tensor **out) {
     if (!out) return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
@@ -1054,6 +1109,16 @@ ftq_status cuda_tensor_from_device_blob(::ftq_cuda_ctx *ctx, const void *d_blob,
     }
 
     CudaDeviceSpans sp{};
+    if (mirror) {
+        if (lay.fmt.flags & (FTQ_FLAG_VAR_RATE | FTQ_FLAG_ROW_TILE)) return FTQ_ERROR_UNSUPPORTED;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+        FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
+#endif
+        if (lay.blob_bytes != blob_bytes) return FTQ_ERROR_INVALID_ARG;
+        sp.host_scales = hdr + lay.scales_offset;
+        if (lay.lut_bytes) sp.host_lut = hdr + lay.lut_offset;
+        if (lay.signs_in_bytes) sp.host_signs_in = hdr + lay.signs_in_offset;
+    }
     sp.payload = effective_blob + lay.payload_offset;
     sp.payload_bytes = size_t(lay.payload_bytes);
     sp.scales = effective_blob + lay.scales_offset;
@@ -1150,7 +1215,7 @@ ftq_status cuda_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *desc,
     if (!c || !desc || !out_w_impl || !out_info) return FTQ_ERROR_INVALID_ARG;
     *out_w_impl = nullptr;
     constexpr uint32_t kKnownFlags =
-        FTQ_BIND_VERIFY_CRC | FTQ_BIND_COPY | FTQ_BIND_FROM_SECTIONS | FTQ_BIND_FROM_HOST_TENSOR;
+        FTQ_BIND_VERIFY_CRC | FTQ_BIND_COPY | FTQ_BIND_FROM_SECTIONS | FTQ_BIND_FROM_HOST_TENSOR | FTQ_BIND_CUDA_HOST_MIRROR;
     if ((desc->flags & ~kKnownFlags) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if ((desc->flags & FTQ_BIND_FROM_HOST_TENSOR) && (desc->flags & FTQ_BIND_FROM_SECTIONS)) {
         return FTQ_ERROR_INVALID_ARG;
@@ -1206,7 +1271,7 @@ ftq_status cuda_weight_bind_cb(void *ctx_impl, const ftq_weight_bind_desc *desc,
             : size_t(desc->blob.size);
         st = cuda_tensor_from_device_blob(
             c, cuda_buf_ptr<const void>(desc->blob), blob_sz,
-            desc->host_hdr64, verify_crc, copy_bufs, &w);
+            desc->host_hdr64, verify_crc, copy_bufs, (desc->flags & FTQ_BIND_CUDA_HOST_MIRROR) != 0u, &w);
     }
     if (st != FTQ_OK || !w) return (st != FTQ_OK) ? st : FTQ_ERROR_BACKEND;
     fill_weight_info_cuda(w, desc->generation, out_info);

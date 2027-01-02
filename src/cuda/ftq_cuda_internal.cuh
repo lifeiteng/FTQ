@@ -2363,9 +2363,7 @@ struct ftq_cuda_tensor {
     ftq_cuda_internal::Buffer<uint8_t> owned_blob, owned_row_meta;
     std::vector<uint8_t> h_signs_in;
     ftq_cuda_internal::Buffer<float> scales;
-    ftq_cuda_internal::Buffer<float2> precise;
-    ftq_cuda_internal::Buffer<uint32_t> lut_h2;
-    ftq_cuda_internal::Buffer<uint16_t> lut_i8_u16;
+    ftq_cuda_internal::Buffer<uint8_t> packed_metadata;
     ftq_cuda_internal::Buffer<float> i8_logical_scales, i8_logical_inv;
     ftq_cuda_internal::Buffer<float> i8_padded_scales, i8_padded_inv;
     /* Effective device pointers (either owned Buffer::p or caller-borrowed device pointers). */
@@ -2435,6 +2433,9 @@ struct ftq_cuda_moe_bundle {
 namespace ftq_cuda_internal {
 
 struct CudaDeviceSpans {
+    const uint8_t *host_scales = nullptr;
+    const uint8_t *host_lut = nullptr;
+    const uint8_t *host_signs_in = nullptr;
     const void *payload = nullptr;
     size_t payload_bytes = 0;
     size_t tile_row_pitch_bytes = 0;
@@ -2669,7 +2670,7 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt,
                                         const CudaDeviceSpans *spans, bool copy_to_owned,
                                         ::ftq_cuda_tensor **out);
 ftq_status cuda_tensor_from_device_blob(::ftq_cuda_ctx *ctx, const void *d_blob, size_t blob_bytes,
-                                        const void *host_hdr64, bool verify_crc, bool copy_to_owned,
+                                        const void *host_hdr64, bool verify_crc, bool copy_to_owned, bool mirror,
                                         ::ftq_cuda_tensor **out);
 void cuda_tensor_destroy(::ftq_cuda_tensor *w);
 void fill_weight_info_cuda(const ::ftq_cuda_tensor *w, uint64_t generation, ftq_weight_info *out);

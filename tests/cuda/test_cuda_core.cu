@@ -153,6 +153,33 @@ static int run_cuda_basic_and_zero_copy() {
                          FTQ_BIND_VERIFY_CRC, &ct_blob) == FTQ_OK,
            "ftq_weight_bind(FROM_BLOB + VERIFY_CRC)");
 
+    // Full upload mirrors are opt-in. Never treat a header-only binding as a mirror.
+    {
+        const auto *dev = d_blob_base + kBlobOff;
+        const uint32_t mirror = FTQ_BIND_CUDA_HOST_MIRROR;
+        ftq_weight *view = nullptr;
+        CCHECK(bind_dev_blob(ctx, dev, blob_bytes, nullptr, mirror, &view) == FTQ_ERROR_INVALID_ARG,
+               "mirror requires a host blob");
+        CCHECK(bind_dev_blob(ctx, dev, FTQ_BUF_UNSIZED, blob.data(), mirror, &view) == FTQ_ERROR_INVALID_ARG,
+               "mirror requires a bounded device blob");
+        CCHECK(bind_dev_blob(ctx, dev, blob_bytes, blob.data(), mirror | FTQ_BIND_COPY, &view) == FTQ_ERROR_INVALID_ARG,
+               "mirror cannot be combined with copy");
+#ifdef FTQ_TEST_COUNTERS
+        const ftq_test_snapshot cold;
+#endif
+        CCHECK(bind_dev_blob(ctx, dev, blob_bytes, blob.data(), mirror, &view) == FTQ_OK, "mirror bind");
+#ifdef FTQ_TEST_COUNTERS
+        CCHECK(cold.delta(FTQ_TEST_DOWNLOAD) == 0 && cold.delta(FTQ_TEST_BIND) == 1, "no metadata readback");
+#endif
+        std::vector<float> ref(R * C), got(R * C);
+        CCHECK(cuda_decode_f32_host(ctx, ct_blob, R, C, ref.data(), FTQ_DOMAIN_STORED, FTQ_DECODE_KEEP_ROTATED) == FTQ_OK,
+               "decode reference");
+        CCHECK(cuda_decode_f32_host(ctx, view, R, C, got.data(), FTQ_DOMAIN_STORED, FTQ_DECODE_KEEP_ROTATED) == FTQ_OK,
+               "decode mirror");
+        CCHECK(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0, "mirror decode parity");
+        ftq_weight_destroy(view);
+    }
+
     /* 1b. Test FROM_BLOB without host_hdr64 (device D2H 64B header fallback) and FTQ_BIND_COPY */
     {
         uint8_t *d_tmp_blob = nullptr;

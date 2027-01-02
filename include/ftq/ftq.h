@@ -277,6 +277,11 @@ static inline void ftq_encode_opts_init(ftq_encode_opts *opts) {
 #define FTQ_BIND_COPY             (1u << 1)
 #define FTQ_BIND_FROM_SECTIONS    (1u << 2)
 #define FTQ_BIND_FROM_HOST_TENSOR (1u << 3)
+/* CUDA fixed-rate blobs only, exclusive of other flags. host_hdr64 points to
+ * a complete byte-identical host mirror of the sized device blob for the
+ * duration of bind. The device blob remains borrowed. Its upload may be
+ * pending on cudaStreamPerThread, which is synchronized on success. */
+#define FTQ_BIND_CUDA_HOST_MIRROR (1u << 4)
 
 typedef struct ftq_sections {
     uint32_t struct_size;
