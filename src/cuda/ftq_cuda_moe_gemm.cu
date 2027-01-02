@@ -2288,7 +2288,22 @@ static ftq_status validate_moe_routed_op(
         size_t base_prefill = 0u, y_rot_pf = 0u;
         if (!align256_size(n_pairs * size_t(tbl->pc_max) * sizeof(float), &base_prefill)) return FTQ_ERROR_BAD_SHAPE;
         if (tbl->has_rot_out && !align256_size(n_pairs * size_t(tbl->pr_max) * sizeof(float), &y_rot_pf)) return FTQ_ERROR_BAD_SHAPE;
-        est_ws += base_prefill + y_rot_pf + 65536u;
+        // Bound the planner for both pair arrays, the smallest tile and large-slot scans.
+        const size_t slots = tbl->max_slots;
+        const size_t tiles = std::min(n_pairs, n_pairs / 16 + std::min(slots, n_pairs));
+        size_t planner = 0;
+        auto reserve = [&](size_t count, size_t width) {
+            size_t bytes;
+            return ftq_internal::safe_mul_size(count, width, &bytes) && align256_size(bytes, &bytes) &&
+                   ftq_internal::safe_add_size(planner, bytes, &planner);
+        };
+        if (!reserve(8, sizeof(uint32_t)) || !reserve(slots, 1) ||
+            !reserve(n_pairs, sizeof(uint32_t)) || !reserve(n_pairs, sizeof(uint32_t)) ||
+            !reserve(tiles, sizeof(MoeTileDesc)) || (slots > 1024 && !reserve(slots, 3 * sizeof(uint32_t))) ||
+            !ftq_internal::safe_add_size(est_ws, base_prefill, &est_ws) ||
+            !ftq_internal::safe_add_size(est_ws, y_rot_pf, &est_ws) ||
+            !ftq_internal::safe_add_size(est_ws, std::max<size_t>(planner, 65536), &est_ws))
+            return FTQ_ERROR_BAD_SHAPE;
         // Rotated FP32 activations can occupy all of base_prefill. The
         // quantized rows and their scales must coexist with that buffer.
         auto add_rotated_w8 = [&](const ::ftq_cuda_moe_table *mt) -> ftq_status {
