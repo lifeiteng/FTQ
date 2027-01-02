@@ -1280,6 +1280,27 @@ static __device__ __forceinline__ void load_tile_pair_coalesced(
         }
         return;
     }
+#if __CUDA_ARCH__ == 860
+    // Ampere can issue a separate sector-aligned load for each half warp.
+    // Fetch the fine plane directly, keeping just the predecessor shuffle.
+    if constexpr (NC_STATIC == 32 && (FB_STATIC == 1 || FB_STATIC == 2)) {
+        constexpr unsigned words = 16u + 8u * FB_STATIC;
+        const uint32_t *tile = base + size_t(first + (lane >> 4)) * words;
+        const uint32_t curr = tile[r];
+        planes = Planes{};
+        if constexpr (FB_STATIC == 1) {
+            planes.one = (tile[16u + (r >> 1)] >> ((r & 1u) * 16u)) & 0xffffu;
+        } else {
+            planes.two = tile[16u + r];
+        }
+        const uint32_t prev = __shfl_sync(full, curr, (lane & 16u) | ((r - 1u) & 15u));
+        #pragma unroll
+        for (unsigned i = 0; i < 8u; ++i) {
+            states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+        }
+        return;
+    }
+#endif
     if constexpr (NC_STATIC == 32 && FB_STATIC == 1) {
         const uint32_t *pair_w = base + size_t(first) * 24u;
         const uint32_t v0 = pair_w[lane];
