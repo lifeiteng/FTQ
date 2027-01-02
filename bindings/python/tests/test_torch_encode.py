@@ -29,6 +29,13 @@ class TorchEncodeTests(unittest.TestCase):
                 mse = np.mean((t.decode().astype(np.float64) - w) ** 2, axis=1)
                 self.assertLess(mse[0], 4 * np.median(mse))
 
+    def test_wide_peak(self):
+        rng = np.random.default_rng(34)
+        w = rng.standard_normal((16, 512), dtype=np.float32)
+        w[9, 315] = 8.0
+        t = ftq.encode_torch(torch.from_numpy(w).to(self.device), bpw=8, refine_iters=3)
+        self.assertLess(abs(t.decode()[9, 315] - 8.0), 0.1)
+
     @classmethod
     def setUpClass(cls):
         if torch.cuda.is_available():

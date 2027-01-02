@@ -864,7 +864,8 @@ def encode_torch(
         recon, codes = _quant_fine_torch(coarse, y, fb, step, use_i8_lut, qc)
         return coarse, recon, codes
 
-    def encode_tiles_chunked(y_tiles: torch.Tensor, w_tiles: torch.Tensor, cur_delta: float):
+    def encode_tiles_chunked(y_tiles: torch.Tensor, w_tiles: torch.Tensor, cur_delta: float,
+                             band_scales: torch.Tensor):
         total = y_tiles.shape[0]
         all_states = torch.empty((total, n_pairs), dtype=torch.int32, device=dev)
         cuts = final_cuts if it + 1 == iters else 1
@@ -876,7 +877,7 @@ def encode_torch(
                 # contains tiles_per_row consecutive tiles per row group.
                 per_group = tiles_per_row if U_ldlq is None else 1
                 groups = torch.arange(start, stop, device=dev) // per_group
-                scales = row_scales.view(tile_rows, -1)[groups].unsqueeze(-1)
+                scales = band_scales.reshape(-1, 1 if row_tile else 16)[groups].unsqueeze(-1)
             for cut in range(cuts):
                 # Fresh-bit widths repeat every eight pairs at all rates.
                 offset = cut * (n_pairs // cuts)
@@ -926,12 +927,12 @@ def encode_torch(
             if row_tile:
                 y_tiles = y_full.reshape(pr, tiles_per_row, 128).reshape(-1, 128)
                 w_tiles = w_mat.reshape(pr, tiles_per_row, 128).reshape(-1, 128)
-                st_all, coarse_all, recon_all, u_all = encode_tiles_chunked(y_tiles, w_tiles, delta)
+                st_all, coarse_all, recon_all, u_all = encode_tiles_chunked(y_tiles, w_tiles, delta, row_scales)
                 W_recon = recon_all.reshape(pr, tiles_per_row, 128).reshape(pr, pc)
             else:
                 y_tiles = y_full.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
                 w_tiles = w_mat.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
-                st_all, coarse_all, recon_all, u_all = encode_tiles_chunked(y_tiles, w_tiles, delta)
+                st_all, coarse_all, recon_all, u_all = encode_tiles_chunked(y_tiles, w_tiles, delta, row_scales)
                 W_recon = recon_all.reshape(tile_rows, tiles_per_row, 16, 16).permute(0, 2, 1, 3).reshape(pr, pc)
             W_target_ref = stored_weights
             final_states = st_all
@@ -951,7 +952,7 @@ def encode_torch(
                 c0, c1 = tc * tile_col_dim, (tc + 1) * tile_col_dim
                 y_strip = normalize_rows(W_work_ord[:, p0:p1]).reshape(tile_rows, tile_elems)
                 w_strip = w_mat[:, c0:c1].reshape(tile_rows, tile_elems)
-                st_s, c_s, rec_s, u_s = encode_tiles_chunked(y_strip, w_strip, delta)
+                st_s, c_s, rec_s, u_s = encode_tiles_chunked(y_strip, w_strip, delta, row_scales)
                 st_grid[:, tc, :] = st_s
                 if u_grid is not None:
                     u_grid[:, tc, :] = u_s
@@ -994,6 +995,37 @@ def encode_torch(
                 if dden > 1e-12 and dnum > 0.0:
                     nd = max(0.50 * def_delta, min(2.00 * def_delta, dnum / dden))
                     delta = _snap_int8_fine_delta(nd) if use_i8_lut else nd
+
+    # A single clipped peak barely affects a wide row's least-squares fit.
+    # Retry only affected bands, accepting a complete band (including codes
+    # and scales) only if the physical weighted reconstruction improves.
+    if U_ldlq is None and not row_tile and tiles_per_row > 16 and iters > 2:
+        loss = ((stored_weights - W_recon * row_scales[:, None]) * w_mat.sqrt()).square()
+        peak = torch.where(w_mat > 0, stored_weights.abs(), 0.0).amax(dim=1)
+        span = lut_max + 0.5 * ((1 << fb) - 1) * delta
+        wider = 1.125 * (peak / span)
+        if scale_kind == FTQ_SCALE_FP16:
+            wider = wider.clamp(max=65504.0).half().float()
+        retry = (loss.amax(dim=1) > 0.25 * loss.sum(dim=1)) & (wider > row_scales) & wider.isfinite()
+        bands = retry.view(-1, 16).any(dim=1).nonzero().flatten()
+        if bands.numel():
+            trial = torch.where(retry, wider, row_scales).view(-1, 16)[bands]
+            target = stored_weights.view(-1, 16, pc)[bands]
+            weights = w_mat.reshape(-1, 16, pc)[bands]
+            norm = target / torch.where(trial > 0, trial, 1.0).unsqueeze(-1)
+
+            def tiled(x):
+                return x.reshape(-1, 16, tiles_per_row, 16).transpose(1, 2).reshape(-1, 256)
+
+            states, _, rec, codes = encode_tiles_chunked(tiled(norm), tiled(weights), delta, trial)
+            rec = rec.reshape(-1, tiles_per_row, 16, 16).transpose(1, 2).reshape_as(target)
+            new_loss = ((target - rec * trial.unsqueeze(-1)) * weights.sqrt()).square().sum((1, 2))
+            take = new_loss < loss.view(-1, 16, pc)[bands].sum((1, 2))
+            ids = bands[take]
+            row_scales.view(-1, 16)[ids] = trial[take]
+            final_states.view(tile_rows, -1)[ids] = states.reshape(len(bands), -1)[take]
+            if final_u is not None:
+                final_u.view(tile_rows, -1)[ids] = codes.reshape(len(bands), -1)[take]
 
     # Pack tiles into exact FTQ1 wire layout
     states_np = final_states.cpu().numpy()
