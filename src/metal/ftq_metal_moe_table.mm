@@ -333,6 +333,7 @@ static ftq_status build_static_pt_moe_part(
         if (!tbl->pt_sidecar_pool || !tbl->pt_sidecar_row_scales_pool) return FTQ_ERROR_OUT_OF_MEMORY;
     }
 
+    if (ftq_status status = ensure_pt_pipelines(c); status != FTQ_OK) return status;
     *out_table = std::move(tbl);
     return FTQ_OK;
     } catch (const std::bad_alloc &) {
@@ -917,6 +918,7 @@ static ftq_status build_dynamic_pt_moe_part(
             std::memset(tbl->pt_sidecar_row_scales_pool.contents, 0, total_rscales_bytes);
         }
 
+        if (ftq_status status = ensure_pt_pipelines(c); status != FTQ_OK) return status;
         *out_table = std::move(tbl);
         return FTQ_OK;
     }

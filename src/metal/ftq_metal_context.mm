@@ -89,6 +89,56 @@ Pipeline pipeline(ftq_metal_ctx *c, id<MTLLibrary> library, NSString *name, MTLF
     return ftq_metal_bridge::archive_pipeline(archive_for_library(c, library), c->device, library, name, constants, 0u);
 }
 
+// Publish passthrough pipelines before the first corresponding weight or
+// expert table escapes. Ordinary trellis contexts never need this family.
+ftq_status ensure_pt_pipelines(ftq_metal_ctx *c) {
+    std::call_once(c->ptOnce, [c] {
+        c->ptDecodeF32 = pipeline(c, c->librarySafe, @"pt_decode_f32");
+        c->ptDecodeF16 = pipeline(c, c->librarySafe, @"pt_decode_f16");
+        c->ptDecodeI8 = pipeline(c, c->librarySafe, @"pt_decode_i8");
+        c->ptGetRowsF32 = pipeline(c, c->librarySafe, @"pt_get_rows_f32");
+        c->ptGemvF32 = pipeline(c, c->librarySafe, @"pt_gemv_f32");
+        c->ptGemvF16Io = pipeline(c, c->librarySafe, @"pt_gemv_f16_io");
+        c->ptGemmF32Batched = pipeline(c, c->librarySafe, @"pt_gemm_f32_batched");
+        c->ptMoeRouteMapTiles = pipeline(c, c->libraryFast, @"pt_moe_route_map_tiles");
+        c->ptMoeHistPairs = pipeline(c, c->libraryFast, @"pt_moe_hist_pairs");
+        c->ptMoeScatterPairs = pipeline(c, c->libraryFast, @"pt_moe_scatter_pairs");
+        c->ptMoeZeroMissingF32 = pipeline(c, c->libraryFast, @"pt_moe_zero_missing_f32");
+        c->ptMoePrepSortedF16 = pipeline(c, c->librarySafe, @"pt_moe_prep_sorted_f16");
+        c->ptMoePrepSortedI8 = pipeline(c, c->librarySafe, @"pt_moe_prep_sorted_i8");
+        c->ptMoeGemvF32 = pipeline(c, c->librarySafe, @"pt_moe_gemv_f32");
+        c->ptMoeWeightedReduceF32 = pipeline(c, c->librarySafe, @"pt_moe_weighted_reduce_f32");
+        if (c->hasTensor) {
+            auto load_pt_t = [&](NSString *nm) -> Pipeline {
+                Pipeline p = pipeline(c, c->libraryTensor, nm);
+                if (p && (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128)) p = nil;
+                return p;
+            };
+            c->ptGemmF16TensorK32 = load_pt_t(@"pt_gemm_f16_tensor_k32");
+            c->ptGemmF16TensorFp8F1 = load_pt_t(@"pt_gemm_f16_tensor_fp8_f1");
+            c->ptGemmF16TensorFp8F4 = load_pt_t(@"pt_gemm_f16_tensor_fp8_f4");
+            c->ptGemmF16TensorMxfp4F1 = load_pt_t(@"pt_gemm_f16_tensor_mxfp4_f1");
+            c->ptGemmF16TensorNvfp4K16 = load_pt_t(@"pt_gemm_f16_tensor_nvfp4_k16");
+            c->ptMoeGroupedF16TensorK32 = load_pt_t(@"pt_moe_grouped_f16_tensor_k32");
+            c->ptMoeGroupedF16TensorNvfp4K16 = load_pt_t(@"pt_moe_grouped_f16_tensor_nvfp4_k16");
+            if (c->isApple10) {
+                c->ptGemmW8A8Mxfp4Tensor = load_pt_t(@"pt_gemm_w8a8_mxfp4_tensor");
+                c->ptGemmW8A8Nvfp4Tensor = load_pt_t(@"pt_gemm_w8a8_nvfp4_tensor");
+                c->ptMoeGroupedW8A8Mxfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_mxfp4_tensor");
+                c->ptMoeGroupedW8A8Nvfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_nvfp4_tensor");
+            }
+        }
+        ftq_metal_bridge::ctx_flush_archives(c);
+    });
+    if (!c->ptDecodeF32 || !c->ptDecodeF16 || !c->ptDecodeI8 || !c->ptGetRowsF32 ||
+        !c->ptGemvF32 || !c->ptGemvF16Io || !c->ptGemmF32Batched ||
+        !c->ptMoeRouteMapTiles || !c->ptMoeHistPairs || !c->ptMoeScatterPairs ||
+        !c->ptMoeZeroMissingF32 || !c->ptMoePrepSortedF16 || !c->ptMoePrepSortedI8 ||
+        !c->ptMoeGemvF32 || !c->ptMoeWeightedReduceF32)
+        return FTQ_ERROR_BACKEND;
+    return FTQ_OK;
+}
+
 Buffer allocate(ftq_metal_ctx *c, size_t bytes, const void *source) {
     if (!bytes || bytes > c->device.maxBufferLength)
         return nil;
@@ -847,27 +897,11 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
                 if (groupedT && groupedT.threadExecutionWidth == 32 && groupedT.maxTotalThreadsPerThreadgroup >= 128) {
                     c->libraryTensor = tLib;
                     c->moeGroupedF16Tensor = groupedT;
-                    auto load_pt_t = [&](NSString *nm) -> Pipeline {
-                        Pipeline p = pipeline(c.get(), tLib, nm);
-                        if (p && (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128)) p = nil;
-                        return p;
-                    };
-                    c->ptGemmF16TensorK32 = load_pt_t(@"pt_gemm_f16_tensor_k32");
-                    c->ptGemmF16TensorFp8F1 = load_pt_t(@"pt_gemm_f16_tensor_fp8_f1");
-                    c->ptGemmF16TensorFp8F4 = load_pt_t(@"pt_gemm_f16_tensor_fp8_f4");
-                    c->ptGemmF16TensorMxfp4F1 = load_pt_t(@"pt_gemm_f16_tensor_mxfp4_f1");
-                    c->ptGemmF16TensorNvfp4K16 = load_pt_t(@"pt_gemm_f16_tensor_nvfp4_k16");
-                    c->ptMoeGroupedF16TensorK32 = load_pt_t(@"pt_moe_grouped_f16_tensor_k32");
-                    c->ptMoeGroupedF16TensorNvfp4K16 = load_pt_t(@"pt_moe_grouped_f16_tensor_nvfp4_k16");
                     if (c->isApple10) {
                         Pipeline groupedW8 = pipeline(c.get(), tLib, @"moe_grouped_w8a8_tensor");
                         if (groupedW8 && groupedW8.threadExecutionWidth == 32 &&
                             groupedW8.maxTotalThreadsPerThreadgroup >= 128)
                             c->moeGroupedW8A8Tensor = groupedW8;
-                        c->ptGemmW8A8Mxfp4Tensor = load_pt_t(@"pt_gemm_w8a8_mxfp4_tensor");
-                        c->ptGemmW8A8Nvfp4Tensor = load_pt_t(@"pt_gemm_w8a8_nvfp4_tensor");
-                        c->ptMoeGroupedW8A8Mxfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_mxfp4_tensor");
-                        c->ptMoeGroupedW8A8Nvfp4Tensor = load_pt_t(@"pt_moe_grouped_w8a8_nvfp4_tensor");
                     }
                     c->hasTensor = true;
 
@@ -949,23 +983,8 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
         c->decodeRow128F16 = pipeline(c.get(), c->librarySafe, @"decode_row128_f16");
         c->getRowsRow128F32 = pipeline(c.get(), c->librarySafe, @"get_rows_row128_f32");
         c->getRowsTile16F32 = pipeline(c.get(), c->librarySafe, @"get_rows_tile16_f32");
-        c->ptDecodeF32 = pipeline(c.get(), c->librarySafe, @"pt_decode_f32");
-        c->ptDecodeF16 = pipeline(c.get(), c->librarySafe, @"pt_decode_f16");
-        c->ptDecodeI8 = pipeline(c.get(), c->librarySafe, @"pt_decode_i8");
-        c->ptGetRowsF32 = pipeline(c.get(), c->librarySafe, @"pt_get_rows_f32");
         c->f16Copy1d = pipeline(c.get(), c->librarySafe, @"f16_copy_1d");
         c->f32CopyMoeX = pipeline(c.get(), c->librarySafe, @"f32_copy_moe_x");
-        c->ptGemvF32 = pipeline(c.get(), c->librarySafe, @"pt_gemv_f32");
-        c->ptGemvF16Io = pipeline(c.get(), c->librarySafe, @"pt_gemv_f16_io");
-        c->ptGemmF32Batched = pipeline(c.get(), c->librarySafe, @"pt_gemm_f32_batched");
-        c->ptMoeRouteMapTiles = pipeline(c.get(), c->libraryFast, @"pt_moe_route_map_tiles");
-        c->ptMoeHistPairs = pipeline(c.get(), c->libraryFast, @"pt_moe_hist_pairs");
-        c->ptMoeScatterPairs = pipeline(c.get(), c->libraryFast, @"pt_moe_scatter_pairs");
-        c->ptMoeZeroMissingF32 = pipeline(c.get(), c->libraryFast, @"pt_moe_zero_missing_f32");
-        c->ptMoePrepSortedF16 = pipeline(c.get(), c->librarySafe, @"pt_moe_prep_sorted_f16");
-        c->ptMoePrepSortedI8 = pipeline(c.get(), c->librarySafe, @"pt_moe_prep_sorted_i8");
-        c->ptMoeGemvF32 = pipeline(c.get(), c->librarySafe, @"pt_moe_gemv_f32");
-        c->ptMoeWeightedReduceF32 = pipeline(c.get(), c->librarySafe, @"pt_moe_weighted_reduce_f32");
         if (c->f32StridedPadScaleF16Batch && (c->f32StridedPadScaleF16Batch.threadExecutionWidth != 32 ||
                                               c->f32StridedPadScaleF16Batch.maxTotalThreadsPerThreadgroup < 128))
             c->f32StridedPadScaleF16Batch = nil;
@@ -993,12 +1012,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             !c->moeZeroU32 || !c->moeHistPairs || !c->moeScanEmitTiles || !c->moeScatterPairs || !c->moeRouteMapTiles ||
             !c->moePrepSortedF16 || !c->moeZeroMissingF32 || !c->moeGroupedF16Mma || !c->moeFwhtPostSortedF32 ||
             !c->decodeRow128F32 || !c->decodeRow128F16 || !c->getRowsRow128F32 || !c->getRowsTile16F32 ||
-            !c->ptDecodeF32 || !c->ptDecodeF16 || !c->ptDecodeI8 || !c->ptGetRowsF32 ||
-            !c->f16Copy1d || !c->f32CopyMoeX ||
-            !c->ptGemvF32 || !c->ptGemvF16Io || !c->ptGemmF32Batched ||
-            !c->ptMoeRouteMapTiles || !c->ptMoeHistPairs || !c->ptMoeScatterPairs ||
-            !c->ptMoeZeroMissingF32 || !c->ptMoePrepSortedF16 || !c->ptMoePrepSortedI8 ||
-            !c->ptMoeGemvF32 || !c->ptMoeWeightedReduceF32
+            !c->f16Copy1d || !c->f32CopyMoeX
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
             || !c->checkI8ActualOverflow
 #endif
@@ -1117,7 +1131,7 @@ static ftq_status populate_pt_tensor(ftq_metal_ctx *c, ftq_metal_tensor *w, cons
 
     w->fp16_mma_safe = pm.pt_fp16_safe;
     w->w8a8_eligible = pm.pt_exact_i8 || (pm.pt_approx_w8a8 && kMetalPtEnableNvfp4ApproxW8A8);
-    return FTQ_OK;
+    return ensure_pt_pipelines(c);
 }
 
 static ftq_status create_metal_tensor_from_host(ftq_metal_ctx *c, const ftq_tensor *t,

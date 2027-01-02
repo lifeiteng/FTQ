@@ -57,7 +57,7 @@ int RunWorker(const char *out_path) {
         }));
 #endif
     // The worker only submits dense operations. Watch the default (no archive)
-    // path for accidental construction of unrelated epilogue pipelines.
+    // path for accidental construction of unrelated passthrough or epilogue pipelines.
     if (!std::getenv("FTQ_METAL_CACHE")) {
         SEL create = @selector(newComputePipelineStateWithFunction:error:);
         Method method = class_getInstanceMethod(object_getClass(MTLCreateSystemDefaultDevice()), create);
@@ -66,8 +66,9 @@ int RunWorker(const char *out_path) {
         NewPipeline original = reinterpret_cast<NewPipeline>(method_getImplementation(method));
         method_setImplementation(method, imp_implementationWithBlock(
             ^id(id obj, id<MTLFunction> fn, NSError **error) __attribute__((ns_returns_retained)) {
-                if ([fn.name hasPrefix:@"ep_"] && ![fn.name hasPrefix:@"ep_dense_f32_m1_s"] &&
-                    ![fn.name isEqualToString:@"ep_dense_f32_m8"]) {
+                if ([fn.name hasPrefix:@"pt_"] ||
+                    ([fn.name hasPrefix:@"ep_"] && ![fn.name hasPrefix:@"ep_dense_f32_m1_s"] &&
+                     ![fn.name isEqualToString:@"ep_dense_f32_m8"])) {
                     std::fprintf(stderr, "unexpected dense pipeline: %s\n", fn.name.UTF8String);
                     std::exit(15);
                 }

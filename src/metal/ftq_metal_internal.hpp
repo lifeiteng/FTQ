@@ -392,6 +392,7 @@ struct ftq_metal_ctx {
     };
     std::vector<BuiltinLutBufEntry> builtin_luts;
     std::mutex lock;
+    std::once_flag ptOnce;
     std::shared_ptr<ftq_metal_internal::ScratchPool> scratch_pool;
     mutable std::atomic<const void *> epilogue_fast_ptr{nullptr};
     mutable id epilogue_state_owner;
@@ -587,6 +588,7 @@ FTQ_METAL_HIDDEN ftq_status metal_resolve_moe_check(const ftq_metal_ctx *c, cons
                                                     ftq_op_requirements *out_req);
 
 /* ---------- Shared helpers (defined in ftq_metal_context.mm) ---------- */
+FTQ_METAL_HIDDEN ftq_status ensure_pt_pipelines(ftq_metal_ctx *c);
 FTQ_METAL_HIDDEN Pipeline pipeline(ftq_metal_ctx *c, id<MTLLibrary> library, NSString *name,
                                    MTLFunctionConstantValues *constants = nil);
 
