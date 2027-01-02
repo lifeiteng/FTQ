@@ -224,7 +224,7 @@ static int test_rotated_decode(ftq_ctx *ctx, bool sweep) {
 
 int ftq_test_metal_suite(void) {
     if (const char *sec = std::getenv("FTQ_METAL_SECTION")) {
-        if (std::strcmp(sec, "15f") == 0) {
+        if (std::strcmp(sec, "15f") == 0 || std::strcmp(sec, "18b") == 0) {
             extern int ftq_test_metal_interop(void);
             CHECK(ftq_test_metal_interop() == 0, "Metal fast section gate");
             return 0;

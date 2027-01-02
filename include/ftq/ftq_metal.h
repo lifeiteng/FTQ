@@ -29,6 +29,9 @@
 extern "C" {
 #endif
 
+/* ftq_linear accepts FTQ_FLAG_ROW_TILE weights (F32 x/y, any batch, no epilogue). */
+#define FTQ_METAL_HAS_ROW_TILE_LINEAR 1u
+
 /* Create a Metal ftq_ctx (pass mtl_device == NULL for default system MTLDevice). */
 FTQ_METAL_API ftq_status ftq_ctx_create_metal(void *mtl_device, ftq_ctx **out_ctx);
 /* Borrow the underlying id<MTLDevice> (as void*) owned/retained by ctx (NULL if non-Metal ctx). */

@@ -443,6 +443,31 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     return FTQ_OK;
 }
 
+// Row-tile linear pipelines for one (nc, fine_bits, LUT size) key, cached next to the dense sets.
+static ftq_status specialize_row_tile(ftq_metal_ctx *c, ftq_metal_tensor *w) {
+    std::lock_guard<std::mutex> guard(c->lock);
+    NSNumber *key = @((1ull << 63) | (uint64_t(w->lutEntries) << 16) | (uint64_t(w->row_tile_nc) << 8) | w->row_tile_fb);
+    NSArray *pipelines = c->cache[key];
+    if (!pipelines) {
+        const uint32_t shift = (w->lutEntries == FTQ_LUT_FIB1024) ? 21u : 22u, mask = w->lutEntries - 1u;
+        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+        [v setConstantValue:&w->row_tile_nc type:MTLDataTypeUShort atIndex:0];
+        [v setConstantValue:&w->row_tile_fb type:MTLDataTypeUShort atIndex:1];
+        [v setConstantValue:&shift type:MTLDataTypeUInt atIndex:3];
+        [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
+        NSMutableArray *built = [NSMutableArray new];
+        for (NSString *name in @[ @"gemm_row128_f32_m1", @"gemm_row128_f32_m2", @"gemm_row128_f32_m4", @"gemm_row128_f32_m8" ]) {
+            Pipeline p = pipeline(c, c->libraryFast, name, v);
+            if (!p || p.threadExecutionWidth != 32u || p.maxTotalThreadsPerThreadgroup < 256u)
+                return FTQ_ERROR_UNSUPPORTED;
+            [built addObject:p];
+        }
+        c->cache[key] = pipelines = built;
+    }
+    for (unsigned i = 0u; i < 4u; ++i) w->gemm_row128[i] = pipelines[i];
+    return FTQ_OK;
+}
+
 ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const ftq_tensor &tv) {
     const uint32_t pr = w->pr, pc = w->pc;
     w->is_row_tile = (tv.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
@@ -572,11 +597,6 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
         w->lutE2M1 = hit->lutE2M1;
         w->lut32 = hit->lut32;
         w->lutI8 = hit->lutI8;
-        if (w->is_row_tile) {
-            w->fp16_mma_safe = false;
-            w->w8a8_eligible = false;
-            return FTQ_OK;
-        }
     } else {
         uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
         ftq_internal::resolve_lut_half2_u32(tv.fmt.lut_kind, tv.lut, lut_h2, &w->lutEntries,
@@ -599,11 +619,6 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
             pairs[2u * i] = lut.a[i];
             pairs[2u * i + 1u] = lut.b[i];
         }
-        if (w->is_row_tile) {
-            w->fp16_mma_safe = false;
-            w->w8a8_eligible = false;
-            return FTQ_OK;
-        }
         if (ftq_internal::is_lut_dyadic_i8_grid(tv.fmt.lut_kind)) {
             uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
             uint32_t i8_entries = 0u;
@@ -615,6 +630,12 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
                 if (!w->lutI8) return FTQ_ERROR_OUT_OF_MEMORY;
             }
         }
+    }
+    // Reached without holding c->lock: the specialization takes it again.
+    if (w->is_row_tile) {
+        w->fp16_mma_safe = false;
+        w->w8a8_eligible = false;
+        return specialize_row_tile(c, w);
     }
     w->fp16_mma_safe = check_fp16_mma_safe(lut, tile_row_rates, nr);
     w->w8a8_eligible = false;
@@ -1455,7 +1476,8 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
         return reject(FTQ_ERROR_UNSUPPORTED);
     }
     if (op->is_scattered != 0u || op->beta != 0.0f) return reject(FTQ_ERROR_UNSUPPORTED);
-    if (w->is_row_tile) return reject(FTQ_ERROR_UNSUPPORTED);
+    if (w->is_row_tile && (op->epilogue != nullptr || op->x_dtype != FTQ_DTYPE_F32 || op->y_dtype != FTQ_DTYPE_F32))
+        return reject(FTQ_ERROR_UNSUPPORTED);
     if (op->x_dtype != FTQ_DTYPE_I8 && op->act_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
     if (op->x_dtype != FTQ_DTYPE_BLOCK_I8 && op->act_block_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
     if (op->x_scales.handle != 0u && op->x_dtype != FTQ_DTYPE_I8) return reject(FTQ_ERROR_INVALID_ARG);
@@ -1604,6 +1626,8 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
         out_req->capturable = 0u;
         if (any_pt) {
             out_req->selected_path = pt_plan.selected_path;
+        } else if (w->is_row_tile) {
+            out_req->selected_path = FTQ_PATH_ROW_TILE;
         } else if (f16_gemv) {
             out_req->selected_path = ((op->prec_flags & FTQ_PREC_ALLOW_FP16) && w->gemv_f16_fast != nil &&
                                       !w->inSigns && !w->outSigns)

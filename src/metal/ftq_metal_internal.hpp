@@ -108,6 +108,17 @@ struct RowTileCfg {
 };
 static_assert(sizeof(RowTileCfg) == 48u);
 
+struct Row128LinearCfg {
+    uint32_t rows;
+    uint32_t tiles;
+    uint32_t tile_u16;
+    float    fine_delta;
+    uint64_t ld_x; /* in float pairs */
+    uint64_t ld_y; /* in floats */
+};
+static_assert(sizeof(Row128LinearCfg) == 32u);
+constexpr uint32_t kRow128RowsPerGroup = 128u; /* 8 simdgroups x kRow128RowsPerSg rows */
+
 struct alignas(16) I8RowParam {
     float dst_scale;
     float rscale;
@@ -393,6 +404,7 @@ struct ftq_metal_tensor {
     uint16_t row_tile_nc, row_tile_fb;
     uint32_t row_tile_bytes;
     float row_tile_delta;
+    ftq_metal_internal::Pipeline gemm_row128[4] = {nil, nil, nil, nil}; /* batch 1, 2, 4, 8 */
     size_t packed_payload_bytes;
     size_t payload_offset_bytes, inSignsOffset, outSignsOffset;
     uint8_t i8_grid_mode; /* i8_grid_none_eligible / i8_grid_all_eligible / i8_grid_mixed */

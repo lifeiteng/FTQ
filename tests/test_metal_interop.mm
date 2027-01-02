@@ -524,6 +524,80 @@ int test_borrowed_encoder_rebind(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
     return 0;
 }
 
+/* 18b. Dense F32 linear on ROW_TILE (selectable through FTQ_METAL_SECTION=18b) */
+int ep_run_section18b(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    ftq::ThreadPool pool(4);
+    const ftq_encode_opts fast_eo = fast_metal_encode_opts();
+    /* 18b. Dense F32 linear on ROW_TILE: every rate, batch 1..9, padded strides, unaligned x and aliased x/y */
+    {
+        double worst = 0.0;
+        uint32_t n_cases = 0u;
+        for (uint32_t shape = 0u; shape < 2u; ++shape) {
+            const uint32_t R = shape ? 133u : 7u, C = shape ? 384u : 200u;
+            std::vector<float> Wl((size_t)R * C);
+            for (size_t i = 0; i < Wl.size(); ++i)
+                Wl[i] = 0.35f * std::sin((float)(i * 17 + 5)) * (1.0f + 0.1f * (float)((i / C) % 9u));
+            for (uint32_t fl : {FTQ_FLAG_ROW_TILE, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128}) {
+                for (uint16_t q3 = 8u; q3 <= 64u; ++q3) {
+                    if (shape && (q3 % 4u) != 0u) continue;
+                    auto enc = ftq::encode_f32(Wl.data(), R, C, q3, fl, FTQ_QUALITY_FAST, &pool, &fast_eo);
+                    auto tv = enc.view();
+                    std::vector<float> dec((size_t)R * C);
+                    MCHECK(ftq_decode_f32(&tv, 0, 0, dec.data(), (ptrdiff_t)(C * sizeof(float)), 0u, nullptr) == FTQ_OK,
+                           "row_tile linear cpu ref");
+                    ftq_metal_tensor *mt = nullptr;
+                    MCHECK(ftq_metal_tensor_create(ctx, &tv, &mt) == FTQ_OK, "row_tile linear tensor");
+                    for (uint32_t M : {1u, 2u, 3u, 8u, 9u}) {
+                        for (uint32_t alias = 0u; alias < 2u; ++alias) {
+                            const uint32_t ldx = C + 5u, ldy = R + 3u, x0 = 1u;
+                            const size_t total = (size_t)x0 + (size_t)M * std::max(ldx, ldy) + 16u;
+                            id<MTLBuffer> bx = [dev newBufferWithLength:total * sizeof(float) options:MTLResourceStorageModeShared];
+                            id<MTLBuffer> by = alias ? bx : [dev newBufferWithLength:total * sizeof(float) options:MTLResourceStorageModeShared];
+                            float *px = (float *)bx.contents, *py = (float *)by.contents;
+                            for (size_t i = 0; i < total; ++i) py[i] = 77.0f;
+                            std::vector<float> xr((size_t)M * C);
+                            for (uint32_t m = 0; m < M; ++m)
+                                for (uint32_t k = 0; k < C; ++k) {
+                                    xr[(size_t)m * C + k] = std::cos((float)(m * 31u + k * 7u + 3u)) * (float)(1u + m);
+                                    px[x0 + (size_t)m * ldx + k] = xr[(size_t)m * C + k];
+                                }
+                            id<MTLCommandBuffer> cb = [q commandBuffer];
+                            MCHECK(ftq_metal_encode_gemm_f32(ctx, mt, (__bridge void *)cb, M,
+                                                             (__bridge void *)bx, x0 * sizeof(float), (ptrdiff_t)(ldx * sizeof(float)),
+                                                             (__bridge void *)by, 0u, (ptrdiff_t)(ldy * sizeof(float)), 0u) == FTQ_OK,
+                                   "row_tile gemm_f32 encodes");
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            MCHECK(cb.status == MTLCommandBufferStatusCompleted, "row_tile gemm_f32 completed");
+                            for (uint32_t m = 0; m < M; ++m) {
+                                for (uint32_t r = 0; r < R; ++r) {
+                                    double ref = 0.0, mag = 0.0;
+                                    for (uint32_t k = 0; k < C; ++k) {
+                                        const double t = (double)dec[(size_t)r * C + k] * (double)xr[(size_t)m * C + k];
+                                        ref += t;
+                                        mag += std::fabs(t);
+                                    }
+                                    worst = std::max(worst, std::fabs((double)py[(size_t)m * ldy + r] - ref) / (mag + 1e-30));
+                                }
+                                if (!alias) MCHECK(py[(size_t)m * ldy + R] == 77.0f, "row_tile gemm_f32 keeps y padding");
+                            }
+                            ++n_cases;
+                        }
+                    }
+                    std::vector<float> hx(C, 0.5f), hy(R, 0.0f);
+                    MCHECK(ftq_metal_gemv_f32(ctx, mt, hx.data(), hy.data()) == FTQ_OK, "row_tile gemv_f32");
+                    ftq_metal_tensor_destroy(mt);
+                }
+            }
+        }
+        std::printf("[INFO] 18b. row_tile linear: %u cases, worst |err| / sum|w*x| = %.3g\n", n_cases, worst);
+        MCHECK(worst < 2e-6, "row_tile gemm_f32 matches decoded reference");
+    }
+    std::printf("[PASS] 18b. Metal row-trellis dense F32 linear verified\n");
+    return 0;
+}
+
 /* 15f. Non-nc=32 / high fine-bit parity guardrails for the fused epilogue: q3 = 27 (nc != 32 -> EP_CLUT_KEY
  * constant LUT), q3 = 44 (fine_bits = 3 compile-time specialization) and q3 = 64 (fine_bits = 6 factored path).
  * Dense: single+bias, dual GLU sharing the up LUT (own_b = false) and dual GLU with a distinct gate LUT
@@ -3564,6 +3638,11 @@ int ftq_test_metal_interop(void) {
                 ftq_ctx_destroy(ctx);
                 return rc;
             }
+            if (std::strcmp(sec, "18b") == 0) {
+                int rc = ep_run_section18b(dev, ctx);
+                ftq_ctx_destroy(ctx);
+                return rc;
+            }
             if (std::strcmp(sec, "21d_prec") == 0) {
                 ftq::ThreadPool dpool(2);
                 int rc = ep_run_section21d_prec(dev, ctx, dpool);
@@ -5575,16 +5654,11 @@ int ftq_test_metal_interop(void) {
                     MCHECK(ftq_metal_encode_dequant_i8(ctx, mt, (__bridge void *)cmd_bad, (__bridge void *)bdum, 0u, (ptrdiff_t)Cr,
                                                        (__bridge void *)bdum, 0u, 0u) == FTQ_ERROR_UNSUPPORTED,
                            "metal dequant_i8 rejects ROW_TILE");
-                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt, (__bridge void *)cmd_bad, 1u,
-                                                     (__bridge void *)bdum, 0u, (ptrdiff_t)(Cr * sizeof(float)),
-                                                     (__bridge void *)bdum, 0u, (ptrdiff_t)(Rr * sizeof(float)), 0u) == FTQ_ERROR_UNSUPPORTED,
-                           "metal gemm_f32 rejects ROW_TILE");
-                    std::vector<float> hx(Cr, 1.0f), hy(Rr, 0.0f);
-                    MCHECK(ftq_metal_gemv_f32(ctx, mt, hx.data(), hy.data()) == FTQ_ERROR_UNSUPPORTED,
-                           "metal gemv_f32 rejects ROW_TILE");
                     ftq_metal_tensor_destroy(mt);
                 }
             }
+
+            if (int rc = ep_run_section18b(dev, ctx)) return rc;
 
             /* 16x16 non-ROT_OUT_128 also works via ftq_metal_encode_get_rows_f32 */
             std::vector<float> W16(19u * 135u);

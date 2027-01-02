@@ -554,6 +554,70 @@ static void dispatch_rot_gemv(Encoder e, const ftq_metal_tensor *w, uint32_t gro
       threadsPerThreadgroup:MTLSizeMake(threads, 1u, 1u)];
 }
 
+// Row-tile linear: decode-and-accumulate without materializing the matrix, in batch chunks of 8/4/2/1.
+// The caller has validated buffers, alignment, strides and spans.
+static ftq_status encode_row_tile_linear_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd, uint32_t batch,
+                                             Buffer bx, size_t off_x, size_t ld_x,
+                                             Buffer by, size_t off_y, size_t ld_y, bool overlap) {
+    const bool stage_x = w->inSigns != nil || w->pc != w->fmt.cols || (ld_x & 1u) != 0u;
+    size_t xf_bytes = 0u, yf_bytes = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pc) * sizeof(float), &xf_bytes) ||
+        !ftq_internal::safe_mul_size(size_t(batch), size_t(w->fmt.rows) * sizeof(float), &yf_bytes))
+        return FTQ_ERROR_BAD_SHAPE;
+    Buffer xf = stage_x ? checkout_scratch(c, cmd, xf_bytes) : bx;
+    Buffer yf = overlap ? checkout_scratch(c, cmd, yf_bytes) : by;
+    if (!xf || !yf) return FTQ_ERROR_OUT_OF_MEMORY;
+    bool enc_owned = true, enc_conc = false;
+    Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+    if (!e) return FTQ_ERROR_BACKEND;
+    if (stage_x) {
+        const uint32_t xcfg[2] = {w->fmt.cols, w->pc};
+        [e setComputePipelineState:(w->inSigns ? c->f32PadFwht : c->f32Pad)];
+        [e setBytes:xcfg length:sizeof(xcfg) atIndex:(w->inSigns ? 3u : 2u)];
+        if (w->inSigns) [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:2];
+        for (uint32_t m = 0u; m < batch; ++m) {
+            [e setBuffer:bx offset:off_x + size_t(m) * ld_x * sizeof(float) atIndex:0];
+            [e setBuffer:xf offset:size_t(m) * w->pc * sizeof(float) atIndex:1];
+            [e dispatchThreadgroups:MTLSizeMake(w->inSigns ? (w->pc / 128u + 7u) / 8u : (w->pc + 255u) / 256u, 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        }
+        stage_barrier(e, enc_conc, xf);
+        off_x = 0u;
+        ld_x = w->pc;
+    }
+    const size_t off_out = overlap ? 0u : off_y, ld_out = overlap ? size_t(w->fmt.rows) : ld_y;
+    const Row128LinearCfg cfg{w->fmt.rows, w->pc / FTQ_ROW_TILE_COLS, w->row_tile_bytes / 2u, w->row_tile_delta,
+                              uint64_t(ld_x / 2u), uint64_t(ld_out)};
+    const size_t groups = (size_t(w->fmt.rows) + kRow128RowsPerGroup - 1u) / kRow128RowsPerGroup;
+    [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+    [e setBuffer:w->lutHalf2 offset:0 atIndex:1];
+    [e setBuffer:w->scales offset:0 atIndex:2];
+    [e setBytes:&cfg length:sizeof(cfg) atIndex:5];
+    for (uint32_t m = 0u; m < batch;) {
+        unsigned i = 3u;
+        while ((1u << i) > batch - m) --i;
+        [e setComputePipelineState:w->gemm_row128[i]];
+        [e setBuffer:xf offset:off_x + size_t(m) * ld_x * sizeof(float) atIndex:3];
+        [e setBuffer:yf offset:off_out + size_t(m) * ld_out * sizeof(float) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(groups, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        m += 1u << i;
+    }
+    if (overlap) {
+        stage_barrier(e, enc_conc, yf);
+        const uint32_t dims[2] = {w->fmt.rows, batch};
+        const uint64_t strides[2] = {uint64_t(w->fmt.rows), uint64_t(ld_y)};
+        [e setComputePipelineState:c->f32Copy2d];
+        [e setBuffer:yf offset:0 atIndex:0];
+        [e setBuffer:by offset:off_y atIndex:1];
+        [e setBytes:dims length:sizeof(dims) atIndex:2];
+        [e setBytes:strides length:sizeof(strides) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((size_t(w->fmt.rows) + 15u) / 16u, (size_t(batch) + 15u) / 16u, 1u)
+          threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+    }
+    if (enc_owned) [e endEncoding];
+    return FTQ_OK;
+}
+
 static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor *w,
                                        void *mtl_cmd_buf,
                                        void *mtl_buf_x, size_t off_x,
@@ -561,7 +625,6 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                                        bool raw_out) {
     if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_x || !mtl_buf_y)
         return FTQ_ERROR_INVALID_ARG;
-    if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
     const uint32_t out_cols_target = (raw_out && w->outSigns) ? w->pr : w->fmt.rows;
     size_t x_bytes = 0, y_bytes = 0;
     if (!ftq_internal::safe_mul_size((size_t)w->fmt.cols, sizeof(float), &x_bytes) ||
@@ -581,6 +644,8 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
         const bool overlap = (bx == by) &&
                              ftq_internal::byte_ranges_overlap((uint64_t)off_x, (uint64_t)x_bytes,
                                                                (uint64_t)off_y, (uint64_t)y_bytes);
+        if (w->is_row_tile)
+            return encode_row_tile_linear_f32(c, w, cmd, 1u, bx, off_x, w->pc, by, off_y, w->fmt.rows, overlap);
         const bool aligned_x16 = (off_x & 15u) == 0u;
         const bool do_post_fwht = !raw_out && (w->outSigns != nil);
         const uint32_t out_rows_lim = w->outSigns ? w->pr : w->fmt.rows;
@@ -724,7 +789,6 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                                   (__bridge id<MTLBuffer>)mtl_buf_y, off_y, y_row_stride_bytes,
                                   gemm_flags);
     }
-    if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
     ftq_status prec_st = ftq_internal::validate_exec_and_prec_flags(gemm_flags, /*x_is_i8=*/false);
     if (prec_st != FTQ_OK) return prec_st;
     if ((gemm_flags & FTQ_PREC_STRICT_I8) != 0u) return FTQ_ERROR_UNSUPPORTED;
@@ -773,6 +837,8 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
         const bool overlap = (bx == by) &&
                              ftq_internal::byte_ranges_overlap((uint64_t)off_x, (uint64_t)x_span,
                                                                (uint64_t)off_y, (uint64_t)y_span);
+        if (w->is_row_tile)
+            return encode_row_tile_linear_f32(c, w, cmd, batch, bx, off_x, size_t(ld_x), by, off_y, size_t(ld_y), overlap);
         const bool do_post_fwht = !raw_out && (w->outSigns != nil);
         Buffer lut_buf = w->bind_e2m1 ? w->lutE2M1 : w->lutHalf2;
         Buffer lut_gemm_buf = w->bind_e2m1_gemm ? w->lutE2M1 : w->lutHalf2;
