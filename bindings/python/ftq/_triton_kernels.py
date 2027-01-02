@@ -208,13 +208,17 @@ def _ftq_traceback_kernel(
     B,
     MAX_G: tl.constexpr,
     N_PAIRS: tl.constexpr,
+    SEAM_ONLY: tl.constexpr = False,
 ):
     b = tl.program_id(0)
     cur = tl.load(RING_S_PTR + b).to(tl.int32)
     for rev in range(0, N_PAIRS):
         j = (N_PAIRS - 1) - rev
-        tl.store(STATES_OUT_PTR + b * N_PAIRS + j, cur.to(tl.int32))
+        if not SEAM_ONLY:
+            tl.store(STATES_OUT_PTR + b * N_PAIRS + j, cur.to(tl.int32))
         f = tl.load(FRESH_PTR + j).to(tl.int32)
         g = cur >> f
         top = tl.load(GARG_PTR + (j * B + b) * MAX_G + g).to(tl.int32)
         cur = g | (top << (16 - f))
+    if SEAM_ONLY:
+        tl.store(RING_S_PTR + b, cur)

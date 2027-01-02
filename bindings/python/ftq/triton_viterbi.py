@@ -37,6 +37,10 @@ def triton_available() -> bool:
     return torch.cuda.is_available() and (sys.platform == "linux" or find_spec("triton") is not None)
 
 
+# Two groups of eight preserve the fresh-bit phase at every rate.
+_RING_LOOKAHEAD = 16
+
+
 def pair_end_bits(nc: int, n_pairs: int = 128) -> Tuple[int, ...]:
     return tuple(((j + 1) * nc) >> 3 for j in range(n_pairs))
 
@@ -113,13 +117,14 @@ def _viterbi_exact_batch_triton(
             0, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, N_ELEMS=n_elems, num_warps=4,
         )
         cur_in, cur_out = gmin_a, gmin_b
-        for j in range(1, n_pairs):
+        for step in range(1, n_pairs + _RING_LOOKAHEAD):
+            j = step % n_pairs
             f_prev, f_cur = fresh[j - 1], fresh[j]
             g_cur = 1 << (16 - f_cur)
             _ftq_viterbi_step_kernel[(B, g_cur // block_g)](
                 cur_in, step_err, cur_out, garg,
                 j, B, MAX_G=max_g, F_PREV=f_prev, F_CUR=f_cur, M=M,
-                LUT_SHIFT=lut_shift, LUT_MASK=lut_mask, RECORD_BP=False, BLOCK_G=block_g, num_warps=4,
+                LUT_SHIFT=lut_shift, LUT_MASK=lut_mask, RECORD_BP=step >= n_pairs, BLOCK_G=block_g, num_warps=4,
             )
             _ftq_step_err_kernel[(B,)](
                 y, w_imp, lut_a, lut_b, lut_a_i8, lut_b_i8, step_err,
@@ -131,6 +136,13 @@ def _viterbi_exact_batch_triton(
             cur_in, step_err, ring_s,
             MAX_G=max_g, F_LAST=fresh[n_pairs - 1], M=M,
             LUT_SHIFT=lut_shift, LUT_MASK=lut_mask, BLOCK_S=1024, num_warps=4,
+        )
+
+        # Reuse the first history rows for the wrapped prefix. Backtrack
+        # to the actual seam before anchoring the fixed-boundary pass.
+        _ftq_traceback_kernel[(B,)](
+            garg, ring_s, fresh_t, states_out, B, MAX_G=max_g,
+            N_PAIRS=_RING_LOOKAHEAD, SEAM_ONLY=True, num_warps=1,
         )
 
         # ---- Pass 2: anchored at ring_s[B] -> record garg[0..n_pairs-1] ----
@@ -276,12 +288,12 @@ def _viterbi_exact_batch_torch(
     fresh = pair_fresh_bits(nc, n_pairs)
     signed_pair_index = _get_signed_pair_index(M, device)
 
-    def run_pass(start_states: torch.Tensor | None, record_bp: bool):
+    def run_pass(start_states: torch.Tensor | None):
         f0 = fresh[0]
         g0 = 1 << (16 - f0)
         if start_states is None:
             gmin = torch.zeros((B, g0), dtype=torch.float32, device=device)
-            garg_list = None
+            garg_list = []
         else:
             gmin = torch.full((B, g0), 1e30, dtype=torch.float32, device=device)
             g_start = (start_states & (g0 - 1)).to(torch.int64)
@@ -290,13 +302,15 @@ def _viterbi_exact_batch_torch(
             gmin[b_idx, g_start] = 0.0
             garg0 = torch.zeros((B, g0), dtype=torch.uint8, device=device)
             garg0[b_idx, g_start] = h_start
-            garg_list = [garg0] if record_bp else None
+            garg_list = [garg0]
 
         err = _step_err_torch(
             y[:, 0:1], y[:, 1:2], w_imp[:, 0:1], w_imp[:, 1:2],
             lut_a, lut_b, lut_a_i8, lut_b_i8, fb, fine_delta, use_i8_lut,
         )
-        for j in range(1, n_pairs):
+        extra = _RING_LOOKAHEAD if start_states is None else 0
+        for step in range(1, n_pairs + extra):
+            j = step % n_pairs
             f_prev, f_cur = fresh[j - 1], fresh[j]
             h_prev = 1 << f_prev
             h_cur = 1 << f_cur
@@ -305,7 +319,7 @@ def _viterbi_exact_batch_torch(
             cost = gmin.repeat_interleave(h_prev, dim=1) + err[:, signed_pair_index]
             cost_view = cost.view(B, h_cur, g_cur)
             gmin, best_h = cost_view.min(dim=1)
-            if record_bp:
+            if start_states is not None or step >= n_pairs:
                 garg_list.append(best_h.to(torch.uint8))
             err = _step_err_torch(
                 y[:, 2 * j : 2 * j + 1], y[:, 2 * j + 1 : 2 * j + 2],
@@ -316,11 +330,18 @@ def _viterbi_exact_batch_torch(
         if start_states is None:
             f_last = fresh[n_pairs - 1]
             cost_final = gmin.repeat_interleave(1 << f_last, dim=1) + err[:, signed_pair_index]
-            return cost_final.argmin(dim=1).to(torch.int32), None
+            cur = cost_final.argmin(dim=1).to(torch.int32)
+            batch = torch.arange(B, device=device)
+            for j in reversed(range(_RING_LOOKAHEAD)):
+                f = fresh[j]
+                g = cur >> f
+                top = garg_list[j][batch, g.long()].to(torch.int32)
+                cur = g | (top << (16 - f))
+            return cur, None
         return start_states, garg_list
 
-    ring_s, _ = run_pass(None, False)
-    _, garg_list = run_pass(ring_s, True)
+    ring_s, _ = run_pass(None)
+    _, garg_list = run_pass(ring_s)
 
     states = torch.empty((B, n_pairs), dtype=torch.int32, device=device)
     cur = ring_s.clone()

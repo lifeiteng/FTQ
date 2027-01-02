@@ -19,6 +19,16 @@ if HAS_TORCH:
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
 class TorchEncodeTests(unittest.TestCase):
+    def test_ring_seam(self):
+        rng = np.random.default_rng(8675309)
+        w = rng.standard_normal((96, 2048), dtype=np.float32)[80:, 1600:1728].copy()
+        for triton in ([False, True] if self.device.type == "cuda" and triton_available() else [False]):
+            with self.subTest(triton=triton):
+                t = ftq.encode_torch(torch.from_numpy(w).to(self.device), bpw=7.875,
+                                     refine_iters=1, use_triton=triton)
+                mse = np.mean((t.decode().astype(np.float64) - w) ** 2, axis=1)
+                self.assertLess(mse[0], 4 * np.median(mse))
+
     @classmethod
     def setUpClass(cls):
         if torch.cuda.is_available():
