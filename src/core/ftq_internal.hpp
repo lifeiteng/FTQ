@@ -916,6 +916,7 @@ struct KernelTable {
                             float fine_delta, const PairLutF32 &lut,
                             const float row_scales[16], float *dst, ptrdiff_t dst_stride_floats,
                             uint32_t valid_rows, uint32_t valid_cols);
+    void (*gemm_panel)(const float *, unsigned, const float *, ptrdiff_t, float *, ptrdiff_t, bool, uint32_t);
     void (*gemv_tile_row_f32)(const uint8_t *tile_row_bytes, uint32_t tiles_per_row,
                               uint32_t nc, uint32_t fb, float fine_delta,
                               const PairLutF32 &lut, const float row_scales[16],

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_internal.hpp"
+#include "ftq_batch.hpp"
 #include "ftq_passthrough.hpp"
 #include "ftq_backend_vtable.h"
 #include <atomic>
@@ -185,6 +186,7 @@ static KernelTable init_kernel_table() {
     KernelTable kt{};
     kt.isa_bits         = FTQ_CPU_SCALAR;
     kt.decode_tile_f32  = decode_tile_f32_scalar;
+    kt.gemm_panel = batch_panel;
     kt.gemv_tile_row_f32 = gemv_tile_row_f32_scalar;
     kt.fwht128_f32      = fwht128_f32_scalar;
 
@@ -622,6 +624,41 @@ void decode_f16_direct_tile_row_task(void *vctx, uint32_t begin, uint32_t end, u
             } else {
                 for (uint32_t col = 0; col < c->out_cols; col++) out_r[col] = ftq_internal::fp32_to_fp16(src_r[col]);
             }
+        }
+    }
+}
+
+struct GemmCtx {
+    const ftq_tensor *t;
+    const ftq_internal::PairLutF32 *lut;
+    const float *x;
+    float *y;
+    ptrdiff_t xs, ys;
+    uint32_t first_tile, batch;
+};
+
+// Decode each 16x16 tile once. A transposed 16x128 panel fits in L1 and is shared by all inputs.
+void gemm_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint32_t) {
+    const auto &c = *static_cast<const GemmCtx *>(vctx);
+    const auto &kt = ftq_internal::get_kernels();
+    const uint32_t tiles = c.t->fmt.cols / 16;
+    alignas(64) float panel[128 * 16], tile[16 * 16];
+    for (uint32_t i = begin; i < end; ++i) {
+        const uint32_t tr = c.first_tile + i;
+        const auto ri = get_tile_row_info(c.t, tr, tiles);
+        const auto *data = c.t->payload + ri.byte_offset;
+        float scales[16];
+        for (unsigned r = 0; r < 16; ++r) scales[r] = ftq_internal::load_row_scale(c.t, tr * 16 + r);
+        for (uint32_t tc = 0; tc < tiles; tc += 8) {
+            const unsigned count = tiles - tc < 8 ? tiles - tc : 8;
+            for (unsigned j = 0; j < count; ++j) {
+                kt.decode_tile_f32(data + size_t(tc + j) * ri.tile_bytes, ri.nc, ri.fine_bits,
+                                   ri.fine_delta, *c.lut, scales, tile, 16, 16, 16);
+                for (unsigned k = 0; k < 16; ++k)
+                    for (unsigned r = 0; r < 16; ++r) panel[(j * 16 + k) * 16 + r] = tile[r * 16 + k];
+            }
+            kt.gemm_panel(panel, count * 16, c.x + tc * 16, c.xs, c.y + i * 16, c.ys,
+                          tc == 0, c.batch);
         }
     }
 }
@@ -2521,6 +2558,25 @@ ftq_status cpu_linear_impl(const ftq_tensor *w, const PairLutF32 *w_lut,
     if (!w_is_pt && !w_lut) {
         resolve_lut_f32(w, local_w_lut);
         w_lut = &local_w_lut;
+    }
+
+    // Keep the GEMV path for deterministic decode, small batches, rotations, edge tiles and aliased views.
+    if (!w_is_pt && !w_gate && !op->epilogue && !op->is_scattered && op->batch >= 16 &&
+        FTQ_EXEC_MODE(op->prec_flags) != FTQ_EXEC_DECODE &&
+        op->x_dtype == FTQ_DTYPE_F32 && op->y_dtype == FTQ_DTYPE_F32 && op->beta == 0.0f &&
+        !(w->fmt.flags & (FTQ_FLAG_ROT_BOTH_128 | FTQ_FLAG_ROW_TILE)) &&
+        (w->fmt.cols | res.row_begin | res.row_end) % 16 == 0) {
+        const void *xp = nullptr;
+        void *yp = nullptr;
+        resolve_cpu_buf_const(op->x, 0u, &xp);
+        resolve_cpu_buf(op->y, 0u, &yp);
+        const uint64_t y_span = uint64_t(op->batch - 1) * res.y_stride_bytes + uint64_t(res.n_slice) * sizeof(float);
+        if (!ranges_overlap(xp, res.x_span_b, yp, y_span)) {
+            GemmCtx c{w, w_lut, static_cast<const float *>(xp), static_cast<float *>(yp),
+                      res.x_stride_bytes / 4, res.y_stride_bytes / 4, res.row_begin / 16, op->batch};
+            run_pfor(&exec, gemm_tile_row_task, &c, res.n_slice / 16);
+            return FTQ_OK;
+        }
     }
 
     /* Direct fast path: contiguous F32 in/out, beta==0, full matrix, no scattered ptrs, trellis only */

@@ -3,6 +3,7 @@
 
 // FTQ AVX2 kernels.
 #include "ftq_internal.hpp"
+#include "ftq_batch.hpp"
 #include <immintrin.h>
 
 namespace ftq_internal {
@@ -176,6 +177,7 @@ void fwht128_f32_avx2(float *data, size_t blocks, const uint8_t *signs, int pre_
 void register_avx2_kernels(KernelTable &kt) {
     kt.isa_bits |= FTQ_CPU_AVX2;
     kt.decode_tile_f32 = decode_tile_f32_avx2;
+    kt.gemm_panel = batch_panel;
     kt.gemv_tile_row_f32 = gemv_tile_row_f32_avx2;
     kt.fwht128_f32 = fwht128_f32_avx2;
 }
