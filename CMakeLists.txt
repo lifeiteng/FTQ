@@ -370,6 +370,16 @@ if(FTQ_BUILD_TESTS)
         target_link_libraries(test_ftq PRIVATE ftq_metal "-framework Foundation" "-framework Metal")
     endif()
     if(TARGET ftq_cuda)
+        if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)89(-real)?(;|$)" AND
+           CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+            find_program(FTQ_CUOBJDUMP cuobjdump HINTS "${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}/bin")
+            if(FTQ_CUOBJDUMP)
+                add_test(NAME test_ftq_cuda_w8a8_stack COMMAND "${CMAKE_COMMAND}"
+                    "-DCUOBJDUMP=${FTQ_CUOBJDUMP}" "-DLIBRARY=$<TARGET_FILE:ftq_cuda>"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/check_w8a8_stack.cmake")
+                set_tests_properties(test_ftq_cuda_w8a8_stack PROPERTIES LABELS "cuda;full")
+            endif()
+        endif()
         ftq_add_test_suite_obj(ftq_test_cuda_core_obj tests/cuda/test_cuda_core.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_passthrough_obj tests/cuda/test_cuda_passthrough.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_matrix_obj tests/cuda/test_cuda_gemm_matrix.cu)

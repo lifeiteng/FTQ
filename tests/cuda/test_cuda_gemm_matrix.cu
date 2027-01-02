@@ -3,6 +3,26 @@
 
 #include "test_cuda_common.cuh"
 #include "test_cuda_f16_dispatch.h"
+#include "../../src/cuda/ftq_cuda_w8a8_dispatch.h"
+
+static constexpr bool narrow_w8a8_boundary() {
+    using ftq_cuda_internal::prefer_narrow_w8a8;
+    ftq_format fmt{};
+    fmt.rows = 768;
+    fmt.cols = 3072;
+    fmt.lut_kind = FTQ_LUT_INT8_1024;
+    fmt.rate_q3 = 32;
+    fmt.flags = FTQ_FLAG_CUSTOM_LUT;
+    if (prefer_narrow_w8a8(8, 9, 128, fmt, 63) || !prefer_narrow_w8a8(8, 9, 128, fmt, 64) ||
+        !prefer_narrow_w8a8(8, 9, 128, fmt, 600) || prefer_narrow_w8a8(8, 9, 128, fmt, 601) ||
+        prefer_narrow_w8a8(8, 9, 64, fmt, 64) || prefer_narrow_w8a8(12, 0, 128, fmt, 64)) return false;
+    fmt.cols = 768;
+    fmt.rows = 3072;
+    if (!prefer_narrow_w8a8(8, 9, 128, fmt, 256) || prefer_narrow_w8a8(8, 9, 128, fmt, 257)) return false;
+    fmt.flags |= FTQ_FLAG_VAR_RATE;
+    return !prefer_narrow_w8a8(8, 9, 128, fmt, 64);
+}
+static_assert(narrow_w8a8_boundary(), "W8A8 dispatch boundaries");
 
 using namespace ftq_cuda_test;
 
