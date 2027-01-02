@@ -3,6 +3,7 @@ set(FTQ_CUDA_SOURCES
     src/cuda/ftq_cuda_context.cu
     src/cuda/ftq_cuda_fwht.cu
     src/cuda/ftq_cuda_gemm.cu
+    src/cuda/ftq_cuda_long_prefill.cu
     src/cuda/ftq_cuda_gemv_splitk.cu
     src/cuda/ftq_cuda_splitk.cu
     src/cuda/ftq_cuda_gemm_i8.cu

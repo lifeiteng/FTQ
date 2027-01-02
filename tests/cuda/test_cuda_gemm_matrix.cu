@@ -786,6 +786,10 @@ int ftq_test_cuda_gemm_matrix(void) {
                 CCHECK(is_w8a8_elig(ct), tag);
             }
 
+            // Check all long-prefill rows against the sliced GPU reference
+            // and sample both ends of each 64-token block on CPU.
+            const bool sliced_check = batch >= 128 && batch % 64 == 0;
+            auto cpu_row = [=](unsigned m) { return !sliced_check || m % 64 == 0 || m % 64 == 63; };
             const size_t x_elems = (batch ? (size_t(batch - 1u) * size_t(ld_x) + C) : 1u);
             const size_t y_elems = (batch ? (size_t(batch - 1u) * size_t(ld_y) + R) : 1u);
             std::vector<uint16_t> hx(x_elems, 0x7E00u), hy(y_elems, 0u);
@@ -809,6 +813,7 @@ int ftq_test_cuda_gemm_matrix(void) {
                     xm32[c] = f16_to_f32(hx[size_t(m) * size_t(ld_x) + c]);
                     mx = std::max(mx, std::fabs(xm32[c]));
                 }
+                if (!cpu_row(m)) continue;
                 CCHECK(ftq_test::cpu_gemv_f32(&tv, xm32.data(), ref_y.data() + size_t(m) * R, nullptr) == FTQ_OK, "w8a8 cpu row");
                 float sc = mx / 127.0f;
                 float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
@@ -832,7 +837,25 @@ int ftq_test_cuda_gemm_matrix(void) {
             CCHECK(cudaMemcpyAsync(hy.data(), dy, y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "w8a8 d2h");
             CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "w8a8 sync");
 
+            if (sliced_check) {
+                // The small-batch kernel remains an independent integer reference.
+                // Compare the entire strided buffer, including untouched padding.
+                std::vector<uint16_t> sliced(y_elems);
+                CCHECK(cudaMemsetAsync(dy, 0, y_elems * sizeof(uint16_t), stream) == cudaSuccess, "slice zero");
+                for (unsigned m = 0; m < batch; m += 64) {
+                    CCHECK(cuda_linear_device(ctx, stream, ct, 64, dx + m * ld_x, FTQ_DTYPE_F16,
+                                              ld_x * ptrdiff_t(sizeof(uint16_t)), dy + m * ld_y, FTQ_DTYPE_F16,
+                                              ld_y * ptrdiff_t(sizeof(uint16_t)),
+                                              FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16) == FTQ_OK, "slice gemm");
+                }
+                CCHECK(cudaMemcpyAsync(sliced.data(), dy, y_elems * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToHost, stream) == cudaSuccess, "slice copy");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "slice sync");
+                CCHECK(hy == sliced, "long W8A8 prefill must match 64-token slices bitwise");
+            }
+
             for (uint32_t m = 0; m < batch; ++m) {
+                if (!cpu_row(m)) continue;
                 double err2 = 0.0, norm2 = 0.0, qerr2 = 0.0, qnorm2 = 0.0;
                 for (uint32_t r = 0; r < R; ++r) {
                     double gv = double(f16_to_f32(hy[size_t(m) * size_t(ld_y) + r]));
@@ -955,6 +978,19 @@ int ftq_test_cuda_gemm_matrix(void) {
 
         /* Exact i8-grid x across key INT8 rates and batches (zero activation quantization error) */
         const uint16_t w8_rates[] = {16u, 20u, 22u, 32u, 44u, 64u};
+        {
+            // Random packed states exercise the full LUT, including the largest
+            // carry-free fine step. Keep all possible values inside [-127,127].
+            for (uint16_t q = 32; q <= 39; ++q) {
+                const bool limit = q == 39;
+                auto st = make_synth_tensor(128, 2048, q, FTQ_LUT_INT8_1024,
+                                            limit ? 21.f / 32 : 7.f / 32, limit ? 64 : 106, 1742);
+                for (uint32_t m : {128u, 512u}) {
+                    if (verify_w8a8(st.view, m, 2051, 133, false, false, 0.03, m == 512,
+                                    "long strided W8A8 prefill") != 0) return 1;
+                }
+            }
+        }
         const uint32_t w8_batches[] = {1u, 2u, 3u, 5u, 8u, 12u, 16u, 32u, 35u, 64u, 70u};
         {
             std::vector<float> W128(128u * 128u);
