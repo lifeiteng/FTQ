@@ -264,9 +264,121 @@ int check_external_up() {
     }
     return 0;
 }
+int check_routed_expert_reuse() {
+    constexpr uint32_t rows = 64u, cols = 16u, tokens = 16u, top_k = 2u;
+    ftq_test::Rng rng;
+    std::vector<float> w(rows * cols), x(tokens * cols);
+    for (float &v : x) v = rng.grand();
+    std::vector<uint64_t> blobs;
+    std::vector<float> decoded(2u * rows * cols);
+    uint64_t stride = 0u;
+    for (uint32_t s = 0; s < 2u; ++s) {
+        for (float &v : w) v = rng.grand();
+        const auto weight = ftq::encode_f32(w.data(), rows, cols, FTQ_BPW_4_125, 0, FTQ_QUALITY_FAST);
+        const auto tv = weight.view();
+        uint64_t bytes = 0u;
+        CHECK(ftq_blob_size(&tv, &bytes) == FTQ_OK, "routed expert reuse blob size");
+        if (s == 0u) {
+            stride = (bytes + 7u) & ~uint64_t(7u);
+            blobs.resize(size_t(2u * stride / sizeof(uint64_t)));
+        }
+        uint64_t written = 0u;
+        auto *blob = reinterpret_cast<uint8_t *>(blobs.data()) + s * stride;
+        CHECK(ftq_blob_write(&tv, blob, stride, &written) == FTQ_OK && written == bytes,
+              "routed expert reuse serialize");
+        ftq_decode_op decode{};
+        ftq_decode_op_init(&decode);
+        decode.dst = ftq_buf_ptr(decoded.data() + s * rows * cols, rows * cols * sizeof(float));
+        CHECK(ftq_cpu_decode_view(&tv, &decode, nullptr) == FTQ_OK, "routed expert reuse reference decode");
+    }
+    ftq_ctx *ctx = nullptr;
+    CHECK(ftq_ctx_create_cpu(nullptr, &ctx) == FTQ_OK, "routed expert reuse context");
+    ftq_moe_part_desc part{};
+    ftq_moe_part_desc_init(&part);
+    part.base = ftq_buf_ptr(blobs.data(), 2u * stride);
+    part.stride_bytes = stride;
+    ftq_moe_table_desc table_desc{};
+    ftq_moe_table_desc_init(&table_desc);
+    table_desc.mode = FTQ_MOE_TABLE_STATIC;
+    table_desc.n_slots = 2u;
+    table_desc.n_parts = 1u;
+    table_desc.parts = &part;
+    ftq_moe_table *table = nullptr;
+    CHECK(ftq_moe_table_create(ctx, &table_desc, &table) == FTQ_OK, "routed expert reuse table");
+    std::vector<int32_t> ids(tokens * top_k);
+    for (uint32_t t = 0u; t < tokens; ++t) {
+        ids[t * top_k] = int32_t(t % 2u);
+        ids[t * top_k + 1u] = 1 - ids[t * top_k];
+    }
+    std::vector<float> y(tokens * top_k * rows);
+    ftq_moe_routed_op op{};
+    ftq_moe_routed_op_init(&op);
+    op.n_tokens = tokens;
+    op.top_k = top_k;
+    op.n_x_slots = 1u;
+    op.ids = ftq_buf_ptr(ids.data(), ids.size() * sizeof(int32_t));
+    op.x = ftq_buf_ptr(x.data(), x.size() * sizeof(float));
+    op.y = ftq_buf_ptr(y.data(), y.size() * sizeof(float));
+
+    uint32_t dispatches = 0u;
+    const ftq_cmd cmd = ftq_cmd_cpu(
+        [](void *counter, ftq_task_fn fn, void *task, uint32_t n) {
+            ++*static_cast<uint32_t *>(counter);
+            fn(task, 0u, n, 0u);
+        }, &dispatches, 1u, ftq_buf_null());
+    const auto proj = ftq_proj(table, 0u);
+    CHECK(ftq_moe_routed(ctx, &cmd, proj, &op) == FTQ_OK, "routed expert reuse dispatch");
+    CHECK(dispatches == 2u, "routed prefill dispatches once per reused expert");
+    auto matches_reference = [&](uint32_t r0, uint32_t r1) {
+        double err = 0.0, energy = 0.0;
+        for (size_t i = 0u; i < ids.size(); ++i) {
+            for (uint32_t r = r0; r < r1; ++r) {
+                double expected = 0.0;
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    expected += double(x[i / top_k * cols + c]) * decoded[(size_t(ids[i]) * rows + r) * cols + c];
+                }
+                const double diff = expected - y[i * (r1 - r0) + r - r0];
+                err += diff * diff;
+                energy += expected * expected;
+            }
+        }
+        return err < 1e-6 * energy;
+    };
+    CHECK(matches_reference(0u, rows), "routed prefill matches independent dot products");
+
+    dispatches = 0u;
+    op.row_begin = 16u;
+    op.row_end = 48u;
+    CHECK(ftq_moe_routed(ctx, &cmd, proj, &op) == FTQ_OK && dispatches == 2u,
+          "aligned partial rows still reuse experts");
+    CHECK(matches_reference(16u, 48u), "routed partial rows match independent dot products");
+    op.row_begin = op.row_end = 0u;
+
+    ftq_cmd scratch_cmd = cmd;
+    scratch_cmd.scratch = op.y;
+    dispatches = 0u;
+    CHECK(ftq_moe_routed(ctx, &scratch_cmd, proj, &op) == FTQ_OK && dispatches == tokens * top_k,
+          "caller scratch keeps the original traversal");
+    CHECK(matches_reference(0u, rows), "routed scratch fallback matches the reference");
+
+    dispatches = 0u;
+    op.prec_flags = FTQ_EXEC_DECODE;
+    CHECK(ftq_moe_routed(ctx, &cmd, proj, &op) == FTQ_OK && dispatches == tokens * top_k,
+          "deterministic decode keeps per-slot dispatch");
+    dispatches = 0u;
+    ids.back() = -1;
+    op.prec_flags = FTQ_PREC_F32;
+    CHECK(ftq_moe_routed(ctx, &cmd, proj, &op) == FTQ_ERROR_INVALID_ARG && dispatches == tokens * top_k - 1u,
+          "missing route keeps traversal and error semantics");
+    ftq_moe_table_destroy(table);
+    ftq_ctx_destroy(ctx);
+    return 0;
+}
+
 } // namespace
 
 int ftq_test_cpu_codec(void) {
+    if (check_routed_expert_reuse() != 0) return 1;
     int errors = check_refinement_default();
     errors += check_importance_scale();
     errors += check_variable_size_bound();

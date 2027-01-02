@@ -862,6 +862,99 @@ static ftq_status cpu_linear(void *ctx_impl, const ftq_cmd *cmd,
                            (gd && gd->i8_lut.valid) ? &gd->i8_lut : nullptr);
 }
 
+struct CpuMoePackedRoutes {
+    static constexpr uint32_t max_experts = 256u;
+    static constexpr uint32_t max_entries = 4096u;
+    static constexpr uint32_t min_batch = 16u;
+    static constexpr uint32_t max_batch = 64u;
+    static constexpr size_t max_panel_bytes = 1024u * 1024u;
+
+    uint32_t counts[max_experts]{};
+    uint32_t starts[max_experts]{};
+    uint32_t ends[max_experts]{};
+    uint32_t entries[max_entries];
+};
+
+static ftq_status cpu_moe_routed_packed(const CpuMoeTableImpl *tbl, uint32_t part,
+                                        const ftq_moe_routed_op *op, const ftq_cmd *cmd,
+                                        const uint8_t *ids, const uint8_t *x, uint8_t *y,
+                                        uint64_t y_span, uint32_t row_begin, uint32_t row_end,
+                                        bool &handled) {
+    const CpuMoePart &pm = tbl->parts[part];
+    const uint32_t n_slice = row_end - row_begin;
+    const uint32_t n_entries = op->n_tokens * op->top_k;
+    const size_t panel_row = size_t(pm.cols) + n_slice;
+    const auto max_batch = static_cast<uint32_t>(std::min<size_t>(
+        CpuMoePackedRoutes::max_batch, CpuMoePackedRoutes::max_panel_bytes / sizeof(float) / panel_row));
+    if (max_batch < CpuMoePackedRoutes::min_batch) return FTQ_OK;
+
+    CpuMoePackedRoutes routes;
+    const auto slot_id = [ids](uint32_t i) -> uint32_t {
+        uint32_t slot;
+        std::memcpy(&slot, ids + size_t(i) * sizeof(slot), sizeof(slot));
+        return slot;
+    };
+    for (uint32_t i = 0; i < n_entries; ++i) {
+        const uint32_t slot = slot_id(i);
+        if (slot >= tbl->n_slots) return FTQ_OK;
+        ++routes.counts[slot];
+    }
+    uint32_t group_entries = 0u;
+    uint32_t cursor = 0u;
+    for (uint32_t s = 0; s < tbl->n_slots; ++s) {
+        const uint32_t count = routes.counts[s];
+        if (count == 0u) continue;
+        const CpuMoeSlot &slot = get_slot(tbl, part, s);
+        const ftq_tensor &w = slot.tensor;
+        if (!slot.valid || w.fmt.flags != 0u ||
+            ranges_overlap(w.payload, w.payload_bytes, y, y_span) ||
+            ranges_overlap(w.scales, w.scales_bytes, y, y_span)) return FTQ_OK;
+        if (count >= CpuMoePackedRoutes::min_batch) group_entries += count;
+        routes.starts[s] = cursor;
+        routes.ends[s] = cursor;
+        cursor += count;
+    }
+    if (group_entries < (n_entries + 1u) / 2u) return FTQ_OK;
+    for (uint32_t i = 0; i < n_entries; ++i) routes.entries[routes.ends[slot_id(i)]++] = i;
+
+    auto panel = std::unique_ptr<float[]>(new (std::nothrow) float[max_batch * panel_row]);
+    if (!panel) return FTQ_OK;
+    float *const xp = panel.get();
+    float *const yp = xp + size_t(max_batch) * pm.cols;
+    const size_t x_row_bytes = size_t(pm.cols) * sizeof(float);
+    const size_t y_row_bytes = size_t(n_slice) * sizeof(float);
+    ftq_linear_op lop{};
+    ftq_linear_op_init(&lop);
+    lop.prec_flags = op->prec_flags;
+    lop.row_begin = row_begin;
+    lop.row_end = row_end;
+    handled = true;
+    for (uint32_t s = 0; s < tbl->n_slots; ++s) {
+        uint32_t begin = routes.starts[s];
+        const uint32_t end = routes.ends[s];
+        if (begin == end) continue;
+        const CpuMoeSlot &slot = get_slot(tbl, part, s);
+        while (begin < end) {
+            const uint32_t count = std::min(end - begin, max_batch);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t token = routes.entries[begin + i] / op->top_k;
+                std::memcpy(xp + size_t(i) * pm.cols, x + size_t(token) * x_row_bytes, x_row_bytes);
+            }
+            lop.batch = count;
+            lop.x = ftq_buf_ptr(xp, count * x_row_bytes);
+            lop.y = ftq_buf_ptr(yp, count * y_row_bytes);
+            const ftq_status st = cpu_linear_impl(&slot.tensor, &slot.lut, nullptr, nullptr, &lop, cmd, false);
+            if (st != FTQ_OK) return st;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t entry = routes.entries[begin + i];
+                std::memcpy(y + size_t(entry) * y_row_bytes, yp + size_t(i) * n_slice, y_row_bytes);
+            }
+            begin += count;
+        }
+    }
+    return FTQ_OK;
+}
+
 static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
                                  ftq_projection proj, const ftq_moe_routed_op *op) {
     const auto *ctx = static_cast<const CpuCtxImpl *>(ctx_impl);
@@ -1066,6 +1159,28 @@ static ftq_status cpu_moe_routed(void *ctx_impl, const ftq_cmd *cmd,
     }
 
     ftq_cmd eff_cmd = resolve_effective_cmd(ctx, cmd);
+    // Packed F32 slot outputs can be reordered by expert when all participating buffers are disjoint.
+    const uint64_t entries = uint64_t(op->n_tokens) * op->top_k;
+    if (op->n_tokens >= CpuMoePackedRoutes::min_batch &&
+        entries <= CpuMoePackedRoutes::max_entries && tbl->n_slots <= CpuMoePackedRoutes::max_experts &&
+        !tbl->is_dynamic && !has_epi && !e2s_p && op->flags == 0u && !status_p &&
+        eff_cmd.scratch.handle == 0u &&
+        op->n_x_slots == 1u && op->output_mode == FTQ_MOE_OUT_SLOTS &&
+        op->x_dtype == FTQ_DTYPE_F32 && op->y_dtype == FTQ_DTYPE_F32 &&
+        op->beta == 0.0f && FTQ_EXEC_MODE(op->prec_flags) != FTQ_EXEC_DECODE &&
+        ((pm.cols | row_begin | row_end) % 16u) == 0u &&
+        x_tok_s == x_row_bytes && y_slot_s == y_row_bytes &&
+        y_tok_s == uint64_t(op->top_k) * y_row_bytes &&
+        ids_slot_s == sizeof(int32_t) && ids_tok_s == uint64_t(op->top_k) * sizeof(int32_t) &&
+        ((reinterpret_cast<uintptr_t>(x_p) | reinterpret_cast<uintptr_t>(y_p)) & 3u) == 0u &&
+        !ranges_overlap(x_p, x_span, y_p, y_span) && !ranges_overlap(ids_p, ids_span, y_p, y_span)) {
+        bool handled = false;
+        st = cpu_moe_routed_packed(tbl, part, op, &eff_cmd, static_cast<const uint8_t *>(ids_p),
+                                   static_cast<const uint8_t *>(x_p), static_cast<uint8_t *>(y_p),
+                                   y_span, row_begin, row_end, handled);
+        if (handled || st != FTQ_OK) return st;
+    }
+
     std::unique_ptr<float[]> tmp_slot;
     std::unique_ptr<float[]> accum;
     if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
