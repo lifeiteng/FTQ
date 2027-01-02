@@ -374,6 +374,13 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     // 6144 rows cover packed QKV (4096 + 1024 + 1024) with a single input sign vector.
     const bool wide_shape = (k == 2560 && (n == 1024 || n == 4096 || n == 6144 || n == 9728)) ||
                             (n == 2560 && (k == 4096 || k == 9728));
+    // On 10-core M4, stage the rotated input once instead of repeating its
+    // FWHT in every output group. These shapes retain four K splits in both paths.
+    if (!var && wide_shape && n != 1024 && c->gpuCores == 10u && [c->name isEqualToString:@"Apple M4"] &&
+        w->fmt.flags == FTQ_FLAG_ROT_BOTH_128 &&
+        (w->fmt.lut_kind == FTQ_LUT_INT8_1024 || w->fmt.lut_kind == FTQ_LUT_FP16_1024)) {
+        w->gemv_f32_opt_rot_in = nil;
+    }
     if (!var && wide_shape && [c->name isEqualToString:@"Apple M5 Ultra"] &&
         w->fmt.flags == FTQ_FLAG_ROT_BOTH_128 &&
         (w->fmt.lut_kind == FTQ_LUT_INT8_1024 || w->fmt.lut_kind == FTQ_LUT_FP16_1024)) {
