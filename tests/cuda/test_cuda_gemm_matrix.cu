@@ -994,6 +994,12 @@ int ftq_test_cuda_gemm_matrix(void) {
                 {31u, 63.f / 32, 64}, {47u, 9.f / 32, 64},
                 {25u, 7.f / 32, 106}, {41u, 3.f / 32, 106},
             };
+            for (uint32_t rows : {4096u, 8192u}) {
+                auto st = make_synth_tensor(rows, 1024, rows == 4096 ? 32 : 33, FTQ_LUT_INT8_1024,
+                                            7.f / 32, 106, 1742);
+                if (verify_w8a8(st.view, 512, 1027, rows + 5, false, false, 0.03, true,
+                                "wide output W8A8 prefill") != 0) return 1;
+            }
             for (const auto &lc : long_cases) {
                 for (uint32_t k : {1024u, 1056u, 2048u, 4096u, 8192u}) {
                     // Rotate shapes across rates to bound CPU reference time.

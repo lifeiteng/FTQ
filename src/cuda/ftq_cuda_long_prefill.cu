@@ -163,7 +163,8 @@ bool use_long_prefill(const cudaDeviceProp &prop, Weights w, unsigned rows, unsi
     const unsigned fb = w.fixed.fine_bits;
     if (fb >= 2 && w.fixed.nc < 32) return false;
     if (batch < 512 && !(prop.major == 8 && k == 2048 && fb == 2)) return false;
-    if (prop.major == 12 && !(k == 1024 && fb == 2 && w.fixed.nc <= 34)) return false;
+    if (prop.major == 12 && !(k == 1024 && (rows == 4096 || rows == 8192) &&
+                              batch == 512 && fb == 2 && w.fixed.nc <= 34)) return false;
     const unsigned levels = (1u << w.fixed.fine_bits) - 1;
     return w.fixed.nc >= 16 && w.fixed.nc <= 46 &&
            (!levels || (w.fixed.fine_delta >= 0 && w.fixed.fine_delta * levels <= 63.f / 32));
