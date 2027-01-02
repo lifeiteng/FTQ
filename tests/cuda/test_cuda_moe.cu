@@ -1920,6 +1920,66 @@ int ftq_test_cuda_moe(void) {
         }
     }
 
+    // A skewed pair of experts crosses the planner threshold and every
+    // second-stripe tail. Small slices force the independent 32-row route.
+    for (uint16_t q : {32u, 33u}) {
+        constexpr unsigned rows = 128, cols = 256, tokens = 256;
+        std::vector<uint8_t> packed, headers(128);
+        for (unsigned e = 0; e < 2; ++e) {
+            auto st = make_synth_tensor(rows, cols, q, FTQ_LUT_INT8_1024, 7.f / 32, 106, 91 + e);
+            std::vector<uint8_t> blob;
+            if (serialize_blob(st.view, blob) != 0) return 1;
+            std::memcpy(headers.data() + e * 64, blob.data(), 64);
+            packed.insert(packed.end(), blob.begin(), blob.end());
+        }
+        uint8_t *blob = nullptr;
+        float *x = nullptr, *y = nullptr;
+        int32_t *ids = nullptr;
+        CCHECK(cudaMalloc(&blob, packed.size()) == cudaSuccess, "wide blobs");
+        CCHECK(cudaMemcpy(blob, packed.data(), packed.size(), cudaMemcpyHostToDevice) == cudaSuccess, "wide upload");
+        ftq_moe_table *table = nullptr;
+        CCHECK(create_static_moe_table_1part(ctx, 2, blob, packed.size(), 0, headers.data(), &table) == 0, "wide table");
+        std::vector<float> input(tokens * cols), actual(tokens * rows), expected(tokens * rows);
+        std::vector<int32_t> routes(tokens);
+        for (unsigned i = 0; i < input.size(); ++i) input[i] = std::sin(float(i + 1));
+        CCHECK(cudaMalloc(&ids, tokens * sizeof(int32_t)) == cudaSuccess, "wide routes");
+        CCHECK(cudaMalloc(&x, input.size() * sizeof(float)) == cudaSuccess, "wide x");
+        CCHECK(cudaMalloc(&y, actual.size() * sizeof(float)) == cudaSuccess, "wide y");
+        CCHECK(cudaMemcpy(x, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "wide x upload");
+        auto project = [&](unsigned first, unsigned count) {
+            ftq_moe_routed_op op{};
+            ftq_moe_routed_op_init(&op);
+            op.top_k = op.n_x_slots = 1;
+            op.n_tokens = count;
+            op.prec_flags = FTQ_PREC_ALLOW_W8A8 | FTQ_EXEC_PREFILL;
+            op.ids = ftq_buf_ptr(ids + first, count * sizeof(int32_t));
+            op.x = ftq_buf_ptr(x + first * cols, count * cols * sizeof(float));
+            op.y = ftq_buf_ptr(y + first * rows, count * rows * sizeof(float));
+            return ftq_moe_routed(ctx, &cmd, ftq_proj(table, 0), &op);
+        };
+        for (unsigned split : {1u, 63u, 64u, 65u, 95u, 96u, 127u, 128u, 129u}) {
+            const unsigned n = split == 95 ? 254 : tokens;
+            for (unsigned i = 0; i < n; ++i) routes[i] = (i * 17 % n) >= split;
+            CCHECK(cudaMemcpy(ids, routes.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "wide ids");
+            CCHECK(cudaMemsetAsync(y, 0xfe, n * rows * sizeof(float), stream) == cudaSuccess, "wide poison");
+            CCHECK(project(0, n) == FTQ_OK, "wide prefill");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "wide sync");
+            const size_t bytes = n * rows * sizeof(float);
+            CCHECK(cudaMemcpy(actual.data(), y, bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "wide result");
+            CCHECK(cudaMemsetAsync(y, 0xff, bytes, stream) == cudaSuccess, "narrow poison");
+            for (unsigned i = 0; i < n; i += 32)
+                CCHECK(project(i, std::min(32u, n - i)) == FTQ_OK, "narrow reference");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "narrow sync");
+            CCHECK(cudaMemcpy(expected.data(), y, bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "narrow result");
+            CCHECK(std::memcmp(actual.data(), expected.data(), bytes) == 0, "wide expert reuse bitwise");
+        }
+        ftq_moe_table_destroy(table);
+        cudaFree(ids);
+        cudaFree(x);
+        cudaFree(y);
+        cudaFree(blob);
+    }
+
     /* 9b. CUDA MoE Shared Hidden-Side Rotation (SHARED_ROT_IN/OUT + FTQ_MOE_KEEP_ROT_OUT + ftq_fwht128) */
     {
         const uint32_t E = 3u, Rm = 128u, Km = 128u;

@@ -1559,7 +1559,13 @@ ftq_status moe_grouped_prefill(
     const bool need_f16_mma = allow_f16_mma && !all_w8_fast;
     const bool need_simt = !(all_w8_fast || all_f16_fast);
     const bool large_slots = (tbl->max_slots > 1024u);
-    const uint32_t mma_tile_m = (uint64_t(n_pairs) <= uint64_t(tbl->max_slots) * 22u) ? 32u : 64u;
+    // Only a homogeneous W8A8 bucket can use wide tiles. Mixed buckets and
+    // packed GLU share the 32/64-row planner with the FP16 kernels.
+    const bool wide = !glu && all_w8_fast && tbl->uniform_fixed && tbl->uniform_fb == 2 &&
+                      (tbl->uniform_nc == 32 || tbl->uniform_nc == 34) &&
+                      ctx->prop.major == 8 && ctx->prop.minor == 9 &&
+                      uint64_t(n_pairs) >= uint64_t(tbl->max_slots) * 128u;
+    const uint32_t mma_tile_m = wide ? 128u : (uint64_t(n_pairs) <= uint64_t(tbl->max_slots) * 22u ? 32u : 64u);
     const uint32_t min_tile_m = (all_w8_fast || all_f16_fast) ? mma_tile_m : 16u;
     const uint64_t max_tiles_u64 = std::min<uint64_t>(
         uint64_t(n_pairs),

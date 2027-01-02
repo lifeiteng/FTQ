@@ -383,7 +383,7 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_w8a8_mma_fast_kernel(
     const int8_t *q_x, unsigned k_pad32, const float *x_scales,
     float *d_y_rot, unsigned pr_max, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
     unsigned rows, PfGluDev glu) {
-    static_assert(M_TILE == 32 || M_TILE == 64, "M_TILE must be 32 or 64");
+    static_assert(M_TILE == 32 || M_TILE == 64 || (M_TILE == 128 && !PackedGlu));
     constexpr int N_CHUNKS = M_TILE / 8;
     alignas(16) __shared__ uint16_t lut_signed[FTQ_LUT_MAX_ENTRIES * 4u];
     alignas(16) __shared__ uint32_t sm_fine4[(NC > 0 && FB == 2) ? 256 : 1];
@@ -403,31 +403,41 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_w8a8_mma_fast_kernel(
     if (blockIdx.y >= total_yc) return;
     const Weights w = d_experts[td.slot];
 
-    /* Stage-0 prefetch is issued before the LUT build; each loader owns one row and one 16-byte chunk. */
-    const unsigned b_row = tid >> 2, b_q = tid & 3u;
-    const bool b_live = (b_row < unsigned(M_TILE)) && (b_row < td.count);
-    const int8_t *b_src = q_x;
-    if (b_live) {
-        const uint32_t pos = td.pair_begin + b_row;
-        b_src = q_x + pf_x_row(pos, d_pair_ids[pos], top_k, n_x_slots, x_is_sorted) * k_pad32 + b_q * 16u;
+    // A second 64-row stripe reuses the same decoded weight fragments.
+    // Resolve the sorted routing indices once, outside the K loop.
+    constexpr unsigned stripes = (M_TILE + 63) / 64;
+    const unsigned b_q = tid & 3u;
+    const int8_t *sources[stripes]{};
+    #pragma unroll
+    for (unsigned j = 0; j < stripes; ++j) {
+        const unsigned row = (tid >> 2) + 64u * j;
+        if (row < td.count) {
+            const uint32_t pos = td.pair_begin + row;
+            sources[j] = q_x + pf_x_row(pos, d_pair_ids[pos], top_k, n_x_slots, x_is_sorted) * k_pad32 + b_q * 16u;
+        }
     }
     auto load_b = [&](unsigned stage, unsigned k0) {
-        if (b_row >= unsigned(M_TILE)) return;
-        uint32_t *dst = &sm_b[stage][b_row][(b_q ^ ((b_row >> 1) & 3u)) * 4u];
-        const int8_t *src = b_src + k0;
-        const bool in_k = (k0 + b_q * 16u + 16u <= k_pad32);
-        if (b_live && in_k && pf_aligned16(src)) {
-            pf_copy16(dst, src);
-        } else if (b_live && in_k) {
-            uint32_t v[4];
-            #pragma unroll
-            for (unsigned q = 0u; q < 4u; ++q) {
-                v[q] = uint32_t(uint8_t(src[4u * q])) | (uint32_t(uint8_t(src[4u * q + 1u])) << 8) |
-                       (uint32_t(uint8_t(src[4u * q + 2u])) << 16) | (uint32_t(uint8_t(src[4u * q + 3u])) << 24);
+        #pragma unroll
+        for (unsigned j = 0; j < stripes; ++j) {
+            const unsigned b_row = (tid >> 2) + 64u * j;
+            if (b_row >= unsigned(M_TILE)) continue;
+            const bool b_live = sources[j] != nullptr;
+            uint32_t *dst = &sm_b[stage][b_row][(b_q ^ ((b_row >> 1) & 3u)) * 4u];
+            const int8_t *src = b_live ? sources[j] + k0 : nullptr;
+            const bool in_k = (k0 + b_q * 16u + 16u <= k_pad32);
+            if (b_live && in_k && pf_aligned16(src)) {
+                pf_copy16(dst, src);
+            } else if (b_live && in_k) {
+                uint32_t v[4];
+                #pragma unroll
+                for (unsigned q = 0u; q < 4u; ++q) {
+                    v[q] = uint32_t(uint8_t(src[4u * q])) | (uint32_t(uint8_t(src[4u * q + 1u])) << 8) |
+                           (uint32_t(uint8_t(src[4u * q + 2u])) << 16) | (uint32_t(uint8_t(src[4u * q + 3u])) << 24);
+                }
+                *reinterpret_cast<uint4 *>(dst) = make_uint4(v[0], v[1], v[2], v[3]);
+            } else {
+                pf_zero16(dst);
             }
-            *reinterpret_cast<uint4 *>(dst) = make_uint4(v[0], v[1], v[2], v[3]);
-        } else {
-            pf_zero16(dst);
         }
     };
     load_b(0u, 0u);
@@ -686,7 +696,12 @@ ftq_status launch_moe_grouped_w8a8_fast(
                        d_pair_ids, top_k, n_x_slots, x_is_sorted, d_qx, k_pad32, d_xsc,
                        d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, eff_rows};
     const PfGluDev glu{};
-    if (mma_tile_m <= 32u) pf_launch_w8<32, false>(tbl, a, glu, g_tiles, stream);
+    if (mma_tile_m == 128u) {
+        if (!tbl->uniform_fixed || tbl->uniform_fb != 2) return FTQ_ERROR_UNSUPPORTED;
+        if (tbl->uniform_nc == 32) pf_launch_w8_one<32, 2, 128, false>(a, glu, g_tiles, stream);
+        else if (tbl->uniform_nc == 34) pf_launch_w8_one<34, 2, 128, false>(a, glu, g_tiles, stream);
+        else return FTQ_ERROR_UNSUPPORTED;
+    } else if (mma_tile_m <= 32u) pf_launch_w8<32, false>(tbl, a, glu, g_tiles, stream);
     else pf_launch_w8<64, false>(tbl, a, glu, g_tiles, stream);
     return status(cudaGetLastError());
 }
