@@ -56,6 +56,24 @@ int RunWorker(const char *out_path) {
             return original(obj, selector, source, opts, error);
         }));
 #endif
+    // The worker only submits dense operations. Watch the default (no archive)
+    // path for accidental construction of unrelated epilogue pipelines.
+    if (!std::getenv("FTQ_METAL_CACHE")) {
+        SEL create = @selector(newComputePipelineStateWithFunction:error:);
+        Method method = class_getInstanceMethod(object_getClass(MTLCreateSystemDefaultDevice()), create);
+        if (!method) return 14;
+        typedef id (*NewPipeline)(id, SEL, id<MTLFunction>, NSError **) __attribute__((ns_returns_retained));
+        NewPipeline original = reinterpret_cast<NewPipeline>(method_getImplementation(method));
+        method_setImplementation(method, imp_implementationWithBlock(
+            ^id(id obj, id<MTLFunction> fn, NSError **error) __attribute__((ns_returns_retained)) {
+                if ([fn.name hasPrefix:@"ep_"] && ![fn.name hasPrefix:@"ep_dense_f32_m1_s"] &&
+                    ![fn.name isEqualToString:@"ep_dense_f32_m8"]) {
+                    std::fprintf(stderr, "unexpected dense pipeline: %s\n", fn.name.UTF8String);
+                    std::exit(15);
+                }
+                return original(obj, create, fn, error);
+            }));
+    }
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
     ftq_ctx *ctx = nullptr;

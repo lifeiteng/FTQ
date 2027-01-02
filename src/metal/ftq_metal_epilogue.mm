@@ -31,6 +31,7 @@ __attribute__((visibility("hidden")))
 @interface FTQEpilogueState : NSObject {
 @public
     std::mutex mu;
+    std::once_flag denseFallbackOnce, moeOnce;
     bool tried;
     bool ok;
     bool mmaTgMemOk;
@@ -3318,35 +3319,6 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
     if (!br::compile_pair(dev, src, opts, st->lib, st->libFast, "epilogue")) return nil;
     st->archive = br::archive_open(dev, "ep", src, "safe");
     st->archiveFast = br::archive_open(dev, "ep", src, "fast");
-    st->applyDense = make_pipeline(st, dev, st->libFast, @"ep_apply_dense", 256u); /* dispatched as 64 x 4 */
-    st->applyMoe = make_pipeline(st, dev, st->libFast, @"ep_apply_moe", 256u);
-    st->applyFwhtDense = make_pipeline(st, dev, st->lib, @"ep_fwht_post_apply_dense", 256u);
-    st->applyFwhtMoeSorted = make_pipeline(st, dev, st->lib, @"ep_fwht_post_apply_moe_sorted", 256u);
-    st->applyFwhtMoePairs = make_pipeline(st, dev, st->lib, @"ep_fwht_post_apply_moe_pairs", 256u);
-    st->moeIntersectDualSlots = make_pipeline(st, dev, st->libFast, @"ep_moe_intersect_dual_slots", 128u);
-    st->moeIntersectDualValid = make_pipeline(st, dev, st->libFast, @"ep_moe_intersect_dual_valid", 128u);
-    {
-        ushort zero_us = 0u;
-        uint32_t zero_u32 = 0u;
-        bool var_true = true, flag_false = false;
-        MTLFunctionConstantValues *wsum_fc = [MTLFunctionConstantValues new];
-        [wsum_fc setConstantValue:&zero_us type:MTLDataTypeUShort atIndex:0];
-        [wsum_fc setConstantValue:&zero_us type:MTLDataTypeUShort atIndex:1];
-        [wsum_fc setConstantValue:&var_true type:MTLDataTypeBool atIndex:2];
-        [wsum_fc setConstantValue:&zero_u32 type:MTLDataTypeUInt atIndex:3];
-        [wsum_fc setConstantValue:&zero_u32 type:MTLDataTypeUInt atIndex:4];
-        [wsum_fc setConstantValue:&zero_u32 type:MTLDataTypeUInt atIndex:5];
-        [wsum_fc setConstantValue:&flag_false type:MTLDataTypeBool atIndex:6];
-        [wsum_fc setConstantValue:&flag_false type:MTLDataTypeBool atIndex:7];
-        Pipeline wp = br::archive_pipeline(st->archive, dev, st->lib, @"ep_moe_weighted_sum_slots", wsum_fc, 256u);
-        if (!wp) return nil;
-        st->moeWeightedSumSlots = wp;
-    }
-    if (!st->applyDense || !st->applyMoe || !st->applyFwhtDense ||
-        !st->applyFwhtMoeSorted || !st->applyFwhtMoePairs ||
-        !st->moeIntersectDualSlots || !st->moeIntersectDualValid || !st->moeWeightedSumSlots) {
-        return nil;
-    }
     st->mmaTgMemOk = dev.maxThreadgroupMemoryLength >= 16384u;
     st->isApple10 = br::ctx_is_apple10(c);
     const char *fm = std::getenv("FTQ_METAL_EPILOGUE_FORCE_MMA");
@@ -3400,6 +3372,39 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
     return st;
 }
 
+// Keep the shared libraries, but only pay for routing and reduction on MoE use.
+bool ensure_moe_pipelines(FTQEpilogueState *st, id<MTLDevice> dev) {
+    std::call_once(st->moeOnce, [&] {
+        std::lock_guard<std::mutex> g(st->mu);
+        st->applyMoe = make_pipeline(st, dev, st->libFast, @"ep_apply_moe", 256u);
+        st->applyFwhtMoeSorted = make_pipeline(st, dev, st->lib, @"ep_fwht_post_apply_moe_sorted", 256u);
+        st->applyFwhtMoePairs = make_pipeline(st, dev, st->lib, @"ep_fwht_post_apply_moe_pairs", 256u);
+        st->moeIntersectDualSlots = make_pipeline(st, dev, st->libFast, @"ep_moe_intersect_dual_slots", 128u);
+        st->moeIntersectDualValid = make_pipeline(st, dev, st->libFast, @"ep_moe_intersect_dual_valid", 128u);
+        {
+            ushort zero_us = 0u;
+            uint32_t zero_u32 = 0u;
+            bool var_true = true, flag_false = false;
+            MTLFunctionConstantValues *wsum_fc = [MTLFunctionConstantValues new];
+            [wsum_fc setConstantValue:&zero_us type:MTLDataTypeUShort atIndex:0];
+            [wsum_fc setConstantValue:&zero_us type:MTLDataTypeUShort atIndex:1];
+            [wsum_fc setConstantValue:&var_true type:MTLDataTypeBool atIndex:2];
+            [wsum_fc setConstantValue:&zero_u32 type:MTLDataTypeUInt atIndex:3];
+            [wsum_fc setConstantValue:&zero_u32 type:MTLDataTypeUInt atIndex:4];
+            [wsum_fc setConstantValue:&zero_u32 type:MTLDataTypeUInt atIndex:5];
+            [wsum_fc setConstantValue:&flag_false type:MTLDataTypeBool atIndex:6];
+            [wsum_fc setConstantValue:&flag_false type:MTLDataTypeBool atIndex:7];
+            Pipeline wp = br::archive_pipeline(st->archive, dev, st->lib, @"ep_moe_weighted_sum_slots", wsum_fc, 256u);
+            st->moeWeightedSumSlots = wp;
+        }
+        ep_flush_archives(st);
+    });
+    return st->applyMoe && st->applyFwhtMoeSorted && st->applyFwhtMoePairs &&
+           st->moeIntersectDualSlots && st->moeIntersectDualValid && st->moeWeightedSumSlots;
+}
+
+enum class EpKind : uint64_t { Gemv, Glu, Batch8, Matrix, W8A8, Moe, Reduce };
+
 /* Function-constant specialisation key shared by both GLU branches (generic = runtime rate parameters). */
 struct SpecKey {
     bool generic = true;
@@ -3419,9 +3424,9 @@ Pipeline make_specialized(FTQEpilogueState *st, id<MTLDevice> dev, id<MTLLibrary
     return br::archive_pipeline(ep_archive_for_lib(st, lib), dev, lib, name, v, 128u);
 }
 
-bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const EpPipes **out) {
+bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, EpKind kind, const SpecKey &k, const EpPipes **out) {
     std::lock_guard<std::mutex> g(st->mu);
-    const uint64_t key = k.generic
+    const uint64_t rate = k.generic
                              ? 0ull
                              : ((1ull << 48) | (uint64_t(k.gemv_is_e2m1 ? 1u : 0u) << 47) |
                                 (uint64_t(k.e2m1_clut ? 1u : 0u) << 46) |
@@ -3429,6 +3434,8 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const 
                                 (uint64_t(k.gemm_is_e2m1 ? 1u : 0u) << 44) |
                                 (uint64_t(k.allow_clut ? 1u : 0u) << 43) |
                                 (uint64_t(k.lut_entries) << 16) | (uint64_t(k.nc) << 4) | k.fine_bits);
+    // Generic rates also need distinct, immutable entries for each operation.
+    const uint64_t key = (uint64_t(kind) << 56) | rate;
     auto it = st->pipeMap.find(key);
     if (it == st->pipeMap.end()) {
         ushort nc = k.generic ? 0u : k.nc, fb = k.generic ? 0u : k.fine_bits;
@@ -3455,45 +3462,56 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const 
         };
         MTLFunctionConstantValues *v_gemv   = make_v(gemv_e2m1, e2m1_clut, allow_clut);
         MTLFunctionConstantValues *v_gemm   = make_v(gemm_e2m1, false, true);
-        MTLFunctionConstantValues *v_h2_dev = gemm_e2m1 ? make_v(false, false, true) : v_gemm;
         MTLFunctionConstantValues *v_fp4    = make_v(true, false, true);
         EpPipes ep{};
-        ep.denseM1[0] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_s4", v_gemv);
-        ep.denseM1[1] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_s8", v_gemv);
-        ep.denseM1[2] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_s16", v_gemv);
-        ep.denseM1Glu[0] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_glu_s4", v_gemv);
-        ep.denseM1Glu[1] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_glu_s8", v_gemv);
-        ep.denseM1Glu[2] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_glu_s16", v_gemv);
-        ep.denseM8 = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m8", v_gemm);
-        ep.gemmMma = st->mmaTgMemOk ? make_specialized(st, dev, st->libFast, @"ep_gemm_mma", v_gemm) : nil;
-        ep.gemmTensor = make_specialized(st, dev, st->libTensor, @"ep_gemm_tensor", v_gemm);
-        ep.gemmFp4Tensor =
-            (!k.generic && k.use_fp4_tensor && fb == 0u) ? make_specialized(st, dev, st->libTensorFp4, @"ep_gemm_fp4_tensor", v_fp4) : nil;
-        ep.moeGemv[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_s4", v_gemv);
-        ep.moeGemv[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_s8", v_gemv);
-        ep.moeGemv[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_s16", v_gemv);
-        ep.moeGemvGlu[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_s4", v_gemv);
-        ep.moeGemvGlu[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_s8", v_gemv);
-        ep.moeGemvGlu[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_s16", v_gemv);
-        ep.moeGemvDev[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_dev_s4", v_gemm);
-        ep.moeGemvDev[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_dev_s8", v_gemm);
-        ep.moeGemvDev[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_dev_s16", v_gemm);
-        ep.moeGemvGluDev[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_dev_s4", v_gemm);
-        ep.moeGemvGluDev[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_dev_s8", v_gemm);
-        ep.moeGemvGluDev[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_dev_s16", v_gemm);
-        ep.moeReduce[0] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_s8", v_gemv);
-        ep.moeReduce[1] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_s16", v_gemv);
-        ep.moeReduceDev[0] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_dev_s8", v_h2_dev);
-        ep.moeReduceDev[1] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_dev_s16", v_h2_dev);
-        ep.moeGroupedMma = st->mmaTgMemOk ? make_specialized(st, dev, st->libFast, @"ep_moe_grouped_mma", v_gemm) : nil;
-        ep.moeGroupedTensor = make_specialized(st, dev, st->libTensor, @"ep_moe_grouped_tensor", v_gemm);
-        ep.moeGroupedFp4Tensor =
-            (!k.generic && k.use_fp4_tensor && fb == 0u) ? make_specialized(st, dev, st->libTensorFp4, @"ep_moe_grouped_fp4_tensor", v_fp4) : nil;
-        ep.gemmW8A8Tensor = st->isApple10 ? make_specialized(st, dev, st->libTensor, @"ep_gemm_w8a8_tensor", v_gemm) : nil;
-        ep.moeGroupedW8A8Tensor = st->isApple10 ? make_specialized(st, dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v_gemm) : nil;
+        if (kind == EpKind::Gemv) {
+            ep.denseM1[0] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_s4", v_gemv);
+            ep.denseM1[1] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_s8", v_gemv);
+            ep.denseM1[2] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_s16", v_gemv);
+            if (!ep.denseM1[0]) return false;
+        } else if (kind == EpKind::Glu) {
+            ep.denseM1Glu[0] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_glu_s4", v_gemv);
+            ep.denseM1Glu[1] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_glu_s8", v_gemv);
+            ep.denseM1Glu[2] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_glu_s16", v_gemv);
+            if (!ep.denseM1Glu[0]) return false;
+        } else if (kind == EpKind::Batch8) {
+            ep.denseM8 = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m8", v_gemm);
+            if (!ep.denseM8) return false;
+        } else if (kind == EpKind::Matrix) {
+            ep.gemmMma = st->mmaTgMemOk ? make_specialized(st, dev, st->libFast, @"ep_gemm_mma", v_gemm) : nil;
+            ep.gemmTensor = make_specialized(st, dev, st->libTensor, @"ep_gemm_tensor", v_gemm);
+            ep.gemmFp4Tensor =
+                (!k.generic && k.use_fp4_tensor && fb == 0u) ? make_specialized(st, dev, st->libTensorFp4, @"ep_gemm_fp4_tensor", v_fp4) : nil;
+        } else if (kind == EpKind::W8A8) {
+            ep.gemmW8A8Tensor = st->isApple10 ? make_specialized(st, dev, st->libTensor, @"ep_gemm_w8a8_tensor", v_gemm) : nil;
+        } else if (kind == EpKind::Moe) {
+            ep.moeGemv[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_s4", v_gemv);
+            ep.moeGemv[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_s8", v_gemv);
+            ep.moeGemv[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_s16", v_gemv);
+            ep.moeGemvGlu[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_s4", v_gemv);
+            ep.moeGemvGlu[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_s8", v_gemv);
+            ep.moeGemvGlu[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_s16", v_gemv);
+            ep.moeGemvDev[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_dev_s4", v_gemm);
+            ep.moeGemvDev[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_dev_s8", v_gemm);
+            ep.moeGemvDev[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_dev_s16", v_gemm);
+            ep.moeGemvGluDev[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_dev_s4", v_gemm);
+            ep.moeGemvGluDev[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_dev_s8", v_gemm);
+            ep.moeGemvGluDev[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_dev_s16", v_gemm);
+            ep.moeGroupedMma = st->mmaTgMemOk ? make_specialized(st, dev, st->libFast, @"ep_moe_grouped_mma", v_gemm) : nil;
+            ep.moeGroupedTensor = make_specialized(st, dev, st->libTensor, @"ep_moe_grouped_tensor", v_gemm);
+            ep.moeGroupedFp4Tensor =
+                (!k.generic && k.use_fp4_tensor && fb == 0u) ? make_specialized(st, dev, st->libTensorFp4, @"ep_moe_grouped_fp4_tensor", v_fp4) : nil;
+            ep.moeGroupedW8A8Tensor = st->isApple10 ? make_specialized(st, dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v_gemm) : nil;
+            if (!ep.moeGemv[0] || !ep.moeGemvGlu[0] || !ep.moeGemvDev[0] || !ep.moeGemvGluDev[0]) return false;
+        } else {
+            MTLFunctionConstantValues *v_h2_dev = gemm_e2m1 ? make_v(false, false, true) : v_gemm;
+            ep.moeReduce[0] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_s8", v_gemv);
+            ep.moeReduce[1] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_s16", v_gemv);
+            ep.moeReduceDev[0] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_dev_s8", v_h2_dev);
+            ep.moeReduceDev[1] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_dev_s16", v_h2_dev);
+            if (!ep.moeReduceDev[0]) return false;
+        }
         ep_flush_archives(st);
-        if (!ep.denseM1[0] || !ep.denseM1Glu[0] || !ep.denseM8 || !ep.moeGemv[0] || !ep.moeGemvGlu[0] ||
-            !ep.moeGemvDev[0] || !ep.moeGemvGluDev[0] || !ep.moeReduceDev[0]) return false;
         it = st->pipeMap.emplace(key, std::move(ep)).first;
     }
     *out = &it->second;
@@ -3986,13 +4004,20 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
         const bool same_rot = !any_pt && (!dual || same_in_rotation(wa, wg));
         const SpecKey dkey = any_pt ? SpecKey{} : dense_spec_key(is_apple10, wa, dual ? &wg : nullptr, glu);
         const EpPipes *pp = nullptr;
-        if (fusable && !get_pipes(st, dev, dkey, &pp)) return FTQ_ERROR_BACKEND;
-        const bool use_w8a8 =
-            w8_cand && pp && (pp->gemmW8A8Tensor != nil) &&
-            (br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_i8_batch) != nil);
+        if (fusable && w8_cand && br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_i8_batch) &&
+            !get_pipes(st, dev, EpKind::W8A8, dkey, &pp)) return FTQ_ERROR_BACKEND;
+        const bool use_w8a8 = pp && pp->gemmW8A8Tensor;
         const bool use_fp16_mma =
             (!use_w8a8) && f16_batch_ok && ((gemm_flags & FTQ_PREC_ALLOW_FP16) != 0u) && fp16_safe;
         const bool use_mma = use_w8a8 || use_fp16_mma;
+        const bool single = batch == 1u || exec_mode == FTQ_EXEC_DECODE;
+        if (fusable && !use_w8a8) {
+            const EpKind kind = use_fp16_mma ? EpKind::Matrix
+                              : !single      ? EpKind::Batch8
+                              : glu          ? EpKind::Glu
+                                             : EpKind::Gemv;
+            if (!get_pipes(st, dev, kind, dkey, &pp)) return FTQ_ERROR_BACKEND;
+        }
         const bool bind_e2m1_dense_gemv = !dkey.generic && dkey.gemv_is_e2m1;
         const bool bind_e2m1_dense_gemm = !dkey.generic && dkey.gemm_is_e2m1;
         const bool force_mma = use_mma && [&]() {
@@ -4160,7 +4185,7 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
                 ea.xb_limit = xfb ? wg.pc : cols;
             }
             ea.x_shared = (xb_buf == xa_buf && xb_off == xa_off && ea.ld_xb == ea.ld_xa && ea.xb_limit == ea.xa_limit) ? 1u : 0u;
-            const uint32_t mb = (batch == 1u || exec_mode == FTQ_EXEC_DECODE) ? 1u : 8u;
+            const uint32_t mb = single ? 1u : 8u;
             const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
             const auto &m1_pipes = glu ? pp->denseM1Glu : pp->denseM1;
             const uint32_t vi = (mb == 1u) ? splitk_variant(m1_pipes, n_tr, ea.a_k_tiles) : 0u;
@@ -4218,6 +4243,15 @@ ftq_status metal_encode_gemm_f32_with_epilogue(
             if (owned) [e endEncoding];
             return FTQ_OK;
         }
+
+        // Both remaining paths apply the epilogue after a separate GEMM.
+        std::call_once(st->denseFallbackOnce, [&] {
+            std::lock_guard<std::mutex> g(st->mu);
+            st->applyDense = make_pipeline(st, dev, st->libFast, @"ep_apply_dense", 256u);
+            st->applyFwhtDense = make_pipeline(st, dev, st->lib, @"ep_fwht_post_apply_dense", 256u);
+            ep_flush_archives(st);
+        });
+        if (!st->applyDense || !st->applyFwhtDense) return FTQ_ERROR_BACKEND;
 
         /* Fused post-FWHT + epilogue path for rot_out dense ops (skips intermediate fwht128 crop + apply). */
         if (!any_pt && rot_out && packed_ok && pc_ok && (!is_packed || (out_rows % 128u) == 0u)) {
@@ -4547,7 +4581,7 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
                                              by_obj, off_y);
         }
         FTQEpilogueState *st = epilogue_state(ctx);
-        if (!st) return FTQ_ERROR_BACKEND;
+        if (!st || !ensure_moe_pipelines(st, dev)) return FTQ_ERROR_BACKEND;
 
         MoeArgsMirror ma{};
         ma.n_pairs = n_pairs;
@@ -4592,7 +4626,7 @@ ftq_status metal_encode_moe_gemm_f32_with_epilogue(
         const SpecKey mkey = any_pt ? SpecKey{} : moe_spec_key(is_apple10, ta, dual ? &tg : nullptr);
         const EpPipes *pp = nullptr;
         const bool try_grouped = can_w8a8 || can_fp16;
-        if (!any_pt && (try_grouped ? grouped_fusable : gemv_fusable) && !get_pipes(st, dev, mkey, &pp)) return FTQ_ERROR_BACKEND;
+        if (!any_pt && (try_grouped ? grouped_fusable : gemv_fusable) && !get_pipes(st, dev, EpKind::Moe, mkey, &pp)) return FTQ_ERROR_BACKEND;
         const bool use_w8a8_grouped = can_w8a8 && pp && (pp->moeGroupedW8A8Tensor != nil) &&
                                       (br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_i8) != nil);
         const bool use_fp16_grouped = (!use_w8a8_grouped) && can_fp16;
@@ -5309,7 +5343,7 @@ ftq_status metal_encode_moe_gemm_f32_weighted_reduce(
         }
 
         FTQEpilogueState *st = epilogue_state(ctx);
-        if (!st) return FTQ_ERROR_BACKEND;
+        if (!st || !ensure_moe_pipelines(st, dev)) return FTQ_ERROR_BACKEND;
 
         /* Fast Grouped Tensor weighted-reduce path for prefill batches (T >= 16 or EXEC_PREFILL):
          * computes expert-grouped matmul2d into scratch [n_pairs, pr_max] + 1 lightweight weighted-sum reduce kernel
@@ -5388,7 +5422,7 @@ ftq_status metal_encode_moe_gemm_f32_weighted_reduce(
         }
 
         const EpPipes *pp = nullptr;
-        if (!get_pipes(st, dev, mkey, &pp)) return FTQ_ERROR_BACKEND;
+        if (!get_pipes(st, dev, EpKind::Reduce, mkey, &pp)) return FTQ_ERROR_BACKEND;
 
         const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
         const uint32_t tokens_for_split = (exec_mode == FTQ_EXEC_DECODE) ? 1u : n_tokens;
