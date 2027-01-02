@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_gemv_splitk.cuh"
+#include "ftq_cuda_gemv_rates.cuh"
 #include "ftq_cuda_splitk.cuh"
 #include "ftq_cuda_w8a8_dispatch.h"
 
@@ -92,7 +93,8 @@ __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2(
 #endif
                     {
                         planes = load_planes(tile + nc / 2u, fb, r);
-                        load_states_halfwarp<NC, true>(base, tw, first, tiles, r, nc, states);
+                        constexpr bool half_io = std::is_same_v<X, uint16_t> && std::is_same_v<Y, uint16_t>;
+                        load_states_halfwarp<NC, true, half_io>(base, tw, first, tiles, r, nc, states);
                     }
                 }
                 if constexpr (IsF32) {
@@ -1045,7 +1047,9 @@ ftq_status dispatch_gemv_h2_rate(Weights v, dim3 g, const X *x, unsigned nx,
         gemv_h2<NC, FB, LB, true, SplitK, H2_WARPS><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>(
             v, x, nx, y, ny, splitk_partials, splitk_counters);
     };
-    const bool matched = dispatch_rate<Rate20>(v.fixed.nc, v.fixed.fine_bits, [&](auto rate) {
+    using Rates = std::conditional_t<std::is_same_v<X, uint16_t> && std::is_same_v<Y, uint16_t> &&
+                                     !SplitK && H2_WARPS == 4, HalfGemvRates, Rate20>;
+    const bool matched = dispatch_rate<Rates>(v.fixed.nc, v.fixed.fine_bits, [&](auto rate) {
         dispatch_lut_bits(v.lut_mask == 511u, [&](auto lb) { launch(rate, lb); });
     });
     if (!matched) {

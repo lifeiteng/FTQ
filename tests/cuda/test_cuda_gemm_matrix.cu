@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "test_cuda_common.cuh"
+#include "../../src/cuda/ftq_cuda_gemv_rates.cuh"
 #include "test_cuda_f16_dispatch.h"
 #include "../../src/cuda/ftq_cuda_w8a8_dispatch.h"
 
@@ -165,6 +166,14 @@ int ftq_test_cuda_gemm_matrix(void) {
 
     /* 1. All 57 rates x 5 LUT kinds on odd-tail unrotated shape 17x19 (plus aligned 32x64 on all 57 rates INT8_1024, FP16_1024, E2M1_1024) */
     for (uint16_t q3 = FTQ_RATE_Q3_MIN; q3 <= FTQ_RATE_Q3_MAX; ++q3) {
+        ftq_rate_spec spec{};
+        CCHECK(ftq_rate_info(q3, &spec) == FTQ_OK, "GEMV rate spec");
+        bool exact = false;
+        using namespace ftq_cuda_internal;
+        const bool matched = dispatch_rate<HalfGemvRates>(spec.nc, spec.fine_bits, [&](auto tag) {
+            exact = decltype(tag)::nc == spec.nc && decltype(tag)::fb == spec.fine_bits;
+        });
+        CCHECK(matched && exact, "missing static FP16 GEMV specialization");
         for (int lk_idx = 0; lk_idx < 5; ++lk_idx) {
             auto st17 = make_synth_tensor(17u, 19u, q3, lut_kinds[lk_idx], 0.0f, -1, 100u + lk_idx);
             if (verify_tensor_cuda_vs_cpu(ctx, st17.view, stream, true) != 0) return 1;

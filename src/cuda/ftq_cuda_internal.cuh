@@ -1120,7 +1120,7 @@ static __device__ __forceinline__ void dot_tile_h2(
 
 // Half-warp (16-thread) coalesced load using a 4-word sliding window + __funnelshift_r to extract all 8 coarse states;
 // for an odd tail tile, the out-of-bounds half-warp loads 0 while still participating in full-mask shuffles.
-template<int NC_STATIC, bool FullTile>
+template<int NC_STATIC, bool FullTile, bool FixedWindow = false>
 static __device__ __forceinline__ void load_states_halfwarp(
     const uint32_t *base, unsigned tw, unsigned first, unsigned tiles,
     unsigned r, unsigned nc_dyn, unsigned (&states)[8]) {
@@ -1169,7 +1169,8 @@ static __device__ __forceinline__ void load_states_halfwarp(
             uint32_t curr = step ? w1 : w0;
             states[i] = __funnelshift_r(curr, w0, (32u - end_i) & 31u) & 0xffffu;
         }
-    } else if constexpr (NC_STATIC == 40 || NC_STATIC == 48 || (NC_STATIC > 0 && NC_STATIC <= 36)) {
+    } else if constexpr (NC_STATIC == 40 || NC_STATIC == 48 ||
+                         (NC_STATIC > 0 && NC_STATIC <= 36 && !(FixedWindow && NC_STATIC == 34))) {
         unsigned wi_min = (end0 - 1u) >> 5;
         unsigned idx0 = wi_min ? (wi_min - 1u) : (N - 1u);
         unsigned idx1 = wi_min;
@@ -1194,14 +1195,28 @@ static __device__ __forceinline__ void load_states_halfwarp(
         uint32_t w0 = fetch(idx0);
         uint32_t w1 = fetch(idx1);
         uint32_t w2 = fetch(idx2);
-        #pragma unroll
-        for (unsigned i = 0u; i < 8u; ++i) {
-            unsigned end_i = ((8u * r + i + 1u) * nc) >> 3;
-            int wi = int((end_i - 1u) >> 5);
-            unsigned d = unsigned(wi - base_wi_s);
-            uint32_t curr = (d == 0u) ? w0 : ((d == 1u) ? w1 : w2);
-            uint32_t prev = (d <= 1u) ? w0 : w1;
-            states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
+        if constexpr (FixedWindow && NC_STATIC > 0) {
+            // The eight 16-bit states span at most 57 bits. Align their
+            // first bit once so every extraction uses a constant shift.
+            static_assert(NC_STATIC <= 46);
+            const unsigned start = (end0 - 16u) & 31u;
+            const uint32_t a = __funnelshift_l(w1, w0, start);
+            const uint32_t b = __funnelshift_l(w2, w1, start);
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned end = 16u + (i + 1u) * NC_STATIC / 8u - NC_STATIC / 8u;
+                states[i] = (end <= 32u ? a >> (32u - end) : __funnelshift_r(b, a, 64u - end)) & 0xffffu;
+            }
+        } else {
+            #pragma unroll
+            for (unsigned i = 0u; i < 8u; ++i) {
+                unsigned end_i = ((8u * r + i + 1u) * nc) >> 3;
+                int wi = int((end_i - 1u) >> 5);
+                unsigned d = unsigned(wi - base_wi_s);
+                uint32_t curr = (d == 0u) ? w0 : ((d == 1u) ? w1 : w2);
+                uint32_t prev = (d <= 1u) ? w0 : w1;
+                states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
+            }
         }
     }
 }
