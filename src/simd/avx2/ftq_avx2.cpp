@@ -4,6 +4,7 @@
 // FTQ AVX2 kernels.
 #include "ftq_internal.hpp"
 #include "ftq_batch.hpp"
+#include "../ftq_x86_states.hpp"
 #include <immintrin.h>
 
 namespace ftq_internal {
@@ -48,8 +49,7 @@ Row coarse_row(const uint32_t *cw, unsigned nc, unsigned row, const PairLutF32 &
         for (unsigned i = 0; i < 8; ++i)
             states[i] = uint16_t(bits >> (28 - 4 * i));
     } else {
-        for (unsigned i = 0; i < 8; ++i)
-            states[i] = ftq_extract_state_tb(cw, ftq_pair_end_bit(row * 8 + i, nc), nc);
+        x86_row_states(cw, nc, row, states);
     }
     const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(states));
     const __m256i h = _mm256_mullo_epi32(s, _mm256_set1_epi32(FTQ_FIB_HASH));

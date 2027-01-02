@@ -4,6 +4,7 @@
 // FTQ AVX512 kernels.
 #include "ftq_internal.hpp"
 #include "ftq_batch.hpp"
+#include "../ftq_x86_states.hpp"
 #include <immintrin.h>
 
 namespace ftq_internal {
@@ -54,8 +55,7 @@ Row coarse_row(const uint32_t *cw, unsigned nc, unsigned row, const PairLutF32 &
         for (unsigned i = 0; i < 8; ++i)
             states[i] = uint16_t(bits >> (28 - 4 * i));
     } else {
-        for (unsigned i = 0; i < 8; ++i)
-            states[i] = ftq_extract_state_tb(cw, ftq_pair_end_bit(row * 8 + i, nc), nc);
+        x86_row_states(cw, nc, row, states);
     }
     // Duplicate each state into adjacent lanes for a single interleaved gather.
     const __m512i pairs = _mm512_permutexvar_epi32(

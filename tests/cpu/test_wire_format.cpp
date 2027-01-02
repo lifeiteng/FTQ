@@ -5,6 +5,7 @@
 #include "ftq/ftq.hpp"
 #include "ftq_backend_vtable.h"
 #include "../../src/core/ftq_internal.hpp"
+#include "../../src/simd/ftq_x86_states.hpp"
 #include "../fixtures/golden_blobs.hpp"
 
 #include <cmath>
@@ -183,6 +184,23 @@ static int verify_golden_fixture(ftq_ctx *ctx, const char *name,
 } // namespace
 
 int ftq_test_cpu_wire(void) {
+    // Exercise every bit of the ring, including row zero's wrapped prefix.
+    for (unsigned nc = 16; nc <= 46; nc += 2) {
+        for (unsigned bit = 0; bit < 16 * nc; ++bit) {
+            uint32_t words[23]{};
+            words[bit / 32] = 1u << (bit % 32);
+            for (unsigned r = 0; r < 16; ++r) {
+                uint32_t states[8];
+                ftq_internal::x86_row_states(words, nc, r, states);
+                for (unsigned p = 0; p < 8; ++p) {
+                    const auto end = ftq_internal::ftq_pair_end_bit(r * 8 + p, nc);
+                    CHECK(states[p] == ftq_internal::ftq_extract_state_tb(words, end, nc),
+                          "x86 coarse row window");
+                }
+            }
+        }
+    }
+
     CHECK(ftq_abi_version() == FTQ_ABI_VERSION && FTQ_ABI_VERSION == 1u, "runtime ABI == 1");
 
     ftq_cpu_cfg cfg{};
