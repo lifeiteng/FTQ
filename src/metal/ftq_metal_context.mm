@@ -15,6 +15,25 @@
 @implementation FTQCmdScratchBatch
 @end
 
+__attribute__((visibility("hidden")))
+@interface FTQPipelineArchive : NSObject {
+@public
+    id<MTLBinaryArchive> archive;
+    NSString *path;
+    std::string tag;
+    std::mutex mu;
+    bool loaded_from_disk;
+    bool dirty;
+    bool logged_warm;
+    bool log_enabled;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t added;
+}
+@end
+@implementation FTQPipelineArchive
+@end
+
 using namespace ftq_metal_internal;
 
 namespace ftq_metal_internal {
@@ -32,19 +51,38 @@ ScopedMetalCmdEncoder::~ScopedMetalCmdEncoder() {
     g_borrowed_encoder = prev;
 }
 
-Pipeline pipeline(ftq_metal_ctx *c, id<MTLLibrary> library, NSString *name, MTLFunctionConstantValues *constants) {
-    NSError *error = nil;
-    id<MTLFunction> fn = constants
-                             ? [library newFunctionWithName:name constantValues:constants error:&error]
-                             : [library newFunctionWithName:name];
-    if (!constants && fn && fn.functionConstantsDictionary.count > 0) {
-        MTLFunctionConstantValues *empty = [MTLFunctionConstantValues new];
-        fn = [library newFunctionWithName:name constantValues:empty error:&error];
+static bool ftq_metal_cache_disabled() {
+    const char *env = std::getenv("FTQ_METAL_CACHE");
+    if (!env || !*env) return false;
+    return std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0;
+}
+
+static bool ftq_metal_cache_log_enabled() {
+    const char *env = std::getenv("FTQ_METAL_CACHE_LOG");
+    return env && std::strcmp(env, "1") == 0;
+}
+
+static NSString *ftq_metal_cache_dir() {
+    const char *env = std::getenv("FTQ_METAL_CACHE_DIR");
+    if (env && *env) {
+        return [NSString stringWithUTF8String:env];
     }
-    Pipeline p = fn ? [c->device newComputePipelineStateWithFunction:fn error:&error] : nil;
-    if (!p)
-        NSLog(@"FTQ Metal pipeline %@: %@", name, error);
-    return p;
+    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString *base = paths.count > 0 ? paths[0] : NSTemporaryDirectory();
+    return [base stringByAppendingPathComponent:@"ftq-metal"];
+}
+
+static id archive_for_library(const ftq_metal_ctx *c, id<MTLLibrary> library) {
+    if (!c || !library) return nil;
+    if (library == c->librarySafe) return c->archiveSafe;
+    if (library == c->libraryFast) return c->archiveFast;
+    if (library == c->libraryTensor) return c->archiveTensor;
+    if (library == c->libraryTensorFp4) return c->archiveTensorFp4;
+    return nil;
+}
+
+Pipeline pipeline(ftq_metal_ctx *c, id<MTLLibrary> library, NSString *name, MTLFunctionConstantValues *constants) {
+    return ftq_metal_bridge::archive_pipeline(archive_for_library(c, library), c->device, library, name, constants, 0u);
 }
 
 Buffer allocate(ftq_metal_ctx *c, size_t bytes, const void *source) {
@@ -452,6 +490,7 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         for (unsigned i = 0; i < 4; ++i)
             w->gemm_f16_split_k[i] = pipelines[first + i] != [NSNull null] ? pipelines[first + i] : nil;
     }
+    ftq_metal_bridge::ctx_flush_archives(c);
     return FTQ_OK;
 }
 
@@ -475,6 +514,7 @@ static void specialize_row_tile(ftq_metal_ctx *c, ftq_metal_tensor *w) {
             [built addObject:p];
         }
         c->cache[key] = pipelines = built;
+        ftq_metal_bridge::archive_flush(c->archiveFast);
     }
     for (unsigned i = 0u; i < 4u; ++i) w->gemm_row128[i] = pipelines[i];
 }
@@ -781,12 +821,14 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             NSLog(@"FTQ Metal shader compilation: %@", error);
             return FTQ_ERROR_BACKEND;
         }
+        c->archiveSafe = ftq_metal_bridge::archive_open(c->device, "core", mainSource, "safe");
         c->libraryFast = [c->device newLibraryWithSource:mainSource
                                                  options:[MTLCompileOptions new] error:&error];
         if (!c->libraryFast) {
             NSLog(@"FTQ Metal fast shader compilation: %@", error);
             return FTQ_ERROR_BACKEND;
         }
+        c->archiveFast = ftq_metal_bridge::archive_open(c->device, "core", mainSource, "fast");
         if ((c->isApple10 || [c->device supportsFamily:(MTLGPUFamily)1009]) &&
             [c->device supportsFamily:(MTLGPUFamily)5002]) {
             MTLCompileOptions *tOpts = [MTLCompileOptions new];
@@ -797,16 +839,19 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             }
             NSString *tensorSource = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShaderTensor];
             NSError *tErr = nil;
+            const char *tOptsTag = "t40s";
             id<MTLLibrary> tLib = [c->device newLibraryWithSource:tensorSource options:tOpts error:&tErr];
             if (!tLib) {
                 NSLog(@"FTQ Metal tensor shader compilation with Safe math failed (%@), retrying with default math options", tErr);
                 MTLCompileOptions *tFallbackOpts = [MTLCompileOptions new];
                 tFallbackOpts.languageVersion = (MTLLanguageVersion)(4u << 16);
                 tErr = nil;
+                tOptsTag = "t40f";
                 tLib = [c->device newLibraryWithSource:tensorSource options:tFallbackOpts error:&tErr];
             }
             if (tLib) {
-                Pipeline groupedT = pipeline(c.get(), tLib, @"moe_grouped_f16_tensor");
+                c->archiveTensor = ftq_metal_bridge::archive_open(c->device, "tensor", tensorSource, tOptsTag);
+                Pipeline groupedT = ftq_metal_bridge::archive_pipeline(c->archiveTensor, c->device, tLib, @"moe_grouped_f16_tensor", nil, 0u);
                 if (groupedT && groupedT.threadExecutionWidth == 32 && groupedT.maxTotalThreadsPerThreadgroup >= 128) {
                     c->libraryTensor = tLib;
                     c->moeGroupedF16Tensor = groupedT;
@@ -844,15 +889,18 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
                         }
                         NSString *fp4Source = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShaderTensorFp4];
                         NSError *fp4Err = nil;
+                        const char *fp4OptsTag = "t41s";
                         id<MTLLibrary> fp4Lib = [c->device newLibraryWithSource:fp4Source options:fp4Opts error:&fp4Err];
                         if (!fp4Lib) {
                             MTLCompileOptions *fp4Fallback = [MTLCompileOptions new];
                             fp4Fallback.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
                             fp4Err = nil;
+                            fp4OptsTag = "t41f";
                             fp4Lib = [c->device newLibraryWithSource:fp4Source options:fp4Fallback error:&fp4Err];
                         }
                         if (fp4Lib) {
                             c->libraryTensorFp4 = fp4Lib;
+                            c->archiveTensorFp4 = ftq_metal_bridge::archive_open(c->device, "tensor_fp4", fp4Source, fp4OptsTag);
                             c->hasFp4Tensor = true;
                         }
                     }
@@ -999,6 +1047,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
 #endif
             )
             return FTQ_ERROR_UNSUPPORTED;
+        ftq_metal_bridge::ctx_flush_archives(c.get());
         *out = c.release();
         return FTQ_OK;
     }
@@ -1344,7 +1393,9 @@ static void fill_weight_info_metal(const ftq_metal_tensor *w, ftq_weight_info *o
 }
 
 static void metal_ctx_destroy_cb(void *impl) {
-    delete static_cast<ftq_metal_ctx *>(impl);
+    auto *c = static_cast<ftq_metal_ctx *>(impl);
+    if (c) ftq_metal_bridge::ctx_flush_archives(c);
+    delete c;
 }
 
 static ftq_status metal_ctx_get_info_cb(const void *impl, ftq_ctx_info *out_info) {
@@ -2511,6 +2562,189 @@ namespace ftq_metal_bridge {
 
 id<MTLDevice> ctx_device(const ftq_metal_ctx *c) {
     return c ? c->device : nil;
+}
+
+id archive_open(id<MTLDevice> dev, const char *tag, NSString *source, const char *opts_tag) {
+    if (!dev || !tag || !source || !opts_tag) return nil;
+    if (ftq_metal_cache_disabled()) return nil;
+    if (@available(macOS 11.0, *)) {
+        @autoreleasepool {
+            NSString *dir = ftq_metal_cache_dir();
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSError *dirErr = nil;
+            if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+                return nil;
+            }
+            const char *utf8 = source.UTF8String;
+            const size_t len = utf8 ? std::strlen(utf8) : 0u;
+            const uint64_t hash = metal_hash_bytes_fnv1a(utf8, len);
+            const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+            NSString *prefix = [NSString stringWithFormat:@"ftq-%s-%llx-%ld.%ld.%ld-%s-",
+                                tag, (unsigned long long)dev.registryID,
+                                (long)os.majorVersion, (long)os.minorVersion, (long)os.patchVersion,
+                                opts_tag];
+            NSString *name = [NSString stringWithFormat:@"%@%016llx-%zu.metalarc",
+                              prefix, (unsigned long long)hash, len];
+            NSString *fullPath = [dir stringByAppendingPathComponent:name];
+
+            // Clean up stale .tmp. files and obsolete archives sharing this exact device/os/opts prefix.
+            NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+            for (NSString *entry in entries) {
+                if (![entry hasPrefix:prefix]) continue;
+                if ([entry containsString:@".metalarc.tmp."] ||
+                    ([entry hasSuffix:@".metalarc"] && ![entry isEqualToString:name])) {
+                    [fm removeItemAtPath:[dir stringByAppendingPathComponent:entry] error:nil];
+                }
+            }
+
+            const BOOL exists = [fm fileExistsAtPath:fullPath];
+            MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
+            if (exists) desc.url = [NSURL fileURLWithPath:fullPath];
+            NSError *err = nil;
+            id<MTLBinaryArchive> bin = [dev newBinaryArchiveWithDescriptor:desc error:&err];
+            bool loaded = (bin != nil && exists);
+            if (!bin && exists) {
+                [fm removeItemAtPath:fullPath error:nil];
+                MTLBinaryArchiveDescriptor *fresh = [MTLBinaryArchiveDescriptor new];
+                err = nil;
+                bin = [dev newBinaryArchiveWithDescriptor:fresh error:&err];
+                loaded = false;
+            }
+            if (!bin) return nil;
+            FTQPipelineArchive *ar = [FTQPipelineArchive new];
+            ar->archive = bin;
+            ar->path = fullPath;
+            ar->tag = std::string(tag) + ":" + opts_tag;
+            ar->loaded_from_disk = loaded;
+            ar->dirty = false;
+            ar->logged_warm = false;
+            ar->log_enabled = ftq_metal_cache_log_enabled();
+            ar->hits = 0;
+            ar->misses = 0;
+            ar->added = 0;
+            return ar;
+        }
+    }
+    return nil;
+}
+
+void archive_flush(id archive_obj) {
+    if (!archive_obj) return;
+    if (@available(macOS 11.0, *)) {
+        FTQPipelineArchive *ar = (FTQPipelineArchive *)archive_obj;
+        std::lock_guard<std::mutex> guard(ar->mu);
+        if (!ar->dirty) {
+            if (ar->log_enabled && !ar->logged_warm && (ar->hits > 0 || ar->misses > 0)) {
+                std::fprintf(stderr, "[ftq-metal-cache] %s: hits=%llu misses=%llu added=%llu flushed=0\n",
+                             ar->tag.c_str(), (unsigned long long)ar->hits,
+                             (unsigned long long)ar->misses, (unsigned long long)ar->added);
+                ar->logged_warm = true;
+            }
+            return;
+        }
+        @autoreleasepool {
+            NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp.%d", ar->path, (int)getpid()];
+            NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
+            NSError *err = nil;
+            bool ok = [ar->archive serializeToURL:tmpUrl error:&err];
+            if (ok) {
+                const int rc = std::rename(tmpPath.fileSystemRepresentation, ar->path.fileSystemRepresentation);
+                ok = (rc == 0);
+            }
+            if (!ok) {
+                [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+            } else {
+                ar->dirty = false;
+                ar->loaded_from_disk = true;
+            }
+            if (ar->log_enabled) {
+                std::fprintf(stderr, "[ftq-metal-cache] %s: hits=%llu misses=%llu added=%llu flushed=%d\n",
+                             ar->tag.c_str(), (unsigned long long)ar->hits,
+                             (unsigned long long)ar->misses, (unsigned long long)ar->added, ok ? 1 : 0);
+                ar->logged_warm = true;
+            }
+        }
+    }
+}
+
+id<MTLComputePipelineState> archive_pipeline(id archive_obj, id<MTLDevice> dev, id<MTLLibrary> lib,
+                                             NSString *name, MTLFunctionConstantValues *constants,
+                                             NSUInteger min_threads) {
+    if (!dev || !lib || !name) return nil;
+    NSError *error = nil;
+    id<MTLFunction> fn = constants
+                             ? [lib newFunctionWithName:name constantValues:constants error:&error]
+                             : [lib newFunctionWithName:name];
+    if (!constants && fn && fn.functionConstantsDictionary.count > 0) {
+        MTLFunctionConstantValues *empty = [MTLFunctionConstantValues new];
+        fn = [lib newFunctionWithName:name constantValues:empty error:&error];
+    }
+    if (!fn) {
+        NSLog(@"FTQ Metal pipeline %@: %@", name, error);
+        return nil;
+    }
+    Pipeline p = nil;
+    if (archive_obj) {
+        if (@available(macOS 11.0, *)) {
+            FTQPipelineArchive *ar = (FTQPipelineArchive *)archive_obj;
+            MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+            desc.computeFunction = fn;
+            bool try_cache = false;
+            {
+                std::lock_guard<std::mutex> guard(ar->mu);
+                try_cache = (ar->loaded_from_disk || ar->added > 0);
+            }
+            if (try_cache) {
+                desc.binaryArchives = @[ ar->archive ];
+                error = nil;
+                p = [dev newComputePipelineStateWithDescriptor:desc
+                                                       options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                    reflection:nil
+                                                         error:&error];
+                if (p) {
+                    std::lock_guard<std::mutex> guard(ar->mu);
+                    ar->hits++;
+                }
+            }
+            if (!p) {
+                desc.binaryArchives = nil;
+                error = nil;
+                p = [dev newComputePipelineStateWithDescriptor:desc
+                                                       options:MTLPipelineOptionNone
+                                                    reflection:nil
+                                                         error:&error];
+                if (p) {
+                    std::lock_guard<std::mutex> guard(ar->mu);
+                    NSError *addErr = nil;
+                    if ([ar->archive addComputePipelineFunctionsWithDescriptor:desc error:&addErr]) {
+                        ar->dirty = true;
+                        ar->added++;
+                    }
+                    ar->misses++;
+                }
+            }
+        }
+    }
+    if (!p && !archive_obj) {
+        error = nil;
+        p = [dev newComputePipelineStateWithFunction:fn error:&error];
+    }
+    if (!p) {
+        NSLog(@"FTQ Metal pipeline %@: %@", name, error);
+        return nil;
+    }
+    if (min_threads > 0u && (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < min_threads)) {
+        return nil;
+    }
+    return p;
+}
+
+void ctx_flush_archives(const ftq_metal_ctx *c) {
+    if (!c) return;
+    archive_flush(c->archiveSafe);
+    archive_flush(c->archiveFast);
+    archive_flush(c->archiveTensor);
+    archive_flush(c->archiveTensorFp4);
 }
 
 id ctx_lifetime_anchor(const ftq_metal_ctx *c) {

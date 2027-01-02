@@ -346,6 +346,7 @@ struct ftq_metal_ctx {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> librarySafe, libraryFast, libraryTensor, libraryTensorFp4;
+    id archiveSafe, archiveFast, archiveTensor, archiveTensorFp4;
     bool hasTensor, hasFp4Tensor, isApple10;
     uint32_t gpuCores;
     NSString *name;
@@ -719,6 +720,13 @@ enum class CtxPipe : uint32_t {
 enum class ShaderPart : uint32_t { common = 0, core, gemm_moe, tensor, tensor_fp4 };
 
 FTQ_METAL_BRIDGE_API id<MTLDevice> ctx_device(const ftq_metal_ctx *c);
+/* Persistent MTLBinaryArchive helpers (hidden internal, NULL-safe). */
+FTQ_METAL_BRIDGE_API id archive_open(id<MTLDevice> dev, const char *tag, NSString *source, const char *opts_tag);
+FTQ_METAL_BRIDGE_API void archive_flush(id archive);
+FTQ_METAL_BRIDGE_API id<MTLComputePipelineState> archive_pipeline(id archive, id<MTLDevice> dev, id<MTLLibrary> lib,
+                                                                  NSString *name, MTLFunctionConstantValues *constants,
+                                                                  NSUInteger min_threads);
+FTQ_METAL_BRIDGE_API void ctx_flush_archives(const ftq_metal_ctx *c);
 /* Ctx-owned object whose lifetime matches the context (anchor for lazily attached state). */
 FTQ_METAL_BRIDGE_API id ctx_lifetime_anchor(const ftq_metal_ctx *c);
 FTQ_METAL_BRIDGE_API id ctx_get_epilogue_state(const ftq_metal_ctx *c);

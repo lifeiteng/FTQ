@@ -40,12 +40,22 @@ __attribute__((visibility("hidden")))
     id<MTLLibrary> libFast;
     id<MTLLibrary> libTensor;
     id<MTLLibrary> libTensorFp4;
+    id archive;
+    id archiveFast;
+    id archiveTensor;
+    id archiveTensorFp4;
     id<MTLComputePipelineState> applyDense, applyMoe, applyFwhtDense, applyFwhtMoeSorted, applyFwhtMoePairs,
         moeIntersectDualSlots, moeIntersectDualValid, moeWeightedSumSlots;
     std::unordered_map<uint64_t, FTQEpPipes> pipeMap; /* rate key -> specialised fused pipelines */
 }
 @end
 @implementation FTQEpilogueState
+- (void)dealloc {
+    ftq_metal_bridge::archive_flush(archive);
+    ftq_metal_bridge::archive_flush(archiveFast);
+    ftq_metal_bridge::archive_flush(archiveTensor);
+    ftq_metal_bridge::archive_flush(archiveTensorFp4);
+}
 @end
 
 namespace {
@@ -3252,21 +3262,25 @@ void apply_safe_math(MTLCompileOptions *opts) {
     }
 }
 
-Pipeline make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, NSUInteger min_threads = 128u) {
-    if (!lib) return nil;
-    NSError *error = nil;
-    id<MTLFunction> fn = [lib newFunctionWithName:name];
-    if (fn && fn.functionConstantsDictionary.count > 0) {
-        MTLFunctionConstantValues *empty = [MTLFunctionConstantValues new];
-        fn = [lib newFunctionWithName:name constantValues:empty error:&error];
-    }
-    Pipeline p = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
-    if (!p) {
-        NSLog(@"FTQ Metal epilogue pipeline %@: %@", name, error);
-        return nil;
-    }
-    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < min_threads) return nil;
-    return p;
+static id ep_archive_for_lib(FTQEpilogueState *st, id<MTLLibrary> lib) {
+    if (!st || !lib) return nil;
+    if (lib == st->lib) return st->archive;
+    if (lib == st->libFast) return st->archiveFast;
+    if (lib == st->libTensor) return st->archiveTensor;
+    if (lib == st->libTensorFp4) return st->archiveTensorFp4;
+    return nil;
+}
+
+static void ep_flush_archives(FTQEpilogueState *st) {
+    if (!st) return;
+    br::archive_flush(st->archive);
+    br::archive_flush(st->archiveFast);
+    br::archive_flush(st->archiveTensor);
+    br::archive_flush(st->archiveTensorFp4);
+}
+
+Pipeline make_pipeline(FTQEpilogueState *st, id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, NSUInteger min_threads = 128u) {
+    return br::archive_pipeline(ep_archive_for_lib(st, lib), dev, lib, name, nil, min_threads);
 }
 
 FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
@@ -3307,18 +3321,20 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         NSLog(@"FTQ Metal epilogue shader compilation: %@", error);
         return nil;
     }
+    st->archive = br::archive_open(dev, "ep", src, "safe");
     st->libFast = [dev newLibraryWithSource:src options:[MTLCompileOptions new] error:&error];
     if (!st->libFast) {
         NSLog(@"FTQ Metal epilogue fast shader compilation: %@", error);
         return nil;
     }
-    st->applyDense = make_pipeline(dev, st->libFast, @"ep_apply_dense", 256u); /* dispatched as 64 x 4 */
-    st->applyMoe = make_pipeline(dev, st->libFast, @"ep_apply_moe", 256u);
-    st->applyFwhtDense = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_dense", 256u);
-    st->applyFwhtMoeSorted = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_sorted", 256u);
-    st->applyFwhtMoePairs = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_pairs", 256u);
-    st->moeIntersectDualSlots = make_pipeline(dev, st->libFast, @"ep_moe_intersect_dual_slots", 128u);
-    st->moeIntersectDualValid = make_pipeline(dev, st->libFast, @"ep_moe_intersect_dual_valid", 128u);
+    st->archiveFast = br::archive_open(dev, "ep", src, "fast");
+    st->applyDense = make_pipeline(st, dev, st->libFast, @"ep_apply_dense", 256u); /* dispatched as 64 x 4 */
+    st->applyMoe = make_pipeline(st, dev, st->libFast, @"ep_apply_moe", 256u);
+    st->applyFwhtDense = make_pipeline(st, dev, st->lib, @"ep_fwht_post_apply_dense", 256u);
+    st->applyFwhtMoeSorted = make_pipeline(st, dev, st->lib, @"ep_fwht_post_apply_moe_sorted", 256u);
+    st->applyFwhtMoePairs = make_pipeline(st, dev, st->lib, @"ep_fwht_post_apply_moe_pairs", 256u);
+    st->moeIntersectDualSlots = make_pipeline(st, dev, st->libFast, @"ep_moe_intersect_dual_slots", 128u);
+    st->moeIntersectDualValid = make_pipeline(st, dev, st->libFast, @"ep_moe_intersect_dual_valid", 128u);
     {
         ushort zero_us = 0u;
         uint32_t zero_u32 = 0u;
@@ -3332,13 +3348,8 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         [wsum_fc setConstantValue:&zero_u32 type:MTLDataTypeUInt atIndex:5];
         [wsum_fc setConstantValue:&flag_false type:MTLDataTypeBool atIndex:6];
         [wsum_fc setConstantValue:&flag_false type:MTLDataTypeBool atIndex:7];
-        NSError *werr = nil;
-        id<MTLFunction> wfn = [st->lib newFunctionWithName:@"ep_moe_weighted_sum_slots" constantValues:wsum_fc error:&werr];
-        Pipeline wp = wfn ? [dev newComputePipelineStateWithFunction:wfn error:&werr] : nil;
-        if (!wp || wp.threadExecutionWidth != 32 || wp.maxTotalThreadsPerThreadgroup < 256u) {
-            if (werr) NSLog(@"FTQ Metal epilogue pipeline ep_moe_weighted_sum_slots: %@", werr);
-            return nil;
-        }
+        Pipeline wp = br::archive_pipeline(st->archive, dev, st->lib, @"ep_moe_weighted_sum_slots", wsum_fc, 256u);
+        if (!wp) return nil;
         st->moeWeightedSumSlots = wp;
     }
     if (!st->applyDense || !st->applyMoe || !st->applyFwhtDense ||
@@ -3357,15 +3368,21 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         topts.languageVersion = (MTLLanguageVersion)(4u << 16);
         apply_safe_math(topts);
         NSError *terr = nil;
+        const char *topts_tag = "t40s";
         st->libTensor = [dev newLibraryWithSource:tsrc options:topts error:&terr];
         if (!st->libTensor) {
             NSLog(@"FTQ Metal epilogue tensor shader compilation with Safe math failed (%@), retrying with default math options", terr);
             MTLCompileOptions *fallback_opts = [MTLCompileOptions new];
             fallback_opts.languageVersion = (MTLLanguageVersion)(4u << 16);
             terr = nil;
+            topts_tag = "t40f";
             st->libTensor = [dev newLibraryWithSource:tsrc options:fallback_opts error:&terr];
         }
-        if (!st->libTensor && terr) NSLog(@"FTQ Metal epilogue tensor shader compilation: %@", terr);
+        if (st->libTensor) {
+            st->archiveTensor = br::archive_open(dev, "ep_tensor", tsrc, topts_tag);
+        } else if (terr) {
+            NSLog(@"FTQ Metal epilogue tensor shader compilation: %@", terr);
+        }
 
         if (br::ctx_has_fp4_tensor_ops(c)) {
             NSString *fp4src = [NSString stringWithFormat:@"%s\n%s\n%s", common, ep_shader_common, ep_shader_tensor_fp4];
@@ -3373,15 +3390,21 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
             fp4opts.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
             apply_safe_math(fp4opts);
             NSError *fp4err = nil;
+            const char *fp4opts_tag = "t41s";
             st->libTensorFp4 = [dev newLibraryWithSource:fp4src options:fp4opts error:&fp4err];
             if (!st->libTensorFp4) {
                 MTLCompileOptions *fp4fallback = [MTLCompileOptions new];
                 fp4fallback.languageVersion = (MTLLanguageVersion)((4u << 16) | 1u);
                 fp4err = nil;
+                fp4opts_tag = "t41f";
                 st->libTensorFp4 = [dev newLibraryWithSource:fp4src options:fp4fallback error:&fp4err];
+            }
+            if (st->libTensorFp4) {
+                st->archiveTensorFp4 = br::archive_open(dev, "ep_tensor_fp4", fp4src, fp4opts_tag);
             }
         }
     }
+    ep_flush_archives(st);
     st->ok = true;
     br::ctx_set_epilogue_state(c, st);
     return st;
@@ -3402,16 +3425,8 @@ struct SpecKey {
 
 using EpPipes = FTQEpPipes;
 
-Pipeline make_specialized(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *v) {
-    if (!lib) return nil;
-    NSError *error = nil;
-    id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:v error:&error];
-    Pipeline p = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
-    if (!p) {
-        NSLog(@"FTQ Metal epilogue pipeline %@: %@", name, error);
-        return nil;
-    }
-    return (p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128) ? p : nil;
+Pipeline make_specialized(FTQEpilogueState *st, id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *v) {
+    return br::archive_pipeline(ep_archive_for_lib(st, lib), dev, lib, name, v, 128u);
 }
 
 bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const EpPipes **out) {
@@ -3453,39 +3468,40 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const 
         MTLFunctionConstantValues *v_h2_dev = gemm_e2m1 ? make_v(false, false, true) : v_gemm;
         MTLFunctionConstantValues *v_fp4    = make_v(true, false, true);
         EpPipes ep{};
-        ep.denseM1[0] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s4", v_gemv);
-        ep.denseM1[1] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s8", v_gemv);
-        ep.denseM1[2] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s16", v_gemv);
-        ep.denseM1Glu[0] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_glu_s4", v_gemv);
-        ep.denseM1Glu[1] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_glu_s8", v_gemv);
-        ep.denseM1Glu[2] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_glu_s16", v_gemv);
-        ep.denseM8 = make_specialized(dev, st->libFast, @"ep_dense_f32_m8", v_gemm);
-        ep.gemmMma = st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_gemm_mma", v_gemm) : nil;
-        ep.gemmTensor = make_specialized(dev, st->libTensor, @"ep_gemm_tensor", v_gemm);
+        ep.denseM1[0] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_s4", v_gemv);
+        ep.denseM1[1] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_s8", v_gemv);
+        ep.denseM1[2] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_s16", v_gemv);
+        ep.denseM1Glu[0] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_glu_s4", v_gemv);
+        ep.denseM1Glu[1] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_glu_s8", v_gemv);
+        ep.denseM1Glu[2] = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m1_glu_s16", v_gemv);
+        ep.denseM8 = make_specialized(st, dev, st->libFast, @"ep_dense_f32_m8", v_gemm);
+        ep.gemmMma = st->mmaTgMemOk ? make_specialized(st, dev, st->libFast, @"ep_gemm_mma", v_gemm) : nil;
+        ep.gemmTensor = make_specialized(st, dev, st->libTensor, @"ep_gemm_tensor", v_gemm);
         ep.gemmFp4Tensor =
-            (!k.generic && k.use_fp4_tensor && fb == 0u) ? make_specialized(dev, st->libTensorFp4, @"ep_gemm_fp4_tensor", v_fp4) : nil;
-        ep.moeGemv[0] = make_specialized(dev, st->libFast, @"ep_moe_gemv_s4", v_gemv);
-        ep.moeGemv[1] = make_specialized(dev, st->libFast, @"ep_moe_gemv_s8", v_gemv);
-        ep.moeGemv[2] = make_specialized(dev, st->libFast, @"ep_moe_gemv_s16", v_gemv);
-        ep.moeGemvGlu[0] = make_specialized(dev, st->libFast, @"ep_moe_gemv_glu_s4", v_gemv);
-        ep.moeGemvGlu[1] = make_specialized(dev, st->libFast, @"ep_moe_gemv_glu_s8", v_gemv);
-        ep.moeGemvGlu[2] = make_specialized(dev, st->libFast, @"ep_moe_gemv_glu_s16", v_gemv);
-        ep.moeGemvDev[0] = make_specialized(dev, st->libFast, @"ep_moe_gemv_dev_s4", v_gemm);
-        ep.moeGemvDev[1] = make_specialized(dev, st->libFast, @"ep_moe_gemv_dev_s8", v_gemm);
-        ep.moeGemvDev[2] = make_specialized(dev, st->libFast, @"ep_moe_gemv_dev_s16", v_gemm);
-        ep.moeGemvGluDev[0] = make_specialized(dev, st->libFast, @"ep_moe_gemv_glu_dev_s4", v_gemm);
-        ep.moeGemvGluDev[1] = make_specialized(dev, st->libFast, @"ep_moe_gemv_glu_dev_s8", v_gemm);
-        ep.moeGemvGluDev[2] = make_specialized(dev, st->libFast, @"ep_moe_gemv_glu_dev_s16", v_gemm);
-        ep.moeReduce[0] = make_specialized(dev, st->libFast, @"ep_moe_reduce_s8", v_gemv);
-        ep.moeReduce[1] = make_specialized(dev, st->libFast, @"ep_moe_reduce_s16", v_gemv);
-        ep.moeReduceDev[0] = make_specialized(dev, st->libFast, @"ep_moe_reduce_dev_s8", v_h2_dev);
-        ep.moeReduceDev[1] = make_specialized(dev, st->libFast, @"ep_moe_reduce_dev_s16", v_h2_dev);
-        ep.moeGroupedMma = st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_moe_grouped_mma", v_gemm) : nil;
-        ep.moeGroupedTensor = make_specialized(dev, st->libTensor, @"ep_moe_grouped_tensor", v_gemm);
+            (!k.generic && k.use_fp4_tensor && fb == 0u) ? make_specialized(st, dev, st->libTensorFp4, @"ep_gemm_fp4_tensor", v_fp4) : nil;
+        ep.moeGemv[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_s4", v_gemv);
+        ep.moeGemv[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_s8", v_gemv);
+        ep.moeGemv[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_s16", v_gemv);
+        ep.moeGemvGlu[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_s4", v_gemv);
+        ep.moeGemvGlu[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_s8", v_gemv);
+        ep.moeGemvGlu[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_s16", v_gemv);
+        ep.moeGemvDev[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_dev_s4", v_gemm);
+        ep.moeGemvDev[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_dev_s8", v_gemm);
+        ep.moeGemvDev[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_dev_s16", v_gemm);
+        ep.moeGemvGluDev[0] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_dev_s4", v_gemm);
+        ep.moeGemvGluDev[1] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_dev_s8", v_gemm);
+        ep.moeGemvGluDev[2] = make_specialized(st, dev, st->libFast, @"ep_moe_gemv_glu_dev_s16", v_gemm);
+        ep.moeReduce[0] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_s8", v_gemv);
+        ep.moeReduce[1] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_s16", v_gemv);
+        ep.moeReduceDev[0] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_dev_s8", v_h2_dev);
+        ep.moeReduceDev[1] = make_specialized(st, dev, st->libFast, @"ep_moe_reduce_dev_s16", v_h2_dev);
+        ep.moeGroupedMma = st->mmaTgMemOk ? make_specialized(st, dev, st->libFast, @"ep_moe_grouped_mma", v_gemm) : nil;
+        ep.moeGroupedTensor = make_specialized(st, dev, st->libTensor, @"ep_moe_grouped_tensor", v_gemm);
         ep.moeGroupedFp4Tensor =
-            (!k.generic && k.use_fp4_tensor && fb == 0u) ? make_specialized(dev, st->libTensorFp4, @"ep_moe_grouped_fp4_tensor", v_fp4) : nil;
-        ep.gemmW8A8Tensor = st->isApple10 ? make_specialized(dev, st->libTensor, @"ep_gemm_w8a8_tensor", v_gemm) : nil;
-        ep.moeGroupedW8A8Tensor = st->isApple10 ? make_specialized(dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v_gemm) : nil;
+            (!k.generic && k.use_fp4_tensor && fb == 0u) ? make_specialized(st, dev, st->libTensorFp4, @"ep_moe_grouped_fp4_tensor", v_fp4) : nil;
+        ep.gemmW8A8Tensor = st->isApple10 ? make_specialized(st, dev, st->libTensor, @"ep_gemm_w8a8_tensor", v_gemm) : nil;
+        ep.moeGroupedW8A8Tensor = st->isApple10 ? make_specialized(st, dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v_gemm) : nil;
+        ep_flush_archives(st);
         if (!ep.denseM1[0] || !ep.denseM1Glu[0] || !ep.denseM8 || !ep.moeGemv[0] || !ep.moeGemvGlu[0] ||
             !ep.moeGemvDev[0] || !ep.moeGemvGluDev[0] || !ep.moeReduceDev[0]) return false;
         it = st->pipeMap.emplace(key, std::move(ep)).first;

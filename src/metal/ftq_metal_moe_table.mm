@@ -76,6 +76,7 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
                        (moe_gemv_norot_r4_s8 ? (id)moe_gemv_norot_r4_s8 : (id)[NSNull null]),
                        (moe_fp4_tensor_uniform ? (id)moe_fp4_tensor_uniform : (id)[NSNull null]) ];
         c->moeCache[key] = pipelines;
+        ftq_metal_bridge::ctx_flush_archives(c);
     }
     *out_gemv = pipelines[0];
     *out_mma  = pipelines[1];
