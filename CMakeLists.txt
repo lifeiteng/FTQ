@@ -370,9 +370,23 @@ if(FTQ_BUILD_TESTS)
         target_link_libraries(test_ftq PRIVATE ftq_metal "-framework Foundation" "-framework Metal")
     endif()
     if(TARGET ftq_cuda)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND AND TARGET ftq-bench)
+            add_test(NAME test_ftq_cuda_moe_prefill_scratch COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/check_moe_prefill_scratch.py" "$<TARGET_FILE:ftq-bench>")
+            set_tests_properties(test_ftq_cuda_moe_prefill_scratch PROPERTIES
+                LABELS "cuda;smoke;full" ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID" RESOURCE_LOCK gpu)
+        endif()
+        find_program(FTQ_CUOBJDUMP cuobjdump HINTS "${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}/bin")
+        # The symbol check uses NVCC's Itanium ABI template names.
+        if(Python3_Interpreter_FOUND AND FTQ_CUOBJDUMP AND NOT WIN32 AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+            add_test(NAME test_ftq_cuda_rate_coverage COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/check_rate_coverage.py"
+                "$<TARGET_FILE:ftq_cuda>" "${FTQ_CUOBJDUMP}")
+            set_tests_properties(test_ftq_cuda_rate_coverage PROPERTIES LABELS "cuda;smoke;full")
+        endif()
         if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)89(-real)?(;|$)" AND
            CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_BUILD_TYPE STREQUAL "Release")
-            find_program(FTQ_CUOBJDUMP cuobjdump HINTS "${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}/bin")
             if(FTQ_CUOBJDUMP)
                 add_test(NAME test_ftq_cuda_w8a8_stack COMMAND "${CMAKE_COMMAND}"
                     "-DCUOBJDUMP=${FTQ_CUOBJDUMP}" "-DLIBRARY=$<TARGET_FILE:ftq_cuda>"

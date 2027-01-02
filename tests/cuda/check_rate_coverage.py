@@ -5,7 +5,8 @@ import re
 import subprocess
 import sys
 
-symbols = subprocess.check_output(["cuobjdump", "-symbols", sys.argv[1]], text=True)
+cuobjdump = sys.argv[2] if len(sys.argv) > 2 else "cuobjdump"
+symbols = subprocess.check_output([cuobjdump, "-symbols", sys.argv[1]], text=True)
 failed = False
 for kernel, suffixes in [
     ("gemm_f16_mma", [f"Lb1ELi{n}EtLb0E" for n in (1, 2, 4)]),
