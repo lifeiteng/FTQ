@@ -2288,6 +2288,24 @@ static ftq_status validate_moe_routed_op(
         if (!align256_size(n_pairs * size_t(tbl->pc_max) * sizeof(float), &base_prefill)) return FTQ_ERROR_BAD_SHAPE;
         if (tbl->has_rot_out && !align256_size(n_pairs * size_t(tbl->pr_max) * sizeof(float), &y_rot_pf)) return FTQ_ERROR_BAD_SHAPE;
         est_ws += base_prefill + y_rot_pf + 65536u;
+        // Rotated FP32 activations can occupy all of base_prefill. The
+        // quantized rows and their scales must coexist with that buffer.
+        auto add_rotated_w8 = [&](const ::ftq_cuda_moe_table *mt) -> ftq_status {
+            if (!mt || !mt->has_rot_in || !(op->prec_flags & FTQ_PREC_ALLOW_W8A8) ||
+                mt->sm_major < 8 || !mt->any_w8a8_eligible || (!prefill_force && n_pairs < 16u))
+                return FTQ_OK;
+            const size_t k = (size_t(mt->pc_max) + 31u) & ~size_t(31u);
+            if (k > kMaxMoEW8A8KPad32) return FTQ_OK;
+            const size_t rows = mt->shared_rot_in ? std::min(n_pairs, n_unique_x) : n_pairs;
+            size_t qx = 0u, scales = 0u;
+            if (!ftq_internal::safe_mul_size(rows, k, &qx) || !align256_size(qx, &qx) ||
+                !align256_size(rows * sizeof(float), &scales) ||
+                !ftq_internal::safe_add_size(est_ws, qx, &est_ws) ||
+                !ftq_internal::safe_add_size(est_ws, scales, &est_ws)) return FTQ_ERROR_BAD_SHAPE;
+            return FTQ_OK;
+        };
+        FTQ_RETURN_IF_ERROR(add_rotated_w8(tbl));
+        FTQ_RETURN_IF_ERROR(add_rotated_w8(tbl_gate));
         if (out->has_epi && epi->glu_op != FTQ_GLU_NONE) {
             size_t glu_b = 0u;
             if (!align256_size(n_pairs * size_t(tbl->rows) * (out->is_packed ? 1u : 2u) * sizeof(float), &glu_b)) {
