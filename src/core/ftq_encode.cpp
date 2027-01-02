@@ -1088,7 +1088,18 @@ static uint16_t viterbi_beam_pass(const StateTable &st,
     cur_co[0] = 0.0f;
 
     uint32_t prev_end = 0;
-    for (uint32_t j = 0; j < N_PAIRS; j++) {
+    constexpr uint32_t lookahead = 16u;
+    static_assert(lookahead < N_PAIRS);
+    const uint32_t steps = N_PAIRS + (force_close ? 0u : lookahead);
+    // Only the prefix history is needed to recover the winning seam.
+    // Save the beam at the seam in the next unused history row.
+    uint32_t *seam = hist + (size_t)lookahead * beam;
+    for (uint32_t step = 0; step < steps; ++step) {
+        const uint32_t j = step % N_PAIRS;
+        if (step == N_PAIRS) {
+            std::copy_n(cur_st, nb, seam);
+            prev_end = 0;
+        }
         uint32_t end_b = ftq_internal::ftq_pair_end_bit(j, nc);
         uint32_t f = end_b - prev_end;
         uint32_t start_b = prev_end;
@@ -1342,6 +1353,11 @@ static uint16_t viterbi_beam_pass(const StateTable &st,
 
     uint32_t bi = 0;
     for (uint32_t i = 1u; i < nb; i++) if (cur_co[i] < cur_co[bi]) bi = i;
+    if (!force_close) {
+        for (uint32_t j = lookahead; j-- > 0;)
+            bi = hist[(size_t)j * beam + bi] >> 8;
+        return (uint16_t)seam[bi];
+    }
     uint16_t end_st = cur_st[bi];
 
     if (states_out) {

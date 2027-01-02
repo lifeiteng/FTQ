@@ -102,6 +102,13 @@ class BindingSafetyTests(unittest.TestCase):
         self.assertLess(mse.max(), 4 * np.median(mse))
         self.assertLess(abs(decoded[13, 1565] - w[13, 1565]), 0.1)
 
+    def test_fast_ring_boundary(self):
+        rng = np.random.default_rng(8675309)
+        w = rng.standard_normal((96, 2048), dtype=np.float32)[80:, 1600:1728].copy()
+        t = ftq.encode(w, bpw=7.875, quality=ftq.FTQ_QUALITY_FAST, refine_iters=1)
+        mse = np.mean((t.decode().astype(np.float64) - w) ** 2, axis=1)
+        self.assertLess(mse[0], 4 * np.median(mse))
+
     def test_rate_validation(self):
         for kwargs in ({"bpw": 8193}, {"bpw": -8191}, {"bpw": 1.01},
                        {"bpw": float("inf")}, {"bpw": float("nan")},
