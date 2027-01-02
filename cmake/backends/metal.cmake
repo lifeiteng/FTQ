@@ -46,7 +46,14 @@ endif()
 
 # A stock Command Line Tools install may lack the optional Metal compiler.
 # Probe each language level independently so older SDKs can still ship core MSL.
-function(ftq_embed_metal)
+option(FTQ_METAL_UNIVERSAL "Require an embedded M3 through M5 binary archive" OFF)
+function(ftq_embed_metal target)
+    if(FTQ_METAL_UNIVERSAL)
+        find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+        if(CMAKE_CROSSCOMPILING OR NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
+            message(FATAL_ERROR "FTQ_METAL_UNIVERSAL requires a native arm64 Mac build")
+        endif()
+    endif()
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(NOT Python3_Interpreter_FOUND)
         return()
@@ -58,7 +65,7 @@ function(ftq_embed_metal)
     file(MAKE_DIRECTORY "${dir}")
     file(WRITE "${dir}/probe.metal" "#include <metal_stdlib>\nkernel void probe() {}\n")
     set(generator "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/metal_library.py")
-    set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/metal")
+    set(src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../src/metal")
     foreach(version IN ITEMS 3.1 4.0 4.1)
         execute_process(COMMAND xcrun -sdk macosx metal -std=metal${version}
             -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise
@@ -82,36 +89,50 @@ function(ftq_embed_metal)
             set(out "${dir}/${name}.inc")
             add_custom_command(OUTPUT "${out}"
                 COMMAND Python3::Interpreter "${generator}" "${src}" "${out}"
-                        ${group} ${mode} ${version} $<BOOL:${FTQ_VERIFY_I8_OVERFLOW}>
+                        ${group} ${mode} ${version} $<BOOL:${FTQ_VERIFY_I8_OVERFLOW}> $<BOOL:${FTQ_METAL_UNIVERSAL}>
                 DEPENDS "${generator}" "${src}/ftq_metal_shaders_core.mm"
                     "${src}/ftq_metal_shaders_gemm.mm" "${src}/ftq_metal_epilogue.mm"
                 VERBATIM)
-            target_sources(ftq_metal PRIVATE "${out}")
+            target_sources(${target} PRIVATE "${out}")
             list(APPEND libraries "${out}")
             string(APPEND blobs "static const char ${name}[] =\n#include \"${name}.inc\"\n;\n")
             string(APPEND lookup "if (!strcmp(key, \"${name}\")) return blob(${name});\n")
         endforeach()
     endforeach()
+    if(FTQ_METAL_UNIVERSAL AND NOT blobs)
+        message(FATAL_ERROR "Missing Metal compiler for universal FTQ archive")
+    endif()
     if(blobs)
         file(GENERATE OUTPUT "${dir}/libraries.inc" CONTENT "${blobs}${lookup}")
-        target_include_directories(ftq_metal PRIVATE "${dir}")
-        target_compile_definitions(ftq_metal PRIVATE FTQ_METAL_EMBEDDED)
+        target_include_directories(${target} PRIVATE "${dir}")
+        target_compile_definitions(${target} PRIVATE FTQ_METAL_EMBEDDED)
         if(NOT CMAKE_CROSSCOMPILING AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
             add_executable(ftq_archive_builder EXCLUDE_FROM_ALL "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/metal_archive.mm")
             target_compile_options(ftq_archive_builder PRIVATE -fobjc-arc)
             target_link_libraries(ftq_archive_builder PRIVATE "-framework Metal" "-framework Foundation")
             set(pack "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/metal_archive.py")
-            add_custom_command(OUTPUT "${dir}/device.inc" "${dir}/device.h"
-                COMMAND Python3::Interpreter "${pack}" "$<TARGET_FILE:ftq_archive_builder>" "${dir}"
-                DEPENDS ftq_archive_builder "${pack}" ${libraries}
+            if(FTQ_METAL_UNIVERSAL)
+                set(mode_arg --universal)
+                set(archive_output "${dir}/universal.metallib" "${dir}/universal-26.metallib"
+                    "${dir}/universal-15.metallib" "${dir}/universal-14.metallib")
+                target_compile_definitions(${target} PRIVATE FTQ_METAL_UNIVERSAL)
+            endif()
+            add_custom_command(OUTPUT "${dir}/device.inc" "${dir}/device.h" ${archive_output}
+                COMMAND Python3::Interpreter "${pack}" "$<TARGET_FILE:ftq_archive_builder>" "${dir}" ${mode_arg}
+                DEPENDS ftq_archive_builder "${pack}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/metal_universal.py" ${libraries}
                 VERBATIM)
-            target_sources(ftq_metal PRIVATE "${dir}/device.inc" "${dir}/device.h")
-            target_compile_definitions(ftq_metal PRIVATE FTQ_DEVICE_ARCHIVE)
+            target_sources(${target} PRIVATE "${dir}/device.inc" "${dir}/device.h")
+            target_compile_definitions(${target} PRIVATE FTQ_DEVICE_ARCHIVE)
+            if(FTQ_METAL_UNIVERSAL)
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND Python3::Interpreter "${src}/../../tests/metal/check_universal.py"
+                        "${dir}/universal.metallib" "$<TARGET_FILE:${target}>" VERBATIM)
+            endif()
             set(FTQ_ARCHIVE_DIR "${dir}" PARENT_SCOPE)
         endif()
     endif()
 endfunction()
 
 if(TARGET ftq_metal AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    ftq_embed_metal()
+    ftq_embed_metal(ftq_metal)
 endif()

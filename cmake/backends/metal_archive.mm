@@ -4,14 +4,18 @@
 #include <cstdio>
 #include <initializer_list>
 
-static bool harvest(id<MTLDevice> dev, NSURL *dir) API_AVAILABLE(macos(13.0)) {
+static bool harvest(id<MTLDevice> dev, NSURL *dir, bool universal) API_AVAILABLE(macos(13.0)) {
     NSError *error = nil;
     auto archive = [dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&error];
     if (!archive) return false;
     unsigned count = 0;
+    NSMutableArray *plan = [NSMutableArray array];
     // Only a performance hint. Metal keys each entry by the actual specialized
     // function, so other rates, tile counts and optional kernels use normal PSO creation.
     auto add = [&](NSString *key, NSArray<NSString *> *names, int tiles = -1) {
+        // Share the entry points and tile widths with the offline translator.
+        if (universal && ![key containsString:@"tensor"])
+            [plan addObject:@[key, names, @(tiles)]];
         NSURL *url = [dir URLByAppendingPathComponent:[key stringByAppendingString:@".metallib"]];
         auto lib = [dev newLibraryWithURL:url error:nil];
         if (!lib) return;
@@ -68,6 +72,10 @@ static bool harvest(id<MTLDevice> dev, NSURL *dir) API_AVAILABLE(macos(13.0)) {
     }
     add(@"ep_fast", @[@"ep_gemm_mma"], 0);
     add(@"ep_tensor_safe", @[@"ep_gemm_tensor"], 0);
+    if (universal) {
+        NSData *json = [NSJSONSerialization dataWithJSONObject:plan options:0 error:&error];
+        if (![json writeToURL:[dir URLByAppendingPathComponent:@"pipelines.json"] atomically:YES]) return false;
+    }
     if (!count || ![archive serializeToURL:[dir URLByAppendingPathComponent:@"device.bin"] error:&error])
         return false;
     std::fprintf(stderr, "FTQ: harvested %u Metal pipeline descriptors\n", count);
@@ -79,7 +87,8 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (@available(macOS 13.0, *)) {
             auto dev = MTLCreateSystemDefaultDevice();
-            if (argc == 2 && dev && harvest(dev, [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES])) return 0;
+            if ((argc == 2 || argc == 3) && dev &&
+                harvest(dev, [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES], argc == 3)) return 0;
         }
         return 1;
     }

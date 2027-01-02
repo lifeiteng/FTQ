@@ -2599,19 +2599,38 @@ id<MTLLibrary> load_library(id<MTLDevice> dev, const char *key, NSString *source
 #include "device.h"
 // Metal accepts only a file URL. Keep the dylib self-contained and unlink the
 // private staging file as soon as Metal opens it. Never update this archive.
+#ifdef FTQ_METAL_UNIVERSAL
+static NSData *native_slice(NSString *gpu) API_AVAILABLE(macos(13.0)) {
+    auto inflate = [](const char *data, size_t size, size_t expected) -> NSData * {
+        NSData *compressed = [NSData dataWithBytesNoCopy:const_cast<char *>(data) length:size freeWhenDone:NO];
+        NSData *raw = [compressed decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+        return raw.length == expected ? raw : nil;
+    };
+#include "device.inc"
+    return nil;
+}
+#endif
+
 static id<MTLBinaryArchive> open_embedded_archive(id<MTLDevice> dev) API_AVAILABLE(macos(13.0)) {
+#ifdef FTQ_METAL_UNIVERSAL
+    NSData *slice = native_slice(dev.architecture.name);
+    const void *bytes = slice.bytes;
+    const size_t length = slice.length;
+#else
     static const char bytes[] =
 #include "device.inc"
     ;
+    const size_t length = sizeof(bytes) - 1;
+#endif
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ftq-metal.XXXXXX"];
-    if (!path || sizeof(bytes) == 1) return nil;
+    if (!path || !length) return nil;
     std::string name(path.fileSystemRepresentation);
     int fd = ::mkstemp(name.data());
     if (fd < 0) return nil;
-    const auto written = ::write(fd, bytes, sizeof(bytes) - 1);
+    const auto written = ::write(fd, bytes, length);
     ::close(fd);
     id<MTLBinaryArchive> result = nil;
-    if (written == static_cast<ssize_t>(sizeof(bytes) - 1)) {
+    if (written == static_cast<ssize_t>(length)) {
         auto desc = [MTLBinaryArchiveDescriptor new];
         desc.url = [NSURL fileURLWithFileSystemRepresentation:name.c_str() isDirectory:NO relativeToURL:nil];
         result = [dev newBinaryArchiveWithDescriptor:desc error:nil];
@@ -2625,7 +2644,10 @@ id archive_open(id<MTLDevice> dev, const char *tag, NSString *source, const char
     if (!dev || !tag || !source || !opts_tag) return nil;
 #ifdef FTQ_DEVICE_ARCHIVE
     if (@available(macOS 13.0, *)) {
-        if (!std::getenv("FTQ_METAL_CACHE") && [dev.architecture.name isEqualToString:@FTQ_DEVICE_ARCH]) {
+        if (!std::getenv("FTQ_METAL_CACHE")) {
+#ifndef FTQ_METAL_UNIVERSAL
+            if (![dev.architecture.name isEqualToString:@FTQ_DEVICE_ARCH]) return nil;
+#endif
             static id<MTLBinaryArchive> native = open_embedded_archive(dev);
             if (!native || native.device != dev) return nil;
             auto ar = [FTQPipelineArchive new];
@@ -2702,7 +2724,9 @@ void archive_flush(id archive_obj) {
                 std::fprintf(stderr, "[ftq-metal-cache] %s: hits=%llu misses=%llu added=%llu flushed=0\n",
                              ar->tag.c_str(), (unsigned long long)ar->hits,
                              (unsigned long long)ar->misses, (unsigned long long)ar->added);
-                ar->logged_warm = true;
+                // Read-only archives can see more specializations after each flush.
+                if (ar->path) ar->logged_warm = true;
+                else ar->hits = ar->misses = 0;
             }
             return;
         }
@@ -2793,6 +2817,10 @@ id<MTLComputePipelineState> archive_pipeline(id archive_obj, id<MTLDevice> dev, 
             // Embedded archives are read-only. Reuse the specialized function
             // on a miss, without adding a second synchronous compilation.
             if (!p && !ar->path) {
+                if (ar->log_enabled && try_cache) {
+                    std::lock_guard<std::mutex> guard(ar->mu);
+                    ar->misses++;
+                }
                 error = nil;
                 p = [dev newComputePipelineStateWithFunction:fn error:&error];
             } else if (!p) {

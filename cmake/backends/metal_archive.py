@@ -5,6 +5,11 @@ import re
 import subprocess
 import sys
 
+if sys.argv[3:] == ['--universal']:
+    from metal_universal import build
+    build(sys.argv[1], Path(sys.argv[2]).resolve())
+    sys.exit(0)
+
 tool, directory = sys.argv[1:]
 root = Path(directory)
 data = b''

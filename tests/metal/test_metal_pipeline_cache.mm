@@ -182,7 +182,7 @@ struct ChildRes {
     int exit_code = -1;
     std::string output;
     double init_ms = -1.0, bind_run_ms = -1.0, total_ms = -1.0;
-    long long hits = 0, misses = 0;
+    long long hits = 0, misses = 0, added = 0;
 };
 
 ChildRes SpawnWorker(const char *self, const std::string &cache_dir, const char *cache_enable,
@@ -220,12 +220,13 @@ ChildRes SpawnWorker(const char *self, const std::string &cache_dir, const char 
         r.bind_run_ms = std::stod(m[2]);
         r.total_ms = std::stod(m[3]);
     }
-    const std::regex cre(R"(\[ftq-metal-cache\] \S+: hits=([0-9]+) misses=([0-9]+))");
+    const std::regex cre(R"(\[ftq-metal-cache\] \S+: hits=([0-9]+) misses=([0-9]+) added=([0-9]+))");
     for (auto it = std::sregex_iterator(r.output.begin(), r.output.end(), cre),
               end = std::sregex_iterator();
          it != end; ++it) {
         r.hits += std::stoll((*it)[1]);
         r.misses += std::stoll((*it)[2]);
+        r.added += std::stoll((*it)[3]);
     }
     return r;
 }
@@ -441,12 +442,15 @@ int main(int argc, char **argv) {
     };
     check(cold.exit_code == 0 && warm.exit_code == 0 && corrupt.exit_code == 0 && disabled.exit_code == 0,
           "all child workers exit 0");
-    check(normal.exit_code == 0 && normal.misses == 0 && CountMetalArcs(tmp / "default") == 0,
+    check(normal.exit_code == 0 && normal.added == 0 && CountMetalArcs(tmp / "default") == 0,
           "default inference must not build a synchronous binary archive");
 #ifdef FTQ_DEVICE_ARCHIVE
     if (@available(macOS 13.0, *)) {
-        if ([MTLCreateSystemDefaultDevice().architecture.name isEqualToString:@FTQ_DEVICE_ARCH])
+        if ([MTLCreateSystemDefaultDevice().architecture.name isEqualToString:@FTQ_DEVICE_ARCH]) {
             check(normal.hits > 0, "default inference must hit the build-time device archive");
+            // This worker uses width 256, outside the two harvested FTQ4 widths.
+            check(normal.misses > 0, "uncovered pipelines must report strict misses without writes");
+        }
     }
 #endif
     check(n_arcs > 0, "cold run creates .metalarc files");

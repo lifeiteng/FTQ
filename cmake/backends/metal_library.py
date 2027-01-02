@@ -16,7 +16,7 @@ def literal(text, name):
     return ''.join(parts) if overflow == '1' else parts[0]
 
 
-root, output, group, mode, version, overflow = sys.argv[1:]
+root, output, group, mode, version, overflow = sys.argv[1:7]
 root = Path(root)
 output = Path(output)
 core = (root / 'ftq_metal_shaders_core.mm').read_text()
@@ -36,7 +36,10 @@ msl = output.with_suffix('.metal')
 lib = output.with_suffix('.metallib')
 msl.write_text(source)
 functions = 'precise' if mode == 'safe' else 'fast'
+deployment = {'3.1': '14.0', '4.0': '26.0', '4.1': '27.0'}
+target = ['-mmacosx-version-min=' + deployment[version]] if sys.argv[7:] == ['1'] else []
 subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal' + version,
+                *target,
                 '-Wno-unused-const-variable',
                 '-fmetal-math-mode=' + mode, '-fmetal-math-fp32-functions=' + functions,
                 str(msl), '-o', str(lib)], check=True)
