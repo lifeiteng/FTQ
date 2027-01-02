@@ -87,6 +87,7 @@ function(ftq_embed_metal)
                     "${src}/ftq_metal_shaders_gemm.mm" "${src}/ftq_metal_epilogue.mm"
                 VERBATIM)
             target_sources(ftq_metal PRIVATE "${out}")
+            list(APPEND libraries "${out}")
             string(APPEND blobs "static const char ${name}[] =\n#include \"${name}.inc\"\n;\n")
             string(APPEND lookup "if (!strcmp(key, \"${name}\")) return blob(${name});\n")
         endforeach()
@@ -95,6 +96,19 @@ function(ftq_embed_metal)
         file(GENERATE OUTPUT "${dir}/libraries.inc" CONTENT "${blobs}${lookup}")
         target_include_directories(ftq_metal PRIVATE "${dir}")
         target_compile_definitions(ftq_metal PRIVATE FTQ_METAL_EMBEDDED)
+        if(NOT CMAKE_CROSSCOMPILING AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
+            add_executable(ftq_archive_builder EXCLUDE_FROM_ALL "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/metal_archive.mm")
+            target_compile_options(ftq_archive_builder PRIVATE -fobjc-arc)
+            target_link_libraries(ftq_archive_builder PRIVATE "-framework Metal" "-framework Foundation")
+            set(pack "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/metal_archive.py")
+            add_custom_command(OUTPUT "${dir}/device.inc" "${dir}/device.h"
+                COMMAND Python3::Interpreter "${pack}" "$<TARGET_FILE:ftq_archive_builder>" "${dir}"
+                DEPENDS ftq_archive_builder "${pack}" ${libraries}
+                VERBATIM)
+            target_sources(ftq_metal PRIVATE "${dir}/device.inc" "${dir}/device.h")
+            target_compile_definitions(ftq_metal PRIVATE FTQ_DEVICE_ARCHIVE)
+            set(FTQ_ARCHIVE_DIR "${dir}" PARENT_SCOPE)
+        endif()
     endif()
 endfunction()
 

@@ -2595,8 +2595,48 @@ id<MTLLibrary> load_library(id<MTLDevice> dev, const char *key, NSString *source
     return [dev newLibraryWithSource:source options:options error:error];
 }
 
+#ifdef FTQ_DEVICE_ARCHIVE
+#include "device.h"
+// Metal accepts only a file URL. Keep the dylib self-contained and unlink the
+// private staging file as soon as Metal opens it. Never update this archive.
+static id<MTLBinaryArchive> open_embedded_archive(id<MTLDevice> dev) API_AVAILABLE(macos(13.0)) {
+    static const char bytes[] =
+#include "device.inc"
+    ;
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ftq-metal.XXXXXX"];
+    if (!path || sizeof(bytes) == 1) return nil;
+    std::string name(path.fileSystemRepresentation);
+    int fd = ::mkstemp(name.data());
+    if (fd < 0) return nil;
+    const auto written = ::write(fd, bytes, sizeof(bytes) - 1);
+    ::close(fd);
+    id<MTLBinaryArchive> result = nil;
+    if (written == static_cast<ssize_t>(sizeof(bytes) - 1)) {
+        auto desc = [MTLBinaryArchiveDescriptor new];
+        desc.url = [NSURL fileURLWithFileSystemRepresentation:name.c_str() isDirectory:NO relativeToURL:nil];
+        result = [dev newBinaryArchiveWithDescriptor:desc error:nil];
+    }
+    ::unlink(name.c_str());
+    return result;
+}
+#endif
+
 id archive_open(id<MTLDevice> dev, const char *tag, NSString *source, const char *opts_tag) {
     if (!dev || !tag || !source || !opts_tag) return nil;
+#ifdef FTQ_DEVICE_ARCHIVE
+    if (@available(macOS 13.0, *)) {
+        if (!std::getenv("FTQ_METAL_CACHE") && [dev.architecture.name isEqualToString:@FTQ_DEVICE_ARCH]) {
+            static id<MTLBinaryArchive> native = open_embedded_archive(dev);
+            if (!native || native.device != dev) return nil;
+            auto ar = [FTQPipelineArchive new];
+            ar->archive = native;
+            ar->tag = std::string(tag) + ":" + opts_tag;
+            ar->loaded_from_disk = true;
+            ar->log_enabled = ftq_metal_cache_log_enabled();
+            return ar;
+        }
+    }
+#endif
     if (ftq_metal_cache_disabled()) return nil;
     if (@available(macOS 11.0, *)) {
         @autoreleasepool {
@@ -2750,7 +2790,12 @@ id<MTLComputePipelineState> archive_pipeline(id archive_obj, id<MTLDevice> dev, 
                     ar->hits++;
                 }
             }
-            if (!p) {
+            // Embedded archives are read-only. Reuse the specialized function
+            // on a miss, without adding a second synchronous compilation.
+            if (!p && !ar->path) {
+                error = nil;
+                p = [dev newComputePipelineStateWithFunction:fn error:&error];
+            } else if (!p) {
                 desc.binaryArchives = nil;
                 error = nil;
                 p = [dev newComputePipelineStateWithDescriptor:desc

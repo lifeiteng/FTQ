@@ -31,6 +31,10 @@
 #include <vector>
 
 extern char **environ;
+#ifdef FTQ_DEVICE_ARCHIVE
+#include "device.h"
+#endif
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -56,9 +60,9 @@ int RunWorker(const char *out_path) {
             return original(obj, selector, source, opts, error);
         }));
 #endif
-    // The worker only submits dense operations. Watch the default (no archive)
+    // The worker only submits dense operations. Watch the direct pipeline
     // path for accidental construction of unrelated passthrough or epilogue pipelines.
-    if (!std::getenv("FTQ_METAL_CACHE")) {
+    if (!std::getenv("FTQ_METAL_CACHE") || !std::strcmp(std::getenv("FTQ_METAL_CACHE"), "0")) {
         SEL create = @selector(newComputePipelineStateWithFunction:error:);
         Method method = class_getInstanceMethod(object_getClass(MTLCreateSystemDefaultDevice()), create);
         if (!method) return 14;
@@ -439,6 +443,12 @@ int main(int argc, char **argv) {
           "all child workers exit 0");
     check(normal.exit_code == 0 && normal.misses == 0 && CountMetalArcs(tmp / "default") == 0,
           "default inference must not build a synchronous binary archive");
+#ifdef FTQ_DEVICE_ARCHIVE
+    if (@available(macOS 13.0, *)) {
+        if ([MTLCreateSystemDefaultDevice().architecture.name isEqualToString:@FTQ_DEVICE_ARCH])
+            check(normal.hits > 0, "default inference must hit the build-time device archive");
+    }
+#endif
     check(n_arcs > 0, "cold run creates .metalarc files");
     check(cold.misses > 0 && cold.hits == 0, "cold run has misses > 0 and hits == 0");
     check(warm.hits > 0 && warm.misses == 0, "warm run hits all cached pipelines (hits > 0, misses == 0)");

@@ -18,7 +18,11 @@ Why not pure Rust for the core? Both **CUDA** (`nvcc`) and **Apple Metal** (`Obj
 
 With Python 3.8+ and the Xcode Metal compiler available at configure time, CMake builds and embeds the supported shader libraries in `libftq_metal`. The configure log lists each supported MSL version. Core and epilogue kernels have separate safe/precise and fast variants. Tensor and FP4 libraries require MSL 4.0 and 4.1 respectively. No external shader files are required.
 
-The build reads the same raw MSL literals used by the runtime compiler. Keep the extraction in `cmake/backends/metal_library.py` in sync when changing their layout. Builds without the tools and devices that reject an embedded library use the original runtime compiler for that library. Device-specific pipeline creation and function specialization still run on the target GPU.
+The build reads the same raw MSL literals used by the runtime compiler. Keep the extraction in `cmake/backends/metal_library.py` in sync when changing their layout. Builds without the tools and devices that reject an embedded library use the original runtime compiler for that library.
+
+Native arm64 macOS builds also run `ftq_archive_builder` on the build GPU when available. It harvests the context pipelines and common uniform FTQ4 specializations (1024-entry LUT, 768 and 3072 columns) into an `MTLBinaryArchive`. The dylib embeds only the native slice. Keep the descriptor list in `cmake/backends/metal_archive.mm` aligned with the runtime when adding kernels. Headless builds and cross-compilation retain the portable libraries.
+
+On matching GPU architectures, the default path opens the embedded archive once through a private temporary file and immediately unlinks it. Metal checks each specialized function for a binary match. An unreadable archive, an incompatible GPU or an uncovered specialization falls back to normal pipeline creation. No device archive is rebuilt on a default inference request. `FTQ_METAL_CACHE=0` disables archive use and `FTQ_METAL_CACHE=1` explicitly selects the separate writable cache. `FTQ_METAL_CACHE_LOG=1` reports archive hits.
 
 ---
 
