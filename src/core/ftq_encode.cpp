@@ -1770,10 +1770,14 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
                     : def_delta;
         uint8_t *tr_payload = c->payload + c->tile_row_byte_offsets[tr];
 
+        struct RowLoss {
+            double sum, largest;
+            float peak;
+        };
         auto run_pass = [&](WorkerScratch &pass_ws, const float cur_sc[16], float cur_delta,
                             uint32_t pass_beam, uint8_t *out_pl, double row_num[16],
                             double row_den[16], double &dnum, double &dden,
-                            uint32_t tile_stride = 1u) -> double {
+                            uint32_t tile_stride = 1u, RowLoss *loss = nullptr) -> double {
             if (c->U_ldlq) {
                 std::memcpy(pass_ws.w_work, c->stored_weights + (size_t)row0 * c->pc,
                             (size_t)tile_rows_block * c->pc * sizeof(float));
@@ -1875,7 +1879,13 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
                         row_num[r] += wi * q * orig_v;
                         row_den[r] += wi * q * q;
                         double diff = orig_v - sc_d * q;
-                        pass_sse += wi * diff * diff;
+                        const double err = wi * diff * diff;
+                        pass_sse += err;
+                        if (loss) {
+                            loss[r].sum += err;
+                            loss[r].largest = std::max(loss[r].largest, err);
+                            loss[r].peak = std::max(loss[r].peak, std::fabs(orig_r[gc]));
+                        }
                     }
                 }
             }
@@ -2062,9 +2072,14 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
             rem_iters = 2u;
         }
 
+        const bool check_peaks = wide_fast_fit && iters > 2u && !c->skip_closure && row_ws.cost;
+        RowLoss best_loss[16]{};
         for (uint32_t it = 0; it < rem_iters; it++) {
             double rnum[16], rden[16], dnum = 0.0, dden = 0.0;
-            double sse = run_pass(row_ws, cur_sc, cur_delta, c->beam, cand_pl, rnum, rden, dnum, dden);
+            RowLoss loss[16]{};
+            double sse = run_pass(row_ws, cur_sc, cur_delta, c->beam, cand_pl, rnum, rden, dnum, dden,
+                                  1u, check_peaks ? loss : nullptr);
+            if (check_peaks && (!has_best || sse < best_sse)) std::copy_n(loss, tile_rows_block, best_loss);
             consider_incumbent(sse, cur_sc, cur_delta, cand_pl, rnum, rden);
             if (it + 1u >= rem_iters) break;
 
@@ -2081,6 +2096,29 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
             }
             std::memcpy(prev_pl, cand_pl, row_pl_bytes);
             have_prev_pl = true;
+        }
+
+        // Strided probes can miss isolated peaks. A least-squares update on
+        // thousands of weights barely moves a clipped scale. Try one wider
+        // range only when one value accounts for over a quarter of row loss.
+        if (check_peaks) {
+            const float span = c->st->max_abs + 0.5f * ((1u << rs.fine_bits) - 1u) * best_delta;
+            bool retry = false;
+            for (uint32_t r = 0; r < tile_rows_block; ++r) {
+                cur_sc[r] = best_scales[r];
+                const auto &loss = best_loss[r];
+                if (loss.largest <= 0.25 * loss.sum || !(span > 0)) continue;
+                const float sc = quantize_row_scale_for_fmt(1.125f * loss.peak / span, c->fmt->scale_kind);
+                if (sc > cur_sc[r] && std::isfinite(sc)) {
+                    cur_sc[r] = sc;
+                    retry = true;
+                }
+            }
+            if (retry) {
+                double rnum[16], rden[16], dnum = 0.0, dden = 0.0;
+                const double sse = run_pass(row_ws, cur_sc, best_delta, c->beam, cand_pl, rnum, rden, dnum, dden);
+                consider_incumbent(sse, cur_sc, best_delta, cand_pl, rnum, rden);
+            }
         }
 
         if (!c->U_ldlq) {
