@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
-#include "ftq_bench.hpp"
+#include "ftq_efficiency.hpp"
 
 #include <chrono>
 #include <thread>
@@ -28,7 +28,7 @@ bool parse_csv_ints(const std::string &s, std::vector<T> &out) {
 void print_usage(const char *prog) {
     std::printf(
         "Usage: %s [options]\n"
-        "  --suite      all | row-tile | moe-rot | dense        (default: all)\n"
+        "  --suite      all | row-tile | moe-rot | dense | efficiency        (default: all)\n"
         "  --backend    all | auto | cpu | metal | cuda | vulkan (default: all)\n"
         "  --preset     qwen4 | ngram | small           (default: qwen4)\n"
         "  --vocab      N                               (override embedding rows)\n"
@@ -290,6 +290,7 @@ int main(int argc, char **argv) {
             if (v == "all") cfg.suite = ftq_bench::SuiteKind::All;
             else if (v == "row-tile") cfg.suite = ftq_bench::SuiteKind::RowTile;
             else if (v == "moe-rot") cfg.suite = ftq_bench::SuiteKind::MoeRot;
+            else if (v == "efficiency") cfg.suite = ftq_bench::SuiteKind::Efficiency;
             else if (v == "dense") cfg.suite = ftq_bench::SuiteKind::Dense;
             else { std::fprintf(stderr, "Invalid --suite: %s\n", v.c_str()); return 1; }
         } else if (a == "--backend") {
@@ -379,6 +380,18 @@ int main(int argc, char **argv) {
                 ftq_version_string(), ftq_abi_version(), ftq_bench::mode_name(cfg.mode),
                 cfg.cold_mb, cfg.warmup, cfg.iters);
 
+#if !defined(FTQ_BENCH_HAS_METAL) && !defined(FTQ_BENCH_HAS_CUDA)
+    if (cfg.backend == ftq_bench::BackendKind::Auto) {
+        std::fprintf(stderr, "No auto-selectable GPU backend built. Select a backend explicitly.\n");
+        return 1;
+    }
+#if !defined(FTQ_BENCH_HAS_VULKAN)
+    if (cfg.suite == ftq_bench::SuiteKind::MoeRot && cfg.backend == ftq_bench::BackendKind::All) {
+        std::fprintf(stderr, "No GPU backend built for moe-rot.\n");
+        return 1;
+    }
+#endif
+#endif
     const bool want_cpu = (cfg.backend == ftq_bench::BackendKind::All || cfg.backend == ftq_bench::BackendKind::Cpu);
     [[maybe_unused]] const bool want_metal = (cfg.backend == ftq_bench::BackendKind::All ||
                              cfg.backend == ftq_bench::BackendKind::Auto ||
@@ -390,11 +403,41 @@ int main(int argc, char **argv) {
                               cfg.backend == ftq_bench::BackendKind::Vulkan);
 
     if (want_cpu) {
+        if (cfg.suite == ftq_bench::SuiteKind::Efficiency || cfg.suite == ftq_bench::SuiteKind::Dense) {
+            using namespace ftq_bench;
+            ftq_cpu_cfg cc{};
+            ftq_cpu_cfg_init(&cc);
+            cc.n_threads = cfg.threads;
+            ftq_ctx *ctx = nullptr;
+            hw_check(ftq_ctx_create_cpu(&cc, &ctx) == FTQ_OK, "CPU context");
+            std::vector<std::unique_ptr<uint8_t[]>> buffers;
+            auto upload = [&](const void *src, size_t n) {
+                buffers.emplace_back(new uint8_t[n]);
+                return ftq_buf_ptr(std::memcpy(buffers.back().get(), src, n), n);
+            };
+            auto read = [](ftq_buf src, void *dst, size_t n) {
+                std::memcpy(dst, reinterpret_cast<void *>(src.handle), n);
+            };
+            auto copy = [&](ftq_buf src, ftq_buf dst, size_t n) {
+                read(src, reinterpret_cast<void *>(dst.handle), n);
+            };
+            std::vector<uint8_t> scratch;
+            auto submit = [&](size_t n, auto fn) {
+                if (scratch.size() < n) scratch.resize(n);
+                auto cmd = ftq_cmd_cpu(nullptr, nullptr, cfg.threads,
+                                       n ? ftq_buf_ptr(scratch.data(), n) : ftq_buf_null());
+                hw_check(fn(cmd) == FTQ_OK, "CPU invocation");
+            };
+            int ret = run_efficiency(cfg, "cpu", ctx, upload, read, submit, copy, [&]{ buffers.clear(); });
+            ftq_ctx_destroy(ctx);
+            if (ret) return ret;
+        }
         if (cfg.suite == ftq_bench::SuiteKind::All || cfg.suite == ftq_bench::SuiteKind::RowTile) {
             if (run_cpu_row_tile_bench(cfg) != 0) return 1;
         }
-        if (cfg.suite == ftq_bench::SuiteKind::MoeRot) {
-            std::printf("[CPU] MoE GEMM benchmarks run on Metal / CUDA GPU backends.\n");
+        if (cfg.suite == ftq_bench::SuiteKind::MoeRot && cfg.backend == ftq_bench::BackendKind::Cpu) {
+            std::fprintf(stderr, "CPU moe-rot unsupported. Use --suite efficiency for routed MoE.\n");
+            return 1;
         }
     }
 

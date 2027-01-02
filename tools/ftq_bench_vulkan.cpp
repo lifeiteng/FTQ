@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_bench.hpp"
+#include "ftq_efficiency.hpp"
 #include "ftq/ftq_vulkan.h"
 
 #include <vulkan/vulkan.h>
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -100,7 +102,8 @@ struct VkBenchEnv {
         if (inst != VK_NULL_HANDLE) vkDestroyInstance(inst, nullptr);
     }
 
-    bool alloc(VkDeviceSize bytes, VkBufferUsageFlags usage, bool dev_local, VkBuf &out) {
+    bool alloc(VkDeviceSize bytes, VkBufferUsageFlags usage, bool dev_local, VkBuf &out,
+               bool require_device_local = false) {
         out.destroy();
         out.dev = dev;
         out.size = bytes;
@@ -115,7 +118,7 @@ struct VkBenchEnv {
         VkMemoryPropertyFlags pref = dev_local
             ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
             : (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        VkMemoryPropertyFlags req = dev_local ? 0u : (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryPropertyFlags req = dev_local && !require_device_local ? 0u : pref;
         uint32_t mt = find_mem_type(mp, mr.memoryTypeBits, pref, req);
         if (mt == UINT32_MAX) return false;
         VkMemoryAllocateInfo mai{};
@@ -362,6 +365,106 @@ bool init_vulkan_env(const ftq_bench::BenchConfig &cfg, VkBenchEnv &env) {
         }
     }
     return true;
+}
+
+int run_vk_efficiency(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
+    using ftq_bench::hw_check;
+    std::vector<std::unique_ptr<VkBuf>> buffers;
+
+    auto record_and_wait = [&](auto record) {
+        hw_check(vkResetCommandBuffer(env.cmd, 0) == VK_SUCCESS, "Vulkan reset command buffer");
+        hw_check(vkResetFences(env.dev, 1, &env.fence) == VK_SUCCESS, "Vulkan reset fence");
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        hw_check(vkBeginCommandBuffer(env.cmd, &begin) == VK_SUCCESS, "Vulkan begin command buffer");
+
+        // This queue owns both FTQ dispatches and device copies. Make previous
+        // writes visible to either operation, including the output readback.
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        const auto stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        vkCmdPipelineBarrier(env.cmd, stages, stages, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        record();
+        hw_check(vkEndCommandBuffer(env.cmd) == VK_SUCCESS, "Vulkan end command buffer");
+
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &env.cmd;
+        hw_check(vkQueueSubmit(env.queue, 1, &submit, env.fence) == VK_SUCCESS, "Vulkan queue submit");
+        hw_check(vkWaitForFences(env.dev, 1, &env.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS,
+                 "Vulkan wait for fence");
+    };
+
+    auto transfer = [&](ftq_buf from, ftq_buf to, size_t bytes, bool to_host) {
+        hw_check(bytes > 0 && bytes <= from.size && bytes <= to.size, "Vulkan copy range");
+        record_and_wait([&] {
+            VkBufferCopy ranges{from.offset, to.offset, bytes};
+            vkCmdCopyBuffer(env.cmd, (VkBuffer)from.handle, (VkBuffer)to.handle, 1, &ranges);
+            if (to_host) {
+                VkMemoryBarrier barrier{};
+                barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                vkCmdPipelineBarrier(env.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 1, &barrier, 0, nullptr, 0, nullptr);
+            }
+        });
+    };
+    auto copy = [&](ftq_buf from, ftq_buf to, size_t bytes) { transfer(from, to, bytes, false); };
+
+    auto upload = [&](const void *src, size_t bytes) {
+        constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        auto dest = std::make_unique<VkBuf>();
+        hw_check(env.alloc(bytes, usage, true, *dest, true), "Vulkan allocate device-local buffer");
+        if (src) {
+            VkBuf staging;
+            hw_check(env.alloc(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, staging),
+                     "Vulkan allocate upload staging");
+            void *mapped = nullptr;
+            hw_check(vkMapMemory(env.dev, staging.mem, 0, bytes, 0, &mapped) == VK_SUCCESS,
+                     "Vulkan map upload staging");
+            std::memcpy(mapped, src, bytes);
+            vkUnmapMemory(env.dev, staging.mem);
+            copy(staging.slice(), dest->slice(), bytes);
+        }
+        const auto result = dest->slice();
+        buffers.push_back(std::move(dest));
+        return result;
+    };
+
+    auto read = [&](ftq_buf src, void *dst, size_t bytes) {
+        VkBuf staging;
+        hw_check(env.alloc(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, staging),
+                 "Vulkan allocate readback staging");
+        transfer(src, staging.slice(), bytes, true);
+        void *mapped = nullptr;
+        hw_check(vkMapMemory(env.dev, staging.mem, 0, bytes, 0, &mapped) == VK_SUCCESS,
+                 "Vulkan map readback staging");
+        std::memcpy(dst, mapped, bytes);
+        vkUnmapMemory(env.dev, staging.mem);
+    };
+
+    auto submit = [&](size_t scratch_bytes, auto &&encode) {
+        hw_check(env.ensure_scratch(scratch_bytes), "Vulkan allocate FTQ scratch");
+        const auto scratch = scratch_bytes ? env.scratch_buf.slice() : ftq_buf_null();
+        record_and_wait([&] {
+            hw_check(ftq_vk_encoder_begin(env.enc, env.cmd) == FTQ_OK, "Vulkan begin FTQ encoder");
+            if (scratch_bytes) {
+                hw_check(ftq_vk_encoder_set_scratch(env.enc, scratch) == FTQ_OK, "Vulkan set FTQ scratch");
+            }
+            hw_check(encode(ftq_cmd_vulkan(env.enc, scratch)) == FTQ_OK, "Vulkan encode FTQ operation");
+            hw_check(ftq_vk_encoder_end(env.enc) == FTQ_OK, "Vulkan end FTQ encoder");
+        });
+        hw_check(ftq_vk_encoder_retire(env.enc) == FTQ_OK, "Vulkan retire FTQ encoder");
+    };
+
+    return ftq_bench::run_efficiency(cfg, "vulkan", env.ctx, upload, read, submit, copy, [&]{ buffers.clear(); });
 }
 
 template <typename EncodeFn>
@@ -691,6 +794,7 @@ int run_vulkan_benchmarks(const BenchConfig &cfg) {
         std::fprintf(stderr, "Failed to initialize Vulkan benchmark device.\n");
         return 1;
     }
+    if (cfg.suite == SuiteKind::Efficiency) return run_vk_efficiency(env, cfg);
     if (cfg.suite == SuiteKind::All || cfg.suite == SuiteKind::RowTile) {
         if (run_vk_row_tile(env, cfg) != 0) return 1;
     }

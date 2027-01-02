@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
-#include "ftq_bench.hpp"
+#include "ftq_efficiency.hpp"
 #include "ftq/ftq_cuda.h"
 
 #include <cuda_fp16.h>
@@ -471,6 +471,37 @@ namespace ftq_bench {
 int run_cuda_benchmarks(const BenchConfig &cfg) {
     CudaBenchEnv env;
     if (init_cuda_env(cfg, env) != 0) return 1;
+    if (cfg.suite == SuiteKind::Efficiency || cfg.suite == SuiteKind::Dense) {
+        std::vector<void *> buffers;
+        auto check = [](cudaError_t err) { hw_check(err == cudaSuccess, cudaGetErrorString(err)); };
+        auto upload = [&](const void *src, size_t n) {
+            void *ptr = nullptr;
+            check(cudaMalloc(&ptr, n));
+            buffers.push_back(ptr);
+            check(cudaMemcpy(ptr, src, n, cudaMemcpyHostToDevice));
+            return ftq_buf_ptr(ptr, n);
+        };
+        auto read = [&](ftq_buf src, void *dst, size_t n) {
+            check(cudaMemcpy(dst, reinterpret_cast<void *>(src.handle), n, cudaMemcpyDeviceToHost));
+        };
+        auto copy = [&](ftq_buf src, ftq_buf dst, size_t n) {
+            check(cudaMemcpyAsync(reinterpret_cast<void *>(dst.handle), reinterpret_cast<void *>(src.handle),
+                                  n, cudaMemcpyDeviceToDevice, env.stream));
+            check(cudaStreamSynchronize(env.stream));
+        };
+        auto submit = [&](size_t scratch, auto fn) {
+            if (scratch) hw_check(env.ensure_scratch(scratch), "CUDA scratch");
+            auto cmd = ftq_cmd_cuda(env.stream, env.scratch_buf(), FTQ_CMD_DEFAULT);
+            hw_check(fn(cmd) == FTQ_OK, "CUDA invocation");
+            check(cudaStreamSynchronize(env.stream));
+        };
+        auto release = [&] {
+            for (void *ptr : buffers) check(cudaFree(ptr));
+            buffers.clear();
+        };
+        return run_efficiency(cfg, "cuda", env.ctx, upload, read, submit, copy, release);
+
+    }
     if (cfg.suite == SuiteKind::All || cfg.suite == SuiteKind::RowTile) {
         if (run_cuda_row_tile(env, cfg) != 0) return 1;
     }

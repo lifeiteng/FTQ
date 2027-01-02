@@ -4,7 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "ftq_bench.hpp"
+#include "ftq_efficiency.hpp"
 #include "ftq/ftq_metal.h"
 
 #include <chrono>
@@ -467,6 +467,46 @@ namespace ftq_bench {
 int run_metal_benchmarks(const BenchConfig &cfg) {
     MetalBenchEnv env;
     if (!init_metal_env(cfg, env)) return 1;
+    if (cfg.suite == SuiteKind::Efficiency || cfg.suite == SuiteKind::Dense) {
+        @autoreleasepool {
+            NSMutableArray *buffers = [NSMutableArray array];
+            auto upload = [&](const void *src, size_t n) {
+                id<MTLBuffer> b = [env.dev newBufferWithBytes:src length:n options:MTLResourceStorageModeShared];
+                hw_check(b != nil, "Metal allocation");
+                [buffers addObject:b];
+                return ftq_buf_mtl((__bridge void *)b, 0, n);
+            };
+            auto buf = [](ftq_buf b) { return (__bridge id<MTLBuffer>)(void *)b.handle; };
+            auto read = [&](ftq_buf src, void *dst, size_t n) {
+                std::memcpy(dst, [buf(src) contents], n);
+            };
+            auto wait = [](id<MTLCommandBuffer> cb) {
+                [cb commit];
+                [cb waitUntilCompleted];
+                hw_check(cb.status == MTLCommandBufferStatusCompleted, "Metal completion");
+            };
+            auto copy = [&](ftq_buf src, ftq_buf dst, size_t n) {
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+                [enc copyFromBuffer:buf(src) sourceOffset:0 toBuffer:buf(dst) destinationOffset:0 size:n];
+                [enc endEncoding];
+                wait(cb);
+            };
+            id<MTLBuffer> scratch = nil;
+            auto submit = [&](size_t n, auto fn) {
+                if (n > scratch.length) {
+                    scratch = [env.dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
+                    hw_check(scratch != nil, "Metal scratch");
+                }
+                auto workspace = n ? ftq_buf_mtl((__bridge void *)scratch, 0, n) : ftq_buf_null();
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                auto cmd = ftq_cmd_metal((__bridge void *)cb, nil, workspace, FTQ_CMD_DEFAULT);
+                hw_check(fn(cmd) == FTQ_OK, "Metal invocation");
+                wait(cb);
+            };
+            return run_efficiency(cfg, "metal", env.ctx, upload, read, submit, copy, [&]{ [buffers removeAllObjects]; });
+        }
+    }
     if (cfg.suite == SuiteKind::All || cfg.suite == SuiteKind::RowTile) {
         if (run_metal_row_tile(env, cfg) != 0) return 1;
     }

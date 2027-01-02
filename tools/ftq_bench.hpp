@@ -18,7 +18,7 @@
 
 namespace ftq_bench {
 
-enum class SuiteKind { All, RowTile, MoeRot, Dense };
+enum class SuiteKind { All, RowTile, MoeRot, Dense, Efficiency };
 enum class BackendKind { All, Auto, Cpu, Metal, CUDA, Vulkan };
 enum class GemmMode { W8A8, Fp16, F32 };
 enum class PresetKind { Qwen4, Ngram, Small };

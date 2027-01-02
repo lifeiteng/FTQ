@@ -23,8 +23,8 @@ jobs:
       - run: |
           cmake -S . -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_STATIC=OFF \
             -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_TESTS=ON
-          cmake --build build/work --target test_ftq_work test_ftq_cpu_wire -j 4
-          FTQ_TEST_LARGE_TABLE=1 ctest --test-dir build/work -R '^test_ftq_(work|cpu_wire)$' --no-tests=error --output-on-failure
+          cmake --build build/work --target test_ftq_work test_ftq_cpu_wire test_ftq_efficiency_reference ftq-bench -j 4
+          FTQ_TEST_LARGE_TABLE=1 ctest --test-dir build/work -R '^test_ftq_(work|cpu_wire|efficiency_(gate|cpu|reference))$' --no-tests=error --output-on-failure
       - name: Prove the guard rejects repeated validation
         run: |
           if FTQ_TEST_INJECT_REVALIDATION=1 build/work/test_ftq_work >negative.log 2>&1; then
@@ -55,9 +55,10 @@ jobs:
           sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers glslang-tools glslc spirv-tools
           cmake -S . -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_STATIC=OFF \
             -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_TESTS=ON -DFTQ_ENABLE_VULKAN=ON
-          cmake --build build/work --target test_ftq_vulkan_core -j 4
+          cmake --build build/work --target test_ftq_vulkan_core ftq-bench -j 4
           unset FTQ_ALLOW_NO_GPU
           build/work/test_ftq_vulkan_core
+          python3 tests/check_efficiency.py build/work/ftq-bench --backend vulkan --device hosted-vulkan
 
   hardware:
     if: >-
@@ -67,21 +68,46 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - shell: bash
+        env:
+          BASE_SHA: ${{ vars.FTQ_EFFICIENCY_BASE_SHA || '65da87fc4b7845ecd63c6984d99f81913b77f59d' }}
         run: |
           unset FTQ_ALLOW_NO_GPU
           case "$RUNNER_OS" in
-            macOS) backend=METAL; target=test_ftq_metal ;;
-            Linux) backend=CUDA; target=test_ftq_cuda_core ;;
+            macOS) backend=METAL; bench_backend=metal; target=test_ftq_metal ;;
+            Linux) backend=CUDA; bench_backend=cuda; target=test_ftq_cuda_core ;;
             *) exit 1 ;;
           esac
           cmake -S . -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_TESTS=ON \
             -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_STATIC=OFF "-DFTQ_ENABLE_$backend=ON"
-          cmake --build build/work --target "$target" -j 16
+          cmake --build build/work --target "$target" ftq-bench -j 16
           "build/work/$target"
+          # Build the pinned reference with the same driver and benchmark sources.
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$BASE_SHA" HEAD
+          base=$(mktemp -d "$RUNNER_TEMP/ftq-base.XXXXXXXX")
+          git archive "$BASE_SHA" | tar -x -C "$base"
+          cp tools/ftq_bench.* tools/ftq_bench_* tools/ftq_efficiency.hpp "$base/tools/"
+          cmake -S "$base" -B "$base/build/work" -G Ninja -DCMAKE_BUILD_TYPE=Release -DFTQ_BUILD_TESTS=ON \
+            -DFTQ_TEST_COUNTERS=ON -DFTQ_BUILD_STATIC=OFF "-DFTQ_ENABLE_$backend=ON"
+          cmake --build "$base/build/work" --target ftq-bench -j 16
+          args=(--backend "$bench_backend" --device "$RUNNER_NAME-$RUNNER_ARCH-$bench_backend"
+                --rows 1024 --cols 2048 --tokens 1,16,128 --iters 51 --warmup 8
+                --experts 16 --topk 4 --moe-rates 32,33,34 --mode w8a8 --require-w8a8-prefill)
+          echo "$BASE_SHA" >build/work/efficiency-base.txt
+          python3 tests/check_efficiency.py "$base/build/work/ftq-bench" "${args[@]}" --output build/work/efficiency-base.json
+          python3 tests/check_efficiency.py build/work/ftq-bench "${args[@]}" \
+            --baseline build/work/efficiency-base.json --output build/work/efficiency.json
           if [[ "$backend" == CUDA ]]; then
-            cmake --build build/work --target ftq-bench test_ftq_cuda_moe -j 16
+            cmake --build build/work --target test_ftq_cuda_moe -j 16
             python3 tests/cuda/check_rate_coverage.py build/work/libftq_cuda.so.1
             python3 tests/cuda/check_moe_prefill_scratch.py build/work/ftq-bench
             build/work/test_ftq_cuda_moe
           fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ftq-hardware-efficiency-${{ runner.os }}
+          path: build/work/efficiency*
