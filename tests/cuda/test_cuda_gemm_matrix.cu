@@ -981,13 +981,30 @@ int ftq_test_cuda_gemm_matrix(void) {
         {
             // Random packed states exercise the full LUT, including the largest
             // carry-free fine step. Keep all possible values inside [-127,127].
-            for (uint16_t q = 32; q <= 39; ++q) {
-                const bool limit = q == 39;
-                auto st = make_synth_tensor(128, 2048, q, FTQ_LUT_INT8_1024,
-                                            limit ? 21.f / 32 : 7.f / 32, limit ? 64 : 106, 1742);
-                for (uint32_t m : {128u, 512u}) {
-                    if (verify_w8a8(st.view, m, 2051, 133, false, false, 0.03, m == 512,
-                                    "long strided W8A8 prefill") != 0) return 1;
+            struct LongPrefillCase {
+                uint16_t q;
+                float fine_delta;
+                int custom_max_abs;
+            };
+            const LongPrefillCase long_cases[] = {
+                {32u, 7.f / 32, 106}, {33u, 7.f / 32, 106}, {34u, 7.f / 32, 106},
+                {35u, 7.f / 32, 106}, {36u, 7.f / 32, 106}, {37u, 7.f / 32, 106},
+                {38u, 7.f / 32, 106}, {39u, 21.f / 32, 64},
+                {8u, 0.f, 106}, {9u, 0.f, 106}, {15u, 0.f, 106}, {17u, 0.f, 106},
+                {31u, 63.f / 32, 64}, {47u, 9.f / 32, 64},
+                {25u, 7.f / 32, 106}, {41u, 3.f / 32, 106},
+            };
+            for (const auto &lc : long_cases) {
+                for (uint32_t k : {1024u, 1056u, 2048u, 4096u, 8192u}) {
+                    // Rotate shapes across rates to bound CPU reference time.
+                    if (lc.q != 33 && k != (1024u << (lc.q % 4))) continue;
+                    auto st = make_synth_tensor(128, k, lc.q, FTQ_LUT_INT8_1024,
+                                                lc.fine_delta, lc.custom_max_abs, 1742);
+                    for (uint32_t m : {128u, 384u, 512u, 640u}) {
+                        if (verify_w8a8(st.view, m, ptrdiff_t(k) + 3, 133, false, false, 0.03,
+                                        m >= 512, "long strided W8A8 prefill") != 0)
+                            return 1;
+                    }
                 }
             }
         }
