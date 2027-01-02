@@ -7,6 +7,8 @@
 #include "ftq_metal_internal.hpp"
 
 #include <IOKit/IOKitLib.h>
+#include <atomic>
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -2564,6 +2566,9 @@ id<MTLDevice> ctx_device(const ftq_metal_ctx *c) {
     return c ? c->device : nil;
 }
 
+static std::mutex g_archive_serialize_mu;
+static std::atomic<uint64_t> g_archive_tmp_seq{0};
+
 id archive_open(id<MTLDevice> dev, const char *tag, NSString *source, const char *opts_tag) {
     if (!dev || !tag || !source || !opts_tag) return nil;
     if (ftq_metal_cache_disabled()) return nil;
@@ -2576,7 +2581,8 @@ id archive_open(id<MTLDevice> dev, const char *tag, NSString *source, const char
                 return nil;
             }
             const char *utf8 = source.UTF8String;
-            const size_t len = utf8 ? std::strlen(utf8) : 0u;
+            if (!utf8) return nil;
+            const size_t len = std::strlen(utf8);
             const uint64_t hash = metal_hash_bytes_fnv1a(utf8, len);
             const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
             NSString *prefix = [NSString stringWithFormat:@"ftq-%s-%llx-%ld.%ld.%ld-%s-",
@@ -2587,24 +2593,16 @@ id archive_open(id<MTLDevice> dev, const char *tag, NSString *source, const char
                               prefix, (unsigned long long)hash, len];
             NSString *fullPath = [dir stringByAppendingPathComponent:name];
 
-            // Clean up stale .tmp. files and obsolete archives sharing this exact device/os/opts prefix.
-            NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
-            for (NSString *entry in entries) {
-                if (![entry hasPrefix:prefix]) continue;
-                if ([entry containsString:@".metalarc.tmp."] ||
-                    ([entry hasSuffix:@".metalarc"] && ![entry isEqualToString:name])) {
-                    [fm removeItemAtPath:[dir stringByAppendingPathComponent:entry] error:nil];
-                }
-            }
-
-            const BOOL exists = [fm fileExistsAtPath:fullPath];
+            // Never scan or delete sibling files/directories. Only attempt to load if the exact
+            // target path is a regular file; corrupt archives are replaced via atomic rename on flush.
+            struct stat st{};
+            const bool is_reg = (::stat(fullPath.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode));
             MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
-            if (exists) desc.url = [NSURL fileURLWithPath:fullPath];
+            if (is_reg) desc.url = [NSURL fileURLWithPath:fullPath];
             NSError *err = nil;
             id<MTLBinaryArchive> bin = [dev newBinaryArchiveWithDescriptor:desc error:&err];
-            bool loaded = (bin != nil && exists);
-            if (!bin && exists) {
-                [fm removeItemAtPath:fullPath error:nil];
+            bool loaded = (bin != nil && is_reg);
+            if (!bin && is_reg) {
                 MTLBinaryArchiveDescriptor *fresh = [MTLBinaryArchiveDescriptor new];
                 err = nil;
                 bin = [dev newBinaryArchiveWithDescriptor:fresh error:&err];
@@ -2643,16 +2641,36 @@ void archive_flush(id archive_obj) {
             return;
         }
         @autoreleasepool {
-            NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp.%d", ar->path, (int)getpid()];
-            NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
+            const uint64_t seq = g_archive_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+            std::string tmpl = std::string(ar->path.fileSystemRepresentation) + ".tmp." +
+                               std::to_string((int)getpid()) + "." + std::to_string((unsigned long long)seq) +
+                               ".XXXXXX";
+            const int fd = ::mkstemp(tmpl.data());
+            if (fd < 0) {
+                if (ar->log_enabled) {
+                    std::fprintf(stderr, "[ftq-metal-cache] %s: hits=%llu misses=%llu added=%llu flushed=0 errno=%d\n",
+                                 ar->tag.c_str(), (unsigned long long)ar->hits,
+                                 (unsigned long long)ar->misses, (unsigned long long)ar->added, errno);
+                    ar->logged_warm = true;
+                }
+                return;
+            }
+            ::close(fd);
+            NSString *tmpPath = [NSString stringWithUTF8String:tmpl.c_str()];
+            NSURL *tmpUrl = tmpPath ? [NSURL fileURLWithPath:tmpPath] : nil;
             NSError *err = nil;
-            bool ok = [ar->archive serializeToURL:tmpUrl error:&err];
+            bool ok = false;
+            if (tmpUrl) {
+                // Serialize Metal's internal binary archive writer across contexts in this process.
+                std::lock_guard<std::mutex> sguard(g_archive_serialize_mu);
+                ok = [ar->archive serializeToURL:tmpUrl error:&err];
+            }
             if (ok) {
-                const int rc = std::rename(tmpPath.fileSystemRepresentation, ar->path.fileSystemRepresentation);
+                const int rc = std::rename(tmpl.c_str(), ar->path.fileSystemRepresentation);
                 ok = (rc == 0);
             }
             if (!ok) {
-                [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+                ::unlink(tmpl.c_str());
             } else {
                 ar->dirty = false;
                 ar->loaded_from_disk = true;
