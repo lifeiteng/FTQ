@@ -559,7 +559,9 @@ static void dispatch_rot_gemv(Encoder e, const ftq_metal_tensor *w, uint32_t gro
 static ftq_status encode_row_tile_linear_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, Command cmd, uint32_t batch,
                                              Buffer bx, size_t off_x, size_t ld_x,
                                              Buffer by, size_t off_y, size_t ld_y, bool overlap) {
-    const bool stage_x = w->inSigns != nil || w->pc != w->fmt.cols || (ld_x & 1u) != 0u;
+    if (!w->gemm_row128[0]) return FTQ_ERROR_UNSUPPORTED;
+    if ((w->payload_offset_bytes & 1u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    const bool stage_x = w->inSigns != nil || w->pc != w->fmt.cols || (batch > 1u && (ld_x & 1u) != 0u);
     size_t xf_bytes = 0u, yf_bytes = 0u;
     if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pc) * sizeof(float), &xf_bytes) ||
         !ftq_internal::safe_mul_size(size_t(batch), size_t(w->fmt.rows) * sizeof(float), &yf_bytes))
@@ -578,7 +580,7 @@ static ftq_status encode_row_tile_linear_f32(ftq_metal_ctx *c, const ftq_metal_t
         for (uint32_t m = 0u; m < batch; ++m) {
             [e setBuffer:bx offset:off_x + size_t(m) * ld_x * sizeof(float) atIndex:0];
             [e setBuffer:xf offset:size_t(m) * w->pc * sizeof(float) atIndex:1];
-            [e dispatchThreadgroups:MTLSizeMake(w->inSigns ? (w->pc / 128u + 7u) / 8u : (w->pc + 255u) / 256u, 1u, 1u)
+            [e dispatchThreadgroups:MTLSizeMake(w->inSigns ? (w->pc / 128u + 7u) / 8u : (size_t(w->pc) + 255u) / 256u, 1u, 1u)
               threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         }
         stage_barrier(e, enc_conc, xf);

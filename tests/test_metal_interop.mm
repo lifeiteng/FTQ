@@ -541,16 +541,18 @@ int ep_run_section18b(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             for (uint32_t fl : {FTQ_FLAG_ROW_TILE, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128}) {
                 for (uint16_t q3 = 8u; q3 <= 64u; ++q3) {
                     if (shape && (q3 % 4u) != 0u) continue;
-                    auto enc = ftq::encode_f32(Wl.data(), R, C, q3, fl, FTQ_QUALITY_FAST, &pool, &fast_eo);
+                    /* alternate 1024- and 512-entry LUTs */
+                    const uint8_t lk = (q3 & 1u) ? (uint8_t)FTQ_LUT_INT8_512 : ftq_default_lut_kind_for(fl, q3);
+                    auto enc = ftq::encode_f32(Wl.data(), R, C, q3, fl, FTQ_QUALITY_FAST, &pool, &fast_eo, lk);
                     auto tv = enc.view();
                     std::vector<float> dec((size_t)R * C);
                     MCHECK(ftq_decode_f32(&tv, 0, 0, dec.data(), (ptrdiff_t)(C * sizeof(float)), 0u, nullptr) == FTQ_OK,
                            "row_tile linear cpu ref");
                     ftq_metal_tensor *mt = nullptr;
                     MCHECK(ftq_metal_tensor_create(ctx, &tv, &mt) == FTQ_OK, "row_tile linear tensor");
-                    for (uint32_t M : {1u, 2u, 3u, 8u, 9u}) {
+                    for (uint32_t M : {1u, 2u, 3u, 7u, 9u, 16u}) { /* chunks of 1, 2, 2+1, 4+2+1, 8+1 and 8+8 */
                         for (uint32_t alias = 0u; alias < 2u; ++alias) {
-                            const uint32_t ldx = C + 5u, ldy = R + 3u, x0 = 1u;
+                            const uint32_t ldx = C + ((M & 1u) ? 5u : 6u), ldy = R + 3u, x0 = 1u; /* odd strides stage x, even ones bind it */
                             const size_t total = (size_t)x0 + (size_t)M * std::max(ldx, ldy) + 16u;
                             id<MTLBuffer> bx = [dev newBufferWithLength:total * sizeof(float) options:MTLResourceStorageModeShared];
                             id<MTLBuffer> by = alias ? bx : [dev newBufferWithLength:total * sizeof(float) options:MTLResourceStorageModeShared];
@@ -578,7 +580,9 @@ int ep_run_section18b(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                                         ref += t;
                                         mag += std::fabs(t);
                                     }
-                                    worst = std::max(worst, std::fabs((double)py[(size_t)m * ldy + r] - ref) / (mag + 1e-30));
+                                    const double err = std::fabs((double)py[(size_t)m * ldy + r] - ref) / (mag + 1e-30);
+                                    MCHECK(std::isfinite(err), "row_tile gemm_f32 output is finite");
+                                    worst = std::max(worst, err);
                                 }
                                 if (!alias) MCHECK(py[(size_t)m * ldy + R] == 77.0f, "row_tile gemm_f32 keeps y padding");
                             }
@@ -587,6 +591,14 @@ int ep_run_section18b(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                     }
                     std::vector<float> hx(C, 0.5f), hy(R, 0.0f);
                     MCHECK(ftq_metal_gemv_f32(ctx, mt, hx.data(), hy.data()) == FTQ_OK, "row_tile gemv_f32");
+                    for (uint32_t r = 0; r < R; ++r) {
+                        double ref = 0.0, mag = 1e-30;
+                        for (uint32_t k = 0; k < C; ++k) {
+                            ref += 0.5 * (double)dec[(size_t)r * C + k];
+                            mag += 0.5 * std::fabs((double)dec[(size_t)r * C + k]);
+                        }
+                        MCHECK(std::fabs((double)hy[r] - ref) / mag < 2e-6, "row_tile gemv_f32 matches decoded reference");
+                    }
                     ftq_metal_tensor_destroy(mt);
                 }
             }

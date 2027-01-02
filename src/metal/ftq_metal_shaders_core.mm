@@ -2903,8 +2903,9 @@ kernel void get_rows_row128_f32(device const uchar *payload [[buffer(0)]],
     }
 }
 
-// Dense F32 linear on 1x128 row tiles: every simdgroup owns whole rows, every lane owns two pairs of each tile.
-// Tiles are only 2-byte aligned, so all payload loads are 16-bit. The rate and LUT size are function constants.
+// Dense F32 linear on 1x128 row tiles. A simdgroup owns whole rows and evaluates four tiles at a time; a lane owns one
+// 16-column group (8 pairs), which is exactly the unit whose coarse bits and fine planes are contiguous in the payload.
+// Tiles are only 2-byte aligned, so payload loads use 16-bit types. The rate and LUT size are function constants.
 struct Row128LinearCfg {
     uint  rows;
     uint  tiles;
@@ -2914,32 +2915,52 @@ struct Row128LinearCfg {
     ulong ld_y;
 };
 
-// Two adjacent fine codes of pair `pin` in column group `g`.
-inline uint2 row128_unpack_fine_pair(device const ushort *fine, uint g, uint pin) {
-    const uint fb = static_fine_bits;
-    if (fb == 1u) {
-        uint b = uint(fine[g]) >> (2u * pin);
-        return uint2(b, b >> 1u) & 1u;
-    }
-    if (fb == 2u || fb == 3u) {
-        uint b = uint(fine[2u * g + (pin >> 2u)]) >> (4u * (pin & 3u));
-        uint2 u = uint2(b, b >> 2u) & 3u;
-        if (fb == 2u) return u;
-        uint h = uint(fine[16u + g]) >> (2u * pin);
-        return u | ((uint2(h, h >> 1u) & 1u) << 2u);
-    }
-    uint b = uint(fine[(pin < 4u ? 0u : 16u) + 2u * g + ((pin & 3u) >> 1u)]) >> (8u * (pin & 1u));
-    uint2 u = uint2(b, b >> 4u) & 15u;
-    if (fb == 4u) return u;
-    if (fb == 5u) {
-        uint h = uint(fine[32u + g]) >> (2u * pin);
-        return u | ((uint2(h, h >> 1u) & 1u) << 4u);
-    }
-    uint h = uint(fine[32u + 2u * g + (pin >> 2u)]) >> (4u * (pin & 3u));
-    return u | ((uint2(h, h >> 2u) & 3u) << 4u);
-}
+// Raw payload words of one group: up to five big-endian coarse words and the fine planes.
+struct Row128Group {
+    uint c0, c1, c2;
+    uint f0, f1, f2;
+};
 
 constant uint kRow128RowsPerSg = 16u;
+
+inline uint row128_be16(ushort v) { return uint(rotate(v, ushort(8))); }
+
+inline Row128Group row128_load_group(device const ushort *tile, uint g, thread const uint *wi) {
+    const uint nc = static_nc, fb = static_fine_bits;
+    Row128Group r{};
+    r.c0 = (row128_be16(tile[wi[0]]) << 16u) | row128_be16(tile[wi[1]]);
+    r.c1 = row128_be16(tile[wi[2]]) << 16u;
+    if (nc != 32u) r.c1 |= row128_be16(tile[wi[3]]);
+    if (nc > 40u) r.c2 = row128_be16(tile[wi[4]]) << 16u;
+    device const ushort *fine = tile + nc / 2u;
+    if (fb == 1u) r.f0 = fine[g];
+    if (fb >= 2u) r.f0 = as_type<uint>(ushort2(*(device const packed_ushort2 *)(fine + 2u * g)));
+    if (fb == 3u) r.f2 = fine[16u + g];
+    if (fb >= 4u) r.f1 = as_type<uint>(ushort2(*(device const packed_ushort2 *)(fine + 16u + 2u * g)));
+    if (fb == 5u) r.f2 = fine[32u + g];
+    if (fb == 6u) r.f2 = as_type<uint>(ushort2(*(device const packed_ushort2 *)(fine + 32u + 2u * g)));
+    return r;
+}
+
+// 16-bit trellis state starting `o` bits into the coarse words.
+inline uint row128_state(thread const Row128Group &r, uint o) {
+    if (o <= 16u) return (r.c0 >> (16u - o)) & 0xFFFFu;
+    if (o < 32u) return ((r.c0 << (o - 16u)) | (r.c1 >> (48u - o))) & 0xFFFFu;
+    if (o <= 48u) return (r.c1 >> (48u - o)) & 0xFFFFu;
+    return ((r.c1 << (o - 48u)) | (r.c2 >> (80u - o))) & 0xFFFFu;
+}
+
+inline uint2 row128_fine_pair(thread const Row128Group &r, uint p) {
+    const uint fb = static_fine_bits;
+    if (fb == 1u) return (uint2(r.f0) >> uint2(2u * p, 2u * p + 1u)) & 1u;
+    uint2 lo;
+    if (fb <= 3u) lo = (uint2(r.f0) >> uint2(4u * p, 4u * p + 2u)) & 3u;
+    else lo = (uint2(p < 4u ? r.f0 : r.f1) >> uint2(8u * (p & 3u), 8u * (p & 3u) + 4u)) & 15u;
+    if (fb == 3u) lo |= ((uint2(r.f2) >> uint2(2u * p, 2u * p + 1u)) & 1u) << 2u;
+    if (fb == 5u) lo |= ((uint2(r.f2) >> uint2(2u * p, 2u * p + 1u)) & 1u) << 4u;
+    if (fb == 6u) lo |= ((uint2(r.f2) >> uint2(4u * p, 4u * p + 2u)) & 3u) << 4u;
+    return lo;
+}
 
 template <uint M>
 kernel void gemm_row128_f32(device const ushort *payload [[buffer(0)]], constant uint *lut [[buffer(1)]],
@@ -2947,52 +2968,49 @@ kernel void gemm_row128_f32(device const ushort *payload [[buffer(0)]], constant
                             device float *y [[buffer(4)]], constant Row128LinearCfg &cfg [[buffer(5)]],
                             uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint N = M < 8u ? 4u : 2u; // rows decoded side by side so that each activation pair is loaded once
+    constexpr uint N = M < 4u ? 4u : 2u; // rows decoded side by side: fewer activation loads, bounded by registers
     const uint nc = static_nc;
     const uint first = (group * 8u + sg) * kRow128RowsPerSg;
-    const uint last = min(first + kRow128RowsPerSg, cfg.rows);
+    if (first >= cfg.rows) return;
+    const uint last = first + min(kRow128RowsPerSg, cfg.rows - first);
     const uint pitch = cfg.tiles * cfg.tile_u16;
     const float fcenter = 0.5f * float((1u << static_fine_bits) - 1u);
-    uint2 wi, wn, sh;
+    const uint g = lane & 7u;
+    // The first window of group g starts 16 bits before its first pair ends; the ring wraps for g == 0.
+    const uint start = g * nc + nc / 8u + 8u * nc - 16u, words = nc / 2u;
+    const uint bit0 = (nc == 32u) ? 4u : (start & 15u);
+    uint wi[5];
     #pragma unroll
-    for (uint k = 0u; k < 2u; ++k) {
-        uint end_b = ((lane + 32u * k + 1u) * nc) >> 3u;
-        uint start = (end_b >= 16u) ? (end_b - 16u) : (8u * nc + end_b - 16u);
-        wi[k] = start >> 4u;
-        wn[k] = (wi[k] + 1u == nc / 2u) ? 0u : (wi[k] + 1u);
-        if (k == 1u) wi[k] = min(wi[k], nc / 2u - 2u); // the last window fills one word: keep the two-word load inside the ring
-        sh[k] = 16u - (start - 16u * wi[k]);
-    }
+    for (uint i = 0u; i < 5u; ++i) wi[i] = ((start >> 4u) + i) % words;
     for (uint row = first; row < last; row += N) {
         device const ushort *tile[N];
-        device const packed_float2 *xp[M];
         float coarse[N][M], fine[N][M];
         #pragma unroll
         for (uint n = 0u; n < N; ++n) {
-            tile[n] = payload + ulong(min(row + n, cfg.rows - 1u)) * pitch;
+            tile[n] = payload + ulong(min(row + n, cfg.rows - 1u)) * pitch + (lane >> 3u) * cfg.tile_u16;
             #pragma unroll
             for (uint m = 0u; m < M; ++m) coarse[n][m] = fine[n][m] = 0.0f;
         }
-        #pragma unroll
-        for (uint m = 0u; m < M; ++m) xp[m] = x + ulong(m) * cfg.ld_x + lane;
-        for (uint tc = 0u; tc < cfg.tiles; ++tc) {
+        for (uint tc = lane >> 3u; tc < cfg.tiles; tc += 4u) {
+            Row128Group raw[N];
             #pragma unroll
-            for (uint k = 0u; k < 2u; ++k) {
-                const uint j = lane + 32u * k;
+            for (uint n = 0u; n < N; ++n) {
+                raw[n] = row128_load_group(tile[n], g, wi);
+                tile[n] += 4u * cfg.tile_u16;
+            }
+            device const packed_float2 *xp = x + tc * 64u + g * 8u;
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) {
+                const uint o = bit0 + (((p + 1u) * nc) >> 3u) - nc / 8u;
                 float2 xv[M];
                 #pragma unroll
-                for (uint m = 0u; m < M; ++m) { xv[m] = float2(*xp[m]); xp[m] += 32; }
+                for (uint m = 0u; m < M; ++m) xv[m] = float2(xp[ulong(m) * cfg.ld_x + p]);
                 #pragma unroll
                 for (uint n = 0u; n < N; ++n) {
-                    device const ushort *t = tile[n];
-                    // Only the first pairs of the tail-biting ring wrap around; k == 1 never does.
-                    ushort2 raw = (k == 0u) ? ushort2(t[wi.x], t[wn.x]) : ushort2(*(device const packed_ushort2 *)(t + wi.y));
-                    uint be = as_type<uint>(as_type<uchar4>(raw).wzyx);
-                    uint h = ((be >> sh[k]) & 0xFFFFu) * 0x61C88647u;
+                    uint h = row128_state(raw[n], o) * 0x61C88647u;
                     float2 w = float2(as_type<half2>(lut[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u)));
                     float2 u = 0.0f;
-                    if (static_fine_bits != 0u)
-                        u = float2(row128_unpack_fine_pair(t + nc / 2u, j >> 3u, j & 7u)) - fcenter;
+                    if (static_fine_bits != 0u) u = float2(row128_fine_pair(raw[n], p)) - fcenter;
                     #pragma unroll
                     for (uint m = 0u; m < M; ++m) {
                         coarse[n][m] += dot(w, xv[m]);
@@ -3000,8 +3018,6 @@ kernel void gemm_row128_f32(device const ushort *payload [[buffer(0)]], constant
                     }
                 }
             }
-            #pragma unroll
-            for (uint n = 0u; n < N; ++n) tile[n] += cfg.tile_u16;
         }
         #pragma unroll
         for (uint n = 0u; n < N; ++n) {

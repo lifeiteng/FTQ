@@ -444,7 +444,8 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
 }
 
 // Row-tile linear pipelines for one (nc, fine_bits, LUT size) key, cached next to the dense sets.
-static ftq_status specialize_row_tile(ftq_metal_ctx *c, ftq_metal_tensor *w) {
+// On failure the tensor keeps gather and decode; only linear reports FTQ_ERROR_UNSUPPORTED.
+static void specialize_row_tile(ftq_metal_ctx *c, ftq_metal_tensor *w) {
     std::lock_guard<std::mutex> guard(c->lock);
     NSNumber *key = @((1ull << 63) | (uint64_t(w->lutEntries) << 16) | (uint64_t(w->row_tile_nc) << 8) | w->row_tile_fb);
     NSArray *pipelines = c->cache[key];
@@ -458,14 +459,12 @@ static ftq_status specialize_row_tile(ftq_metal_ctx *c, ftq_metal_tensor *w) {
         NSMutableArray *built = [NSMutableArray new];
         for (NSString *name in @[ @"gemm_row128_f32_m1", @"gemm_row128_f32_m2", @"gemm_row128_f32_m4", @"gemm_row128_f32_m8" ]) {
             Pipeline p = pipeline(c, c->libraryFast, name, v);
-            if (!p || p.threadExecutionWidth != 32u || p.maxTotalThreadsPerThreadgroup < 256u)
-                return FTQ_ERROR_UNSUPPORTED;
+            if (!p || p.threadExecutionWidth != 32u || p.maxTotalThreadsPerThreadgroup < 256u) return;
             [built addObject:p];
         }
         c->cache[key] = pipelines = built;
     }
     for (unsigned i = 0u; i < 4u; ++i) w->gemm_row128[i] = pipelines[i];
-    return FTQ_OK;
 }
 
 ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const ftq_tensor &tv) {
@@ -635,7 +634,8 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
     if (w->is_row_tile) {
         w->fp16_mma_safe = false;
         w->w8a8_eligible = false;
-        return specialize_row_tile(c, w);
+        specialize_row_tile(c, w);
+        return FTQ_OK;
     }
     w->fp16_mma_safe = check_fp16_mma_safe(lut, tile_row_rates, nr);
     w->w8a8_eligible = false;
@@ -1476,7 +1476,7 @@ static ftq_status metal_linear_check_and_run(const ftq_metal_ctx *c, const ftq_w
         return reject(FTQ_ERROR_UNSUPPORTED);
     }
     if (op->is_scattered != 0u || op->beta != 0.0f) return reject(FTQ_ERROR_UNSUPPORTED);
-    if (w->is_row_tile && (op->epilogue != nullptr || op->x_dtype != FTQ_DTYPE_F32 || op->y_dtype != FTQ_DTYPE_F32))
+    if (w->is_row_tile && (!w->gemm_row128[0] || op->epilogue != nullptr || op->x_dtype != FTQ_DTYPE_F32 || op->y_dtype != FTQ_DTYPE_F32))
         return reject(FTQ_ERROR_UNSUPPORTED);
     if (op->x_dtype != FTQ_DTYPE_I8 && op->act_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
     if (op->x_dtype != FTQ_DTYPE_BLOCK_I8 && op->act_block_i8 != nullptr) return reject(FTQ_ERROR_INVALID_ARG);
