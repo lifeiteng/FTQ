@@ -204,20 +204,22 @@ ftq_status launch_f16_splitk(Weights w, unsigned batch, unsigned rows,
         if constexpr (std::is_same_v<decltype(layout), std::nullptr_t>) {
             return FTQ_ERROR_BAD_SHAPE;
         } else {
-            constexpr int S = layout.splits, BM = layout.tile, W = layout.warps;
-            // Reuse the large-tile kernel across K lengths. A runtime trip count
-            // also keeps the compiler from expanding the entire inner loop.
-            constexpr int K = 16 * S * layout.count;
-            constexpr int step = splitk_pairs_k(K) ? 2 : 1;
-            static_assert(layout.count % step == 0);
-            constexpr int C = step == 2 || BM >= 96 ? 0 : layout.count;
-            const dim3 grid(rows / (16 * W), (batch + BM - 1) / BM, S);
+            // Keep the launch constants inside the inner lambda. NVCC with MSVC
+            // otherwise captures them as members and rejects kernel template arguments.
+            using Layout = decltype(layout);
             auto launch = [&](auto bits) {
+                constexpr int S = Layout::splits, BM = Layout::tile, W = Layout::warps;
+                constexpr int K = 16 * S * Layout::count;
+                constexpr int step = splitk_pairs_k(K) ? 2 : 1;
+                static_assert(Layout::count % step == 0);
+                // A runtime trip count shares large-tile kernels across K lengths.
+                constexpr int C = step == 2 || BM >= 96 ? 0 : Layout::count;
+                const dim3 grid(rows / (16 * W), (batch + BM - 1) / BM, S);
                 constexpr int FB = decltype(bits)::value;
                 if constexpr (pair_wide_input(K, BM) && S == 5 && W == 8) {
                     if (!signs && batch == BM) {
-                        splitk_mma<FB, layout.count, BM, W, 2, BM><<<grid, W * 32, 0, stream>>>(
-                            w, batch, x, p, layout.count);
+                        splitk_mma<FB, Layout::count, BM, W, 2, BM><<<grid, W * 32, 0, stream>>>(
+                            w, batch, x, p, Layout::count);
                         return;
                     }
                 }
@@ -227,17 +229,17 @@ ftq_status launch_f16_splitk(Weights w, unsigned batch, unsigned rows,
                 if constexpr (step == 2 && (BM == 16 || two_tiles || full_down)) {
                     constexpr int M = two_tiles ? 2 * BM : BM;
                     if (batch == M) {
-                        splitk_mma<FB, layout.count, BM, W, step, M><<<grid, W * 32, 0, stream>>>(
-                            w, batch, x, p, layout.count);
+                        splitk_mma<FB, Layout::count, BM, W, step, M><<<grid, W * 32, 0, stream>>>(
+                            w, batch, x, p, Layout::count);
                         return;
                     }
                 }
-                splitk_mma<FB, C, BM, W, step><<<grid, W * 32, 0, stream>>>(w, batch, x, p, layout.count);
+                splitk_mma<FB, C, BM, W, step><<<grid, W * 32, 0, stream>>>(w, batch, x, p, Layout::count);
             };
             if (w.fixed.fine_bits == 1) launch(std::integral_constant<int, 1>{});
             else launch(std::integral_constant<int, 2>{});
             FTQ_RETURN_IF_ERROR(status(cudaGetLastError()));
-            splitk_reduce<S><<<dim3(rows / 128, (batch + 7) / 8), 256, 0, stream>>>(
+            splitk_reduce<Layout::splits><<<dim3(rows / 128, (batch + 7) / 8), 256, 0, stream>>>(
                 p, batch, w.scales, scales, signs, y);
             return status(cudaGetLastError());
         }
