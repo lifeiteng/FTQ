@@ -2227,6 +2227,12 @@ static ftq_status validate_moe_routed_op(
     const bool direct_f32_y = (op->y_dtype == FTQ_DTYPE_F32 && op->beta == 0.0f && !out->is_sliced);
 
     const bool prefill_force = (exec_mode == FTQ_EXEC_PREFILL);
+    // In-place AUTO runs grouped prefill even for small batches. When the
+    // caller has not bound buffers yet, cover the aliased case as well.
+    const bool overlap = direct_f32_y && op->x_dtype == FTQ_DTYPE_F32 &&
+        (!op->x.handle || !op->y.handle ||
+         ftq_internal::byte_ranges_overlap(op->x.handle + op->x.offset, out->span_x_b,
+                                          op->y.handle + op->y.offset, out->span_y_b));
     if (op->output_mode == FTQ_MOE_OUT_WEIGHTED_REDUCE) {
         out->selected_path = FTQ_PATH_WEIGHTED_REDUCE;
     } else if (exec_mode == FTQ_EXEC_DECODE) {
@@ -2290,44 +2296,59 @@ static ftq_status validate_moe_routed_op(
                 est_ws += glu_b;
             }
         }
-    } else if (prefill_force || op->n_tokens > 4u || n_pairs > 64u || out->has_epi) {
-        size_t base_prefill = 0u, y_rot_pf = 0u;
-        if (!align256_size(n_pairs * size_t(tbl->pc_max) * sizeof(float), &base_prefill)) return FTQ_ERROR_BAD_SHAPE;
-        if (tbl->has_rot_out && !align256_size(n_pairs * size_t(tbl->pr_max) * sizeof(float), &y_rot_pf)) return FTQ_ERROR_BAD_SHAPE;
+    } else if (prefill_force || overlap || op->n_tokens > 4u || n_pairs > 64u || out->has_epi) {
+        auto add_buffer = [](size_t &total, size_t count, size_t width) {
+            size_t bytes;
+            return ftq_internal::safe_mul_size(count, width, &bytes) && align256_size(bytes, &bytes) &&
+                   ftq_internal::safe_add_size(total, bytes, &total);
+        };
         // Bound the planner for both pair arrays, the smallest tile and large-slot scans.
         const size_t slots = tbl->max_slots;
         const size_t tiles = std::min(n_pairs, n_pairs / 16 + std::min(slots, n_pairs));
         size_t planner = 0;
         auto reserve = [&](size_t count, size_t width) {
-            size_t bytes;
-            return ftq_internal::safe_mul_size(count, width, &bytes) && align256_size(bytes, &bytes) &&
-                   ftq_internal::safe_add_size(planner, bytes, &planner);
+            return add_buffer(planner, count, width);
         };
         if (!reserve(8, sizeof(uint32_t)) || !reserve(slots, 1) ||
             !reserve(n_pairs, sizeof(uint32_t)) || !reserve(n_pairs, sizeof(uint32_t)) ||
-            !reserve(tiles, sizeof(MoeTileDesc)) || (slots > 1024 && !reserve(slots, 3 * sizeof(uint32_t))) ||
-            !ftq_internal::safe_add_size(est_ws, base_prefill, &est_ws) ||
-            !ftq_internal::safe_add_size(est_ws, y_rot_pf, &est_ws) ||
-            !ftq_internal::safe_add_size(est_ws, std::max<size_t>(planner, 65536), &est_ws))
+            !reserve(tiles, sizeof(MoeTileDesc)) || (slots > 1024 && !reserve(slots, 3 * sizeof(uint32_t))))
             return FTQ_ERROR_BAD_SHAPE;
-        // Rotated FP32 activations can occupy all of base_prefill. The
-        // quantized rows and their scales must coexist with that buffer.
-        auto add_rotated_w8 = [&](const ::ftq_cuda_moe_table *mt) -> ftq_status {
-            if (!mt || !mt->has_rot_in || !(op->prec_flags & FTQ_PREC_ALLOW_W8A8) ||
-                mt->sm_major < 8 || !mt->any_w8a8_eligible || (!prefill_force && n_pairs < 16u))
-                return FTQ_OK;
+        // Match moe_grouped_prefill: mixed buckets keep rotated FP32, W8A8
+        // and FP16 activations live together, including both FP16 scale arrays.
+        size_t base_prefill = 0;
+        if (!add_buffer(base_prefill, n_pairs, size_t(tbl->pc_max) * sizeof(float)))
+            return FTQ_ERROR_BAD_SHAPE;
+        size_t all_inputs = 0;
+        auto add_inputs = [&](const ::ftq_cuda_moe_table *mt) -> ftq_status {
+            if (!mt) return FTQ_OK;
+            const bool shared = mt->shared_rot_in && n_pairs > n_unique_x;
+            const bool sorted = mt->has_rot_in && !shared;
+            const size_t rows = sorted ? n_pairs : n_unique_x;
             const size_t k = (size_t(mt->pc_max) + 31u) & ~size_t(31u);
-            if (k > kMaxMoEW8A8KPad32) return FTQ_OK;
-            const size_t rows = mt->shared_rot_in ? std::min(n_pairs, n_unique_x) : n_pairs;
-            size_t qx = 0u, scales = 0u;
-            if (!ftq_internal::safe_mul_size(rows, k, &qx) || !align256_size(qx, &qx) ||
-                !align256_size(rows * sizeof(float), &scales) ||
-                !ftq_internal::safe_add_size(est_ws, qx, &est_ws) ||
-                !ftq_internal::safe_add_size(est_ws, scales, &est_ws)) return FTQ_ERROR_BAD_SHAPE;
+            const bool w8 = (op->prec_flags & FTQ_PREC_ALLOW_W8A8) && mt->sm_major >= 8 &&
+                mt->any_w8a8_eligible && (prefill_force || n_pairs >= 16) && k <= kMaxMoEW8A8KPad32;
+            const bool f16 = (op->prec_flags & FTQ_PREC_ALLOW_FP16) && mt->sm_major >= 8 &&
+                mt->any_fp16_mma_safe && (prefill_force || n_pairs >= 5) && !(w8 && mt->all_w8a8_eligible);
+            const size_t stride = mt->has_rot_in ? mt->pc_max : mt->cols;
+            size_t inputs = 0;
+            if ((shared || (sorted && (w8 || !f16 || !mt->all_fp16_mma_safe))) &&
+                !add_buffer(inputs, rows, size_t(mt->pc_max) * sizeof(float))) return FTQ_ERROR_BAD_SHAPE;
+            if (w8 && (!add_buffer(inputs, rows, k) || !add_buffer(inputs, rows, sizeof(float))))
+                return FTQ_ERROR_BAD_SHAPE;
+            if (f16 && (!add_buffer(inputs, rows, stride * sizeof(uint16_t)) ||
+                        !add_buffer(inputs, n_unique_x, sizeof(float)) ||
+                        (sorted && !add_buffer(inputs, n_unique_x, sizeof(float)))))
+                return FTQ_ERROR_BAD_SHAPE;
+            // Unpacked GLU launches both projections in the same bump arena.
+            if (!ftq_internal::safe_add_size(all_inputs, inputs, &all_inputs) ||
+                !ftq_internal::safe_add_size(est_ws, std::max<size_t>(planner, 65536), &est_ws) ||
+                ((mt->has_rot_out || overlap) && !add_buffer(est_ws, n_pairs, size_t(mt->pr_max) * sizeof(float))))
+                return FTQ_ERROR_BAD_SHAPE;
             return FTQ_OK;
         };
-        FTQ_RETURN_IF_ERROR(add_rotated_w8(tbl));
-        FTQ_RETURN_IF_ERROR(add_rotated_w8(tbl_gate));
+        FTQ_RETURN_IF_ERROR(add_inputs(tbl));
+        FTQ_RETURN_IF_ERROR(add_inputs(tbl_gate));
+        if (!ftq_internal::safe_add_size(est_ws, std::max(base_prefill, all_inputs), &est_ws)) return FTQ_ERROR_BAD_SHAPE;
         if (out->has_epi && epi->glu_op != FTQ_GLU_NONE) {
             size_t glu_b = 0u;
             if (!align256_size(n_pairs * size_t(tbl->rows) * (out->is_packed ? 1u : 2u) * sizeof(float), &glu_b)) {

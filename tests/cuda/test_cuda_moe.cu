@@ -1922,13 +1922,27 @@ int ftq_test_cuda_moe(void) {
 
     // A skewed pair of experts crosses the planner threshold and every
     // second-stripe tail. Small slices force the independent 32-row route.
-    for (uint16_t q : {32u, 33u}) {
-        constexpr unsigned rows = 128, cols = 256, tokens = 256;
+    struct ExpertCase { uint16_t q; bool mixed; bool in_place = false; };
+    for (const auto item : {ExpertCase{32, false}, ExpertCase{33, false}, ExpertCase{32, true}, ExpertCase{32, true, true}}) {
+        constexpr unsigned rows = 128, cols = 256;
+        const bool mixed = item.mixed;
+        const uint16_t q = item.q;
+        const unsigned tokens = item.in_place ? 8193 : mixed ? 513 : 256;
         std::vector<uint8_t> packed, headers(128);
         for (unsigned e = 0; e < 2; ++e) {
-            auto st = make_synth_tensor(rows, cols, q, FTQ_LUT_INT8_1024, 7.f / 32, 106, 91 + e);
             std::vector<uint8_t> blob;
-            if (serialize_blob(st.view, blob) != 0) return 1;
+            if (mixed) {
+                ftq::ThreadPool pool(2);
+                auto eo = fast_test_encode_opts();
+                std::vector<float> w(rows * cols);
+                for (unsigned i = 0; i < w.size(); ++i) w[i] = std::sin(float(i + e));
+                auto st = ftq::encode_f32(w.data(), rows, cols, q, item.in_place ? 0u : FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST,
+                                          &pool, &eo, e ? FTQ_LUT_FP16_1024 : FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+                if (serialize_blob(st.view(), blob) != 0) return 1;
+            } else {
+                auto st = make_synth_tensor(rows, cols, q, FTQ_LUT_INT8_1024, 7.f / 32, 106, 91 + e);
+                if (serialize_blob(st.view, blob) != 0) return 1;
+            }
             std::memcpy(headers.data() + e * 64, blob.data(), 64);
             packed.insert(packed.end(), blob.begin(), blob.end());
         }
@@ -1955,9 +1969,35 @@ int ftq_test_cuda_moe(void) {
             op.ids = ftq_buf_ptr(ids + first, count * sizeof(int32_t));
             op.x = ftq_buf_ptr(x + first * cols, count * cols * sizeof(float));
             op.y = ftq_buf_ptr(y + first * rows, count * rows * sizeof(float));
-            return ftq_moe_routed(ctx, &cmd, ftq_proj(table, 0), &op);
+            if (!mixed) return ftq_moe_routed(ctx, &cmd, ftq_proj(table, 0), &op);
+            op.prec_flags |= FTQ_PREC_ALLOW_FP16;
+            // Compare exact caller scratch, including in-place output, with a
+            // disjoint execution using backend-managed workspace.
+            auto reference = ftq_moe_routed(ctx, &cmd, ftq_proj(table, 0), &op);
+            if (reference != FTQ_OK) return reference;
+            if (cudaMemcpyAsync(expected.data(), y, count * rows * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+                return ftq_status(FTQ_ERROR_BACKEND);
+            if (item.in_place) op.y = ftq_buf_ptr(x, count * rows * sizeof(float));
+            else if (cudaMemsetAsync(y, 0xff, count * rows * sizeof(float), stream) != cudaSuccess)
+                return ftq_status(FTQ_ERROR_BACKEND);
+            ftq_op_check_arg chk{};
+            ftq_op_check_arg_init(&chk, FTQ_OP_MOE_ROUTED);
+            chk.moe_proj = ftq_proj(table, 0);
+            chk.op_desc = &op;
+            ftq_op_requirements req{};
+            ftq_op_requirements_init(&req);
+            auto rc = ftq_op_check(ctx, &chk, &req);
+            if (rc != FTQ_OK) return rc;
+            void *scratch = nullptr;
+            if (cudaMalloc(&scratch, req.scratch_bytes) != cudaSuccess) return ftq_status(FTQ_ERROR_OUT_OF_MEMORY);
+            auto bounded = ftq_cmd_cuda(stream, ftq_buf_ptr(scratch, req.scratch_bytes), FTQ_CMD_DEFAULT);
+            rc = ftq_moe_routed(ctx, &bounded, chk.moe_proj, &op);
+            cudaFree(scratch);
+            return rc;
         };
         for (unsigned split : {1u, 63u, 64u, 65u, 95u, 96u, 127u, 128u, 129u}) {
+            if (mixed && split != 128) continue;
             const unsigned n = split == 95 ? 254 : tokens;
             for (unsigned i = 0; i < n; ++i) routes[i] = (i * 17 % n) >= split;
             CCHECK(cudaMemcpy(ids, routes.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "wide ids");
@@ -1965,6 +2005,12 @@ int ftq_test_cuda_moe(void) {
             CCHECK(project(0, n) == FTQ_OK, "wide prefill");
             CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "wide sync");
             const size_t bytes = n * rows * sizeof(float);
+            if (mixed) {
+                CCHECK(cudaMemcpy(actual.data(), item.in_place ? x : y, bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+                       "mixed result");
+                CCHECK(std::memcmp(actual.data(), expected.data(), bytes) == 0, "mixed workspace bitwise");
+                break;
+            }
             CCHECK(cudaMemcpy(actual.data(), y, bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "wide result");
             CCHECK(cudaMemsetAsync(y, 0xff, bytes, stream) == cudaSuccess, "narrow poison");
             for (unsigned i = 0; i < n; i += 32)
